@@ -1,0 +1,12 @@
+# VCS / local
+.git/
+.gitignore
+
+# Created inside the image (pinned) — never copied from the host, so the
+# image build is a clean-room run of the README installation.
+.venv/
+thirdparty/
+
+# Training outputs
+logs/
+outputs/

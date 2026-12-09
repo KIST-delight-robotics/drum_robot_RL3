@@ -221,3 +221,10 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Third-party checkouts (Isaac Lab)
+thirdparty/
+
+# Training outputs
+logs/
+outputs/
