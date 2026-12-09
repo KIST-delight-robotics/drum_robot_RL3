@@ -44,8 +44,8 @@ Building or running the image accepts the
 [NVIDIA Omniverse License Agreement](https://docs.omniverse.nvidia.com/platform/latest/common/NVIDIA_Omniverse_License_Agreement.html)
 (`OMNI_KIT_ACCEPT_EULA=YES` is set in the image).
 
-This is the whole setup; the numbered steps 2–5 below are the manual
-(non-Docker) alternative. Step 6 verifies either setup.
+This is the whole setup; the numbered steps 2–6 below are the manual
+(non-Docker) alternative. Step 7 verifies either setup.
 
 #### 2. Install system packages
 
@@ -73,7 +73,7 @@ pip install "isaacsim[all,extscache]==5.1.0" --extra-index-url https://pypi.nvid
 
 Running Isaac Sim requires accepting the
 [NVIDIA Omniverse License Agreement](https://docs.omniverse.nvidia.com/platform/latest/common/NVIDIA_Omniverse_License_Agreement.html).
-Accept it once at the interactive prompt on first launch, or set:
+Answer `Yes` at the prompt on first launch (remembered inside `.venv`), or set:
 
 ```bash
 export OMNI_KIT_ACCEPT_EULA=YES
@@ -94,7 +94,13 @@ The build constraint is required: `flatdict`, an Isaac Lab dependency, does not
 build with `setuptools` 81 or newer. Without it the `isaaclab` package is
 skipped while the installer still reports success.
 
-#### 6. Verify
+#### 6. Install this package
+
+```bash
+pip install -e .
+```
+
+#### 7. Verify
 
 ```bash
 ./thirdparty/IsaacLab/isaaclab.sh -p thirdparty/IsaacLab/scripts/reinforcement_learning/rsl_rl/train.py \
@@ -102,3 +108,33 @@ skipped while the installer still reports success.
 ```
 
 The run prints five `Learning iteration` blocks and exits cleanly.
+
+## Usage
+
+Activate the environment in each new terminal (not needed inside the Docker container):
+
+```bash
+source .venv/bin/activate
+export OMNI_KIT_ACCEPT_EULA=YES
+```
+
+#### Simulate
+
+One drum robot on a ground plane. The robot has no motors yet: its joints are
+passive and move under gravity and contact only.
+
+```bash
+python scripts/simulate.py                           # GUI, until the window is closed
+python scripts/simulate.py --headless --duration 5   # headless, 5 simulated seconds
+```
+
+Joint positions are printed once per simulated second.
+
+#### Check the physics model
+
+```bash
+python scripts/check_physics.py --headless
+```
+
+Prints the parameters PhysX uses and tests gravity, joint limits and self
+collision.
