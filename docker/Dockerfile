@@ -92,4 +92,7 @@ ENV NVIDIA_VISIBLE_DEVICES=all \
 # cached; only this re-runs on a source change.
 COPY . .
 
+# ─── README step 6: this package ──────────────────────────────────────────────
+RUN pip install -e .
+
 CMD ["/bin/bash"]

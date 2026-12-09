@@ -1,0 +1,12 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "drum_robot"
+version = "0.1.0"
+description = "Reinforcement learning for a drum-playing robot on Isaac Lab"
+requires-python = ">=3.11"
+
+[tool.setuptools.packages.find]
+include = ["drum_robot*"]

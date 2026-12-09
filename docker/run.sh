@@ -14,7 +14,7 @@
 #
 # Iterative dev: add  -v "$(pwd)":/workspace/drum_robot_RL3  to shadow the
 # baked source with your working copy — the bind mount also hides the baked
-# .venv and thirdparty/, so the working copy needs its own (README steps 3–5).
+# .venv and thirdparty/, so the working copy needs its own (README steps 3–6).
 
 set -e
 
