@@ -1,4 +1,4 @@
-"""Check the passive physics model of the drum robot (no motors, no torque commands).
+"""Check the passive physics model of the drum robot (motors removed, no torque commands).
 
     python scripts/check_physics.py --headless
     python scripts/check_physics.py --headless --no-self-collision   # for comparison
@@ -24,6 +24,7 @@ import torch
 from pxr import UsdPhysics
 
 import omni.physics.tensors as physx_tensors
+from isaaclab.actuators import ImplicitActuatorCfg
 from isaaclab.scene import InteractiveScene
 from isaaclab.sim import SimulationContext
 from isaaclab.utils.math import matrix_from_quat, quat_apply
@@ -176,6 +177,10 @@ def report_limits(c: Checker, logs):
 
 def main():
     scene_cfg = SCENE_CFG.copy()
+    # Replace the motors with zero-gain drives on every joint: this script checks the passive mechanism.
+    scene_cfg.robot.actuators = {
+        "passive": ImplicitActuatorCfg(joint_names_expr=[".*"], stiffness=0.0, damping=0.0, armature=0.0)
+    }
     if args.no_self_collision:
         scene_cfg.robot.spawn.articulation_props.enabled_self_collisions = False
     sim = SimulationContext(SIMULATION_CFG.replace(device=args.device))

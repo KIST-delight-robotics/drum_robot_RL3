@@ -4,10 +4,17 @@ from isaaclab.scene import InteractiveScene, InteractiveSceneCfg
 from isaaclab.sim import SimulationCfg, SimulationContext
 
 
-def run(simulation_app, sim_cfg: SimulationCfg, scene_cfg: InteractiveSceneCfg, duration: float | None = None):
+def run(
+    simulation_app,
+    sim_cfg: SimulationCfg,
+    scene_cfg: InteractiveSceneCfg,
+    duration: float | None = None,
+    joint_targets: dict[str, float] | None = None,
+):
     """Step the simulation until the app closes, or for `duration` simulated seconds.
 
-    No joint command is sent: the joints are passive and move under gravity and contact only.
+    The motors hold the initial joint pose. `joint_targets` (joint name -> angle in rad)
+    replaces the position target of the named joints for the whole run.
     """
     sim = SimulationContext(sim_cfg)
     sim.set_camera_view(eye=(1.5, 2.5, 1.8), target=(0.0, 0.0, 1.0))
@@ -15,6 +22,11 @@ def run(simulation_app, sim_cfg: SimulationCfg, scene_cfg: InteractiveSceneCfg, 
     sim.reset()
 
     robot = scene["robot"]
+    target = robot.data.default_joint_pos.clone()
+    for name, angle in (joint_targets or {}).items():
+        target[:, robot.find_joints(name)[0]] = angle
+    robot.set_joint_position_target(target)
+    print("joints: " + ", ".join(robot.joint_names), flush=True)
 
     dt = sim.get_physics_dt()
     steps_per_second = round(1.0 / dt)

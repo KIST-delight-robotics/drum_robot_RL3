@@ -120,21 +120,19 @@ export OMNI_KIT_ACCEPT_EULA=YES
 
 #### Simulate
 
-One drum robot on a ground plane. The robot has no motors yet: its joints are
-passive and move under gravity and contact only.
+One drum robot on a ground plane. The motors hold the initial joint pose.
 
 ```bash
 python scripts/simulate.py                           # GUI, until the window is closed
 python scripts/simulate.py --headless --duration 5   # headless, 5 simulated seconds
+python scripts/simulate.py --target left_elbow=-1.0 right_wrist=0.5   # joint position targets [rad]
 ```
 
 Joint positions are printed once per simulated second.
 
-#### Check the physics model
+#### Check the model
 
 ```bash
-python scripts/check_physics.py --headless
+python scripts/check_motors.py --headless     # motor parameters, holding, step response, limits
+python scripts/check_physics.py --headless    # the mechanism with motors removed: gravity, joint limits, self collision
 ```
-
-Prints the parameters PhysX uses and tests gravity, joint limits and self
-collision.
