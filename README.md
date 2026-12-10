@@ -136,3 +136,15 @@ Joint positions are printed once per simulated second.
 python scripts/check_motors.py --headless     # motor parameters, holding, step response, limits
 python scripts/check_physics.py --headless    # the mechanism with motors removed: gravity, joint limits, self collision
 ```
+
+#### Train
+
+PPO from RSL-RL; the settings are in `drum_robot/rl/ppo_cfg.py`.
+
+```bash
+python scripts/train.py --headless                       # 1024 environments, 1000 iterations
+python scripts/train.py --headless --resume logs/<run>/model_500.pt
+tensorboard --logdir logs                                # the curves
+```
+
+A run writes its settings, policies and curves to `logs/<date>_<time>`.
