@@ -148,3 +148,20 @@ def test_time_limit_truncates_and_resets(env):
         if truncated.any():
             assert not env.episode_step[truncated].any()
             assert torch.allclose(env.robot.data.joint_pos[truncated], env.default_joint_pos[truncated], atol=1e-6)
+
+
+def test_observation_follows_the_robot(env):
+    env.reset()
+    s = env.observation.slices
+    assert env.obs.shape == (NUM_ENVS, 394) and env.num_obs == 394
+    pose = (env.default_joint_pos[:, env.joint_ids] - env.observation.joint_center) / env.observation.joint_half_range
+    assert torch.allclose(env.obs[:, s["joint_pos"]], pose.repeat(1, 10), atol=1e-5)  # the start pose in every frame
+    assert not env.obs[:, s["joint_vel"]].any() and not env.obs[:, s["action"]].any()
+    snare = env.obs[0, s["drum_pos"]][:3]
+    assert torch.allclose(snare, torch.tensor([-0.125, 0.361, -0.480], device=env.device), atol=0.05)  # robot frame, not world
+    action = 0.1 * torch.ones(env.num_envs, env.num_actions, device=env.device)
+    env.step(action)
+    assert torch.equal(env.obs[:, s["action"]][:, -9:], action) and not env.obs[:, s["action"]][:, :-9].any()
+    assert not torch.allclose(env.obs[:, s["joint_pos"]][:, -9:], pose, atol=1e-5)  # the newest frame moved
+    assert torch.allclose(env.obs[:, s["joint_pos"]][:, :9], pose, atol=1e-5)  # the oldest did not
+

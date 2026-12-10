@@ -1,12 +1,13 @@
-"""Vectorized drum environment: joint position targets in, hit events out.
+"""Vectorized drum environment: joint position targets in, hit events and observations out.
 
 It connects the existing pieces (simulation, scene, motors, contact sensors, stick state,
-hit detector) with one loop and nothing else. Observations, rewards, the score and the
-link to a learning library come later. Import only after the Isaac Sim app is running.
+hit detector, observation) with one loop and nothing else. Rewards, the score and the link
+to a learning library come later. Import only after the Isaac Sim app is running.
 
 One policy step:
     action -> joint target (held for the whole step) -> `decimation` physics steps, the hit
-    detector after each one -> episode counters -> reset of the environments that ended.
+    detector after each one -> episode counters -> reset of the environments that ended ->
+    observation.
 """
 
 import torch
@@ -16,6 +17,8 @@ from isaaclab.sim import SimulationContext
 
 from drum_robot.env.env_cfg import DrumEnvCfg
 from drum_robot.instruments.drum_cfg import DRUMS
+from drum_robot.observations.observation import Observation
+from drum_robot.robots.robot_cfg import WAIST_JOINT_HEIGHT
 from drum_robot.sensors.contact_cfg import STICK_PARTS, ZONES
 from drum_robot.state import stick_state
 from drum_robot.tasks.hit_detector import HitDetector
@@ -97,6 +100,21 @@ class DrumEnv:
         self.events["body_resting"] = torch.zeros_like(self.events["tip_resting"])
         self.all_envs = torch.arange(self.num_envs, device=self.device)
 
+        # What the policy sees. The drums in the robot frame: origin at the waist joint of
+        # the environment.
+        waist_joint = torch.tensor([0.0, 0.0, WAIST_JOINT_HEIGHT], device=self.device)
+        drum_pos = self.detector.drum_pos[0] - self.scene.env_origins[0] - waist_joint  # (M, 3)
+        self.observation = Observation(cfg.observation, self.robot, self.joint_ids, self.num_envs,
+                                       drum_pos, self.detector.drum_normal)
+        # The next hits of the score, as the observation takes them. There is no score yet:
+        # they stay zero, which is how a hit time that does not exist looks.
+        hits = cfg.observation.future_hits
+        self.goal_drum = torch.zeros(self.num_envs, hits, 2, len(drum_names), device=self.device)  # one-hot
+        self.time_to_hit = torch.zeros(self.num_envs, hits, device=self.device)  # [s]
+        self.intensity = torch.zeros(self.num_envs, hits, 2, device=self.device)
+        self.num_obs = self.observation.size
+        self.obs = self.observation.obs  # (N, num_obs), refreshed by step and reset
+
         self.reset()
 
     # -- stepping ------------------------------------------------------------------------------
@@ -107,6 +125,7 @@ class DrumEnv:
         actions: (N, A) for `joint_names`. Returns (terminated, truncated), each (N,) bool; an
         environment with either set has already been reset when this returns. `events` holds
         what the sticks did during the step, also for the environments that were then reset.
+        `obs` is the observation for the next action, after any reset.
         """
         self.actions.copy_(actions)
         target = self.default_joint_pos[:, self.joint_ids] + self.action_scale * self.actions
@@ -135,9 +154,12 @@ class DrumEnv:
         self.terminated[:] = False  # no failure condition yet
         self.truncated[:] = False if self.max_episode_steps is None else self.episode_step >= self.max_episode_steps
         terminated, truncated = self.terminated.clone(), self.truncated.clone()
+        self.observation.update(self.actions)
         ended = (terminated | truncated).nonzero().squeeze(-1)
         if len(ended) > 0:
-            self.reset(ended)
+            self.reset(ended)  # also refreshes the observation
+        else:
+            self.observation.get(self.goal_drum, self.time_to_hit, self.intensity)
         return terminated, truncated
 
     def reset(self, env_ids: torch.Tensor | None = None):
@@ -160,6 +182,8 @@ class DrumEnv:
         self.scene.write_data_to_sim()
         self.sim.forward()
         self.scene.update(0.0)
+        self.observation.reset(env_ids)
+        self.observation.get(self.goal_drum, self.time_to_hit, self.intensity)
 
     # -- reading -------------------------------------------------------------------------------
 

@@ -1,9 +1,10 @@
-"""Settings of the drum environment. Observations, rewards and the score are not part of it yet."""
+"""Settings of the drum environment. Rewards and the score are not part of it yet."""
 
 from isaaclab.scene import InteractiveSceneCfg
 from isaaclab.sim import SimulationCfg
 from isaaclab.utils import configclass
 
+from drum_robot.observations.observation_cfg import ObservationCfg
 from drum_robot.simulation.scene_cfg import SCENE_CFG
 from drum_robot.simulation.simulation_cfg import SIMULATION_CFG
 
@@ -36,6 +37,8 @@ class DrumEnvCfg:
     # asks for more than the motor's torque limit; from drum_robot_RL2), then within the
     # joint limits. The action itself is not clipped: the joint limits set the range.
     action_scale: float = 1.0  # [rad] per unit of action, every joint
+
+    observation: ObservationCfg = ObservationCfg()
 
     # Episode length [s]; None = no time limit. To be set with the score.
     episode_length_s: float | None = None
