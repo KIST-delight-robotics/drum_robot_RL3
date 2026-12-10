@@ -5,7 +5,7 @@
 The stick is placed above a point on a drum, then swung down by the wrist. Heights are
 measured from the drum surface (taken from the visual meshes) to the lowest point of the
 stick's tip. The zone table also shows what the contact sensors reported, against the zone
-that was aimed at.
+that was aimed at, and the last table what the hit detector made of each strike.
 
     --position-iterations N --velocity-iterations N   override the robot's solver iteration counts
 """
@@ -35,6 +35,8 @@ from drum_robot.sensors.contact_cfg import FILTER_PRIM_PATHS, STICK_PARTS, ZONES
 from drum_robot.simulation.scene_cfg import SCENE_CFG
 from drum_robot.simulation.simulation_cfg import SIMULATION_CFG
 from drum_robot.state import stick_state
+from drum_robot.instruments.drum_cfg import DRUMS, PLAYING_RADIUS
+from drum_robot.tasks.hit_detector import CENTER_LIMIT, REST_TIME, STICKS, HitDetector
 
 ARM = ["left_shoulder_1", "left_shoulder_2", "left_elbow", "left_wrist"]
 SHOULDER_RADIUS = 0.26  # left shoulder: distance from the waist axis [m]
@@ -48,6 +50,7 @@ SPEEDS = [0.2, 0.5, 1.0, 2.0, 4.0, 8.0]
 # the rim or edge and its swing stays over it.
 STRIKES = [
     ("snare", "center", 0.0, "near", 20, "left_tip"),
+    ("snare", "center", 0.137, "side", 20, "left_tip"),  # on the head, 0.9 of its radius out: off centre
     ("snare", "rim", 0.158, "side", 20, "left_tip"),
     ("snare", "rim", 0.10, "near", 3, "left_body"),  # nearly flat: the shaft lands on the rim
     ("floor", "center", 0.0, "near", 20, "left_tip"),
@@ -79,6 +82,7 @@ class Checker:
         self.tip_ids = stick_state.tip_body_ids(self.robot)
         self.stick_radius = stick_state.TIP_RADIUS
         self.axis_local = torch.tensor([[1.0, 0.0, 0.0]], device=sim.device)
+        self.detector = HitDetector(scene.env_origins, self.dt)
 
     # -- drums ---------------------------------------------------------------------------------
 
@@ -224,15 +228,24 @@ class Checker:
         self.robot.reset()
         self.robot.set_joint_position_target(target)
         heights, positions, velocities, free = [], [], [], []
+        self.detector.reset(torch.arange(self.scene.num_envs, device=device))
+        events = []  # (physics step, kind, stick, zone, speed, distance)
         contact = torch.zeros(len(STICK_PARTS), len(ZONES), device=device)  # largest force per stick part and zone [N]
         for _ in range(round(duration / self.dt)):
             self.step()
             heights.append(self.height(matrix, profile))
             positions.append(stick_state.tip_position(self.robot, self.tip_ids)[0, 0].clone())
             velocities.append(stick_state.tip_velocity(self.robot, self.tip_ids)[0, 0].clone())
-            force = stick_state.contact_forces(self.scene)[0].norm(dim=-1)
+            forces = stick_state.contact_forces(self.scene)
+            force = forces[0].norm(dim=-1)
             free.append(not bool(force.any()))
             contact = torch.maximum(contact, force)
+            hits = self.detector.step(forces, stick_state.tip_position(self.robot, self.tip_ids),
+                                      stick_state.tip_velocity(self.robot, self.tip_ids))
+            for kind in ("hit", "off_center", "tip_bad_zone", "body_touch"):
+                for stick, zone in getattr(hits, kind)[0].nonzero().tolist():
+                    events.append((hits.physics_step[0].item(), kind, stick, zone,
+                                   hits.speed[0, stick, zone].item(), hits.distance[0, stick, zone].item()))
         h = torch.tensor(heights)
         # Reported tip velocity against the change of the reported tip position, away from
         # impacts (the velocity jumps there, so the two cannot agree within one step).
@@ -242,7 +255,8 @@ class Checker:
         clear[1:] &= free[:-2]
         velocity_error = ((p[1:] - p[:-1]) / self.dt - v[1:]).norm(dim=-1)[clear].max().item()
         return {"h": h, "v": torch.diff(h, prepend=h[:1]) / self.dt, "waist": waist, "start": start,
-                "contact": contact.cpu(), "velocity_error": velocity_error, "speed": v.norm(dim=-1).max().item()}
+                "contact": contact.cpu(), "velocity_error": velocity_error, "speed": v.norm(dim=-1).max().item(),
+                "events": events, "hits": hits}
 
 
 def impact(log, dt):
@@ -311,25 +325,134 @@ def report_zones(c: Checker):
     say()
     say("=== 4. Strike on every zone, ordered at 2 m/s ===")
     say("'sensors' lists every stick part and zone that reported more than 0.5 N; 'ok' means exactly the cell aimed at.")
-    say("drum     zone   stick  waist [rad]  approach [m/s]  deepest [mm]  rebound/approach  sensors")
+    say("drum     zone    stick  waist [rad]  approach [m/s]  deepest [mm]  rebound/approach  sensors")
     wrong, worst_velocity_error, fastest = 0, 0.0, 0.0
-    for drum, zone, radius, side, pitch, part in STRIKES:
+    logs = []
+    for strike in STRIKES:
+        drum, zone, radius, side, pitch, part = strike
         log = c.strike(drum, radius, side, speed=2.0, duration=0.4, pitch=pitch)
+        logs.append(log)
         if log is None:
-            say(f"{drum:8s} {zone:5s} start pose not reachable")
+            say(f"{drum:8s} {zone:6s} start pose not reachable")
             wrong += 1
             continue
         v_in, lowest, v_out = impact(log, c.dt)
+        log["v_in"] = v_in
         expected = torch.zeros(len(STICK_PARTS), len(ZONES), dtype=torch.bool)
         expected[STICK_PARTS.index(part), ZONES.index((drum, zone))] = True
         ok = bool(((log["contact"] > 0.5) == expected).all())
         wrong += not ok
         worst_velocity_error, fastest = max(worst_velocity_error, log["velocity_error"]), max(fastest, log["speed"])
         shown = "tip" if part == "left_tip" else "shaft"
-        say(f"{drum:8s} {zone:5s}  {shown:5s} {log['waist']:11.2f}  {v_in:14.2f}  {lowest * 1e3:+12.2f}  {v_out / v_in:16.2f}  {'ok ' if ok else 'NOT AS AIMED '}[{touched(log['contact'])}]")
+        say(f"{drum:8s} {zone:6s}  {shown:5s} {log['waist']:11.2f}  {v_in:14.2f}  {lowest * 1e3:+12.2f}  {v_out / v_in:16.2f}  {'ok ' if ok else 'NOT AS AIMED '}[{touched(log['contact'])}]")
     say()
     say(f"strikes where the sensors did not report exactly the zone aimed at: {wrong} of {len(STRIKES)}")
     say(f"reported tip velocity against the change of the reported tip position, outside contact: largest difference {worst_velocity_error:.3f} m/s (tip speeds up to {fastest:.1f} m/s)")
+    return logs
+
+
+def report_hits(c: Checker, logs):
+    say()
+    say("=== 5. Hit detector on the strikes of section 4 ===")
+    say(f"center limit {CENTER_LIMIT} of the head radius, resting after {REST_TIME * 1e3:.0f} ms of unbroken contact")
+    say("'first' is the first thing the detector reported; 'speed' its tip speed towards the surface one step before")
+    say("(section 4 measures the same from the tip height); 'dist' the tip distance from the drum axis / playing radius.")
+    say("drum     zone    aimed dist  expected      first         at [ms]  speed [m/s]  sec.4 [m/s]   dist  hits  other events           tip on drum at end [ms]")
+    wrong = 0
+    for (drum, zone, radius, side, pitch, part), log in zip(STRIKES, logs):
+        if log is None:
+            continue
+        aimed = radius / PLAYING_RADIUS[drum]
+        if part == "left_body":
+            expected = "body_touch"
+        elif zone in ("rim", "shell"):
+            expected = "tip_bad_zone"
+        elif zone == "center" and aimed > CENTER_LIMIT:
+            expected = "off_center"
+        else:
+            expected = "hit"
+        events, hits = log["events"], log["hits"]
+        index = ZONES.index((drum, zone))
+        if not events:
+            say(f"{drum:8s} {zone:6s} {aimed:10.2f}  {expected:12s}  nothing reported")
+            wrong += 1
+            continue
+        step, kind, stick, where, speed, distance = events[0]
+        ok = kind == expected and stick == 0 and where == index
+        count = hits.hit_count[0].sum().item()
+        # Everything reported on another zone, by the other stick, or of a kind that is neither the first nor a hit.
+        other = sorted({f"{e[1]}>{'/'.join(ZONES[e[3]])}" for e in events if (e[2], e[3]) != (0, index) or e[1] not in (kind, "hit")})
+        counted = sum(e[1] == "hit" for e in events)
+        ok &= counted == count
+        wrong += not ok
+        say(f"{drum:8s} {zone:6s} {aimed:10.2f}  {expected:12s}  {kind:12s} {step:8d}  {speed:11.2f}  {log['v_in']:11.2f}  {distance:5.2f}  {count:4d}  {', '.join(other) or '-':22s} "
+            f"{hits.tip_contact_time[0, 0].item() * 1e3:6.0f}{' resting' if hits.tip_resting[0, 0] else ''}  {'ok' if ok else 'NOT AS EXPECTED'}")
+    say()
+    say(f"strikes whose first report was not the expected one: {wrong} of {len(STRIKES)}")
+    # Drum frames used by the detector against those of the prims on the stage.
+    worst_pos, worst_normal = 0.0, 0.0
+    for k, name in enumerate(DRUMS):
+        matrix, _ = c.drum(name)
+        pos = torch.tensor(list(matrix.ExtractTranslation()), dtype=torch.float32)
+        normal = torch.tensor(list(matrix.TransformDir((0.0, 0.0, 1.0))), dtype=torch.float32)
+        worst_pos = max(worst_pos, (c.detector.drum_pos[0, k].cpu() - pos).norm().item())
+        worst_normal = max(worst_normal, (c.detector.drum_normal[k].cpu() - normal).norm().item())
+    say(f"drum frames of the detector against the stage, 8 drums: origin within {worst_pos * 1e3:.3f} mm, normal within {worst_normal:.1e}")
+    # Reset: one environment's history is cleared.
+    c.detector.reset(torch.arange(c.scene.num_envs, device=c.sim.device))
+    d = c.detector
+    cleared = not (d.hit_count.any() or d.physics_step.any() or d.tip_touched.any() or d.tip_contact_time.any())
+    say(f"reset clears the counters and the contact history: {'OK' if cleared else 'FAILED'}")
+
+
+def report_sequence(c: Checker):
+    say()
+    say("=== 6. Hit detector on a made-up contact sequence (2 environments, no physics) ===")
+    device = c.sim.device
+    origins = torch.tensor([[0.0, 0.0, 0.0], [2.0, 0.0, 0.0]], device=device)
+    detector = HitDetector(origins, c.dt)
+    center, rim = ZONES.index(("snare", "center")), ZONES.index(("snare", "rim"))
+    bow, edge = ZONES.index(("ride", "bow")), ZONES.index(("ride", "edge"))
+    tip = {"left": STICK_PARTS.index("left_tip"), "right": STICK_PARTS.index("right_tip")}
+    # Tips above the middle of the snare (left) and the ride (right), in both environments.
+    tip_pos = torch.stack([detector.drum_pos[:, list(DRUMS).index("snare")], detector.drum_pos[:, list(DRUMS).index("ride")]], dim=1)
+    tip_vel = torch.zeros(2, 2, 3, device=device)
+    # Environment 0, step by step: (left tip zones, right tip zones) with a force of 10 N.
+    # Environment 1 gets no contact, except a force below the contact threshold at the start.
+    steps = [([center], []), ([center], []), ([center, rim], []), ([rim], []), ([], []), ([center], [bow]),
+             ([], [bow, edge]), ([], [edge]), ([], [])] + [([], [])] * 2
+    names = ["left lands on the snare center", "stays", "slides: center and rim", "rim only", "lifts off",
+             "left lands on the center again, right on the ride bow", "right slides: bow and edge", "edge only", "lifts off", "", ""]
+    expected = [  # (kind, stick, zone) in environment 0
+        {("hit", 0, center)}, set(), {("tip_bad_zone", 0, rim)}, set(), set(),
+        {("hit", 0, center), ("hit", 1, bow)}, set(), set(), set(), set(), set()]
+    failures = 0
+    longest = 0.0
+    for k, (left, right) in enumerate(steps):
+        forces = torch.zeros(2, len(STICK_PARTS), len(ZONES), 3, device=device)
+        for zone in left:
+            forces[0, tip["left"], zone, 2] = 10.0
+        for zone in right:
+            forces[0, tip["right"], zone, 2] = 10.0
+        if k == 0:
+            forces[1, tip["left"], center, 2] = 1e-4
+        hits = detector.step(forces, tip_pos, tip_vel)
+        got = {(kind, stick, zone) for kind in ("hit", "off_center", "tip_bad_zone", "body_touch")
+               for stick, zone in getattr(hits, kind)[0].nonzero().tolist()}
+        quiet = not any(getattr(hits, kind)[1].any() for kind in ("hit", "off_center", "tip_bad_zone", "body_touch", "tip_onset"))
+        ok = got == expected[k] and quiet
+        failures += not ok
+        longest = max(longest, hits.tip_contact_time[0, 0].item())
+        if names[k]:
+            shown = ", ".join(f"{kind} {STICKS[stick]}>{'/'.join(ZONES[zone])}" for kind, stick, zone in sorted(got)) or "-"
+            say(f"step {k + 1:2d}  {names[k]:54s} {shown:44s} left tip on the drums {hits.tip_contact_time[0, 0].item() * 1e3:3.0f} ms  {'ok' if ok else 'NOT AS EXPECTED'}")
+    count = hits.hit_count
+    counts_ok = count[0, 0, center].item() == 2 and count[0, 1, bow].item() == 1 and count[0].sum().item() == 3 and count[1].sum().item() == 0
+    time_ok = abs(longest - 4 * c.dt) < 1e-9  # steps 1 to 4: unbroken through the change of zone
+    detector.reset(torch.tensor([0], device=device))
+    reset_ok = detector.hit_count[0].sum().item() == 0 and detector.physics_step.tolist() == [0, len(steps)]
+    say(f"steps not as expected: {failures} of {len(steps)}; hit counts (left center 2, right bow 1, environment 1 none): {'OK' if counts_ok else 'FAILED'}; "
+        f"contact time kept through the zone change: {'OK' if time_ok else 'FAILED'}; reset of environment 0 only: {'OK' if reset_ok else 'FAILED'}")
 
 
 def main():
@@ -346,7 +469,8 @@ def main():
     report_setup(checker)
     report_rest(checker)
     report_speeds(checker)
-    report_zones(checker)
+    report_hits(checker, report_zones(checker))
+    report_sequence(checker)
     sim.clear_all_callbacks()
     sim.clear_instance()
 

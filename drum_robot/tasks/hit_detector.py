@@ -1,0 +1,168 @@
+"""Hit detection: what each stick did to each drum zone during one physics step.
+
+It reports facts only and knows nothing about a score or a reward: whether a hit was
+wanted, on time or strong enough is for the task to decide. Call `step` once per physics
+step; an environment that acts every several physics steps has to keep the results of
+each of them, or it loses hits and their timing.
+
+Terms, per stick and zone:
+    tip_onset      the tip started to touch the zone
+    hit            the tip came down on the drum, which it was not touching, on a zone that is
+                   played (a pad's center inside CENTER_LIMIT, any zone of a cymbal). A stick
+                   that bounces hits again; one that slides to another zone of the drum does not.
+    off_center     as a hit, but on a pad's center outside CENTER_LIMIT
+    tip_bad_zone   the tip started to touch a pad's rim or shell, sliding onto it included
+    body_touch     the rest of the stick, or the wrist, started to touch the zone
+"""
+
+from dataclasses import dataclass
+
+import torch
+
+import isaaclab.utils.math as math_utils
+
+from drum_robot.instruments.drum_cfg import DRUMS, PLAYING_RADIUS
+from drum_robot.sensors.contact_cfg import STICK_PARTS, ZONES
+
+# ESTIMATE, provisional: a hit on a pad counts if it lands within this fraction of the
+# head radius from the centre.
+CENTER_LIMIT = 0.8
+# A stick part that stays on the drums longer than this is resting on them [s]. From
+# drum_robot_RL2; longer than the contact of a stroke, which lasts a few ms.
+REST_TIME = 0.02
+# A force above this is a contact [N]. From drum_robot_RL2. It only keeps numerical noise
+# out; it is not a threshold on how hard a hit is.
+CONTACT_EPS = 0.001
+
+STICKS = ["left", "right"]
+PAD_ZONE_NAMES = ("center", "rim", "shell")
+
+
+@dataclass
+class StickHits:
+    """Result of one physics step. N environments, 2 sticks (left, right), Z zones (ZONES)."""
+
+    physics_step: torch.Tensor  # (N,) long     physics steps since the reset, this one included
+    tip_onset: torch.Tensor  # (N, 2, Z) bool
+    hit: torch.Tensor  # (N, 2, Z) bool
+    off_center: torch.Tensor  # (N, 2, Z) bool
+    tip_bad_zone: torch.Tensor  # (N, 2, Z) bool
+    body_touch: torch.Tensor  # (N, 2, Z) bool
+    # For every zone of tip_onset, else 0:
+    speed: torch.Tensor  # (N, 2, Z) float   tip speed towards the drum surface one step earlier [m/s]
+    distance: torch.Tensor  # (N, 2, Z) float   tip distance from the drum axis / playing radius
+    # Contact force at this step [N].
+    tip_force: torch.Tensor  # (N, 2, Z) float
+    body_force: torch.Tensor  # (N, 2, Z) float
+    # Time the part has been on the drums without a break, whichever zones it touched [s].
+    tip_contact_time: torch.Tensor  # (N, 2) float
+    body_contact_time: torch.Tensor  # (N, 2) float
+    tip_resting: torch.Tensor  # (N, 2) bool     tip_contact_time > REST_TIME
+    body_resting: torch.Tensor  # (N, 2) bool
+    hit_count: torch.Tensor  # (N, 2, Z) long    hits since the reset
+
+
+class HitDetector:
+    def __init__(self, env_origins: torch.Tensor, dt: float):
+        """env_origins: (N, 3) origin of every environment. dt: physics step [s]."""
+        device = env_origins.device
+        num_envs, num_zones = env_origins.shape[0], len(ZONES)
+        self.dt = dt
+
+        # Drum frames: centre of the playing surface and its normal.
+        names = list(DRUMS)
+        position = torch.tensor([DRUMS[name].init_state.pos for name in names], device=device)
+        rotation = torch.tensor([DRUMS[name].init_state.rot for name in names], device=device)
+        up = torch.tensor([0.0, 0.0, 1.0], device=device).expand(len(names), 3)
+        self.drum_pos = env_origins[:, None, :] + position  # (N, M, 3)
+        self.drum_normal = math_utils.quat_apply(rotation, up)  # (M, 3)
+        self.drum_radius = torch.tensor([PLAYING_RADIUS[name] for name in names], device=device)  # (M,)
+
+        self.drum_of_zone = torch.tensor([names.index(drum) for drum, _ in ZONES], device=device)
+        self.is_center = torch.tensor([zone == "center" for _, zone in ZONES], device=device)
+        # Zones that are played: a pad's center, every zone of a cymbal.
+        self.played = torch.tensor([zone not in PAD_ZONE_NAMES or zone == "center" for _, zone in ZONES], device=device)
+        self.tip_parts = torch.tensor([STICK_PARTS.index(f"{stick}_tip") for stick in STICKS], device=device)
+        self.body_parts = torch.tensor([STICK_PARTS.index(f"{stick}_body") for stick in STICKS], device=device)
+
+        # State kept from the previous physics step.
+        self.tip_touched = torch.zeros(num_envs, 2, num_zones, dtype=torch.bool, device=device)
+        self.body_touched = torch.zeros_like(self.tip_touched)
+        self.tip_on_drum = torch.zeros(num_envs, 2, len(names), dtype=torch.bool, device=device)
+        self.tip_vel = torch.zeros(num_envs, 2, 3, device=device)
+        self.fresh = torch.ones(num_envs, dtype=torch.bool, device=device)  # no previous step yet
+        self.tip_contact_time = torch.zeros(num_envs, 2, device=device)
+        self.body_contact_time = torch.zeros(num_envs, 2, device=device)
+        self.physics_step = torch.zeros(num_envs, dtype=torch.long, device=device)
+        self.hit_count = torch.zeros(num_envs, 2, num_zones, dtype=torch.long, device=device)
+
+    def reset(self, env_ids: torch.Tensor):
+        """Forget the past of the given environments."""
+        self.tip_touched[env_ids] = False
+        self.body_touched[env_ids] = False
+        self.tip_on_drum[env_ids] = False
+        self.fresh[env_ids] = True
+        self.tip_contact_time[env_ids] = 0.0
+        self.body_contact_time[env_ids] = 0.0
+        self.physics_step[env_ids] = 0
+        self.hit_count[env_ids] = 0
+
+    def step(self, forces: torch.Tensor, tip_pos: torch.Tensor, tip_vel: torch.Tensor) -> StickHits:
+        """Process one physics step.
+
+        forces: (N, 4, Z, 3) `stick_state.contact_forces`. tip_pos, tip_vel: (N, 2, 3)
+        `stick_state.tip_position`, `stick_state.tip_velocity`.
+        """
+        force = forces.norm(dim=-1)
+        tip_force, body_force = force[:, self.tip_parts], force[:, self.body_parts]
+        tip_touch, body_touch = tip_force > CONTACT_EPS, body_force > CONTACT_EPS
+        tip_onset = tip_touch & ~self.tip_touched
+        body_onset = body_touch & ~self.body_touched
+        # A stroke needs the tip to arrive on the drum: moving to another zone of a drum it
+        # is already on is not one.
+        arrived = ~self.tip_on_drum[:, :, self.drum_of_zone]  # (N, 2, Z)
+        tip_on_drum = torch.zeros_like(self.tip_on_drum, dtype=torch.int32)
+        tip_on_drum = tip_on_drum.index_add_(2, self.drum_of_zone, tip_touch.int()) > 0  # (N, 2, M)
+
+        # Where the tip is on each drum, and how fast it came down on it. The velocity is the
+        # one before this step: at the step of the contact it has already been turned back.
+        normal = self.drum_normal
+        offset = tip_pos[:, :, None, :] - self.drum_pos[:, None, :, :]  # (N, 2, M, 3)
+        height = (offset * normal).sum(dim=-1, keepdim=True)
+        distance = (offset - height * normal).norm(dim=-1) / self.drum_radius  # (N, 2, M)
+        before = torch.where(self.fresh[:, None, None], tip_vel, self.tip_vel)
+        speed = -(before[:, :, None, :] * normal).sum(dim=-1)  # (N, 2, M)
+        distance, speed = distance[:, :, self.drum_of_zone], speed[:, :, self.drum_of_zone]  # (N, 2, Z)
+
+        outside = self.is_center & (distance > CENTER_LIMIT)
+        hit = tip_onset & arrived & self.played & ~outside
+        off_center = tip_onset & arrived & outside
+        tip_bad_zone = tip_onset & ~self.played
+
+        # Time on the drums, kept running when the part slides from one zone to another.
+        self.tip_contact_time = torch.where(tip_touch.any(dim=-1), self.tip_contact_time + self.dt, 0.0)
+        self.body_contact_time = torch.where(body_touch.any(dim=-1), self.body_contact_time + self.dt, 0.0)
+
+        self.tip_touched, self.body_touched, self.tip_on_drum = tip_touch, body_touch, tip_on_drum
+        self.tip_vel = tip_vel.clone()
+        self.fresh[:] = False
+        self.physics_step += 1
+        self.hit_count += hit
+
+        return StickHits(
+            physics_step=self.physics_step.clone(),
+            tip_onset=tip_onset,
+            hit=hit,
+            off_center=off_center,
+            tip_bad_zone=tip_bad_zone,
+            body_touch=body_onset,
+            speed=speed * tip_onset,
+            distance=distance * tip_onset,
+            tip_force=tip_force,
+            body_force=body_force,
+            tip_contact_time=self.tip_contact_time.clone(),
+            body_contact_time=self.body_contact_time.clone(),
+            tip_resting=self.tip_contact_time > REST_TIME,
+            body_resting=self.body_contact_time > REST_TIME,
+            hit_count=self.hit_count.clone(),
+        )

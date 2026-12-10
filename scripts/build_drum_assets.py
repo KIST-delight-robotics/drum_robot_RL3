@@ -1,4 +1,4 @@
-"""Generate the drum USD assets in assets/instruments/ from the dimensions below.
+"""Generate the drum USD assets in assets/instruments/ from the dimensions in drum_robot/instruments/drum_cfg.py.
 
     python scripts/build_drum_assets.py
 
@@ -26,6 +26,8 @@ simulation_app = AppLauncher(headless=True).app
 
 from pxr import Gf, PhysxSchema, Usd, UsdGeom, UsdPhysics, UsdShade
 
+from drum_robot.instruments.drum_cfg import CYMBALS, PADS
+
 ASSET_DIR = Path(__file__).resolve().parents[1] / "assets" / "instruments"
 INCH = 0.0254
 
@@ -35,102 +37,6 @@ HEAD_THICKNESS = 0.01
 RING_COLLISION_SEGMENTS = 48
 RING_VISUAL_SEGMENTS = 64
 
-# Mesh pads. Trigger zones: center (the drum head, everything inside the rim), rim.
-# The prims are named "center", not "head", because the robot has head joints.
-#   shell_radius, shell_depth  manufacturer's specification (nominal shell size)
-#   head_radius                radius of the playing surface. NOT PUBLISHED and not measured:
-#                              provisionally equal to the nominal shell radius
-#   rim_width, rim_height      ESTIMATES: not published, not measured
-#   restitution, friction      drum_robot_RL2 estimates (middle of its ranges), not measured
-# The overall dimensions (W x D x H) include lugs and brackets and are not used for the shape.
-PADS = {
-    # Snare: Roland PDA120LS-BK. 12 x 4 inch shell, overall 0.345 x 0.324 x 0.125 m, 2.0 kg.
-    # https://www.roland.com/global/products/pda120ls-bk/specifications/
-    "pda120ls": dict(
-        color=(0.55, 0.08, 0.08),  # display colour only, to tell the drums apart
-        shell_radius=0.1524,
-        head_radius=0.1524,
-        shell_depth=0.1016,
-        rim_width=0.012,
-        rim_height=0.010,
-        restitution=0.775,  # ESTIMATE. RL2: 0.70-0.85, tight mesh head
-        friction=0.3,  # ESTIMATE: smooth lacquered stick on woven mesh. RL2 used 0.3-0.5
-    ),
-    # Tom 3 (floor): Roland PDA120L-BK. 12 x 4 inch shell, overall 0.345 x 0.380 x 0.125 m, 2.3 kg.
-    # https://www.roland.com/global/products/pda120l-bk/specifications/
-    "pda120l": dict(
-        color=(0.08, 0.18, 0.5),  # display colour only, to tell the drums apart
-        shell_radius=0.1524,
-        head_radius=0.1524,
-        shell_depth=0.1016,
-        rim_width=0.012,
-        rim_height=0.010,
-        # ESTIMATE: same as the snare. Same head size and, on the real kit, same tension.
-        # RL2 used 0.50-0.70.
-        restitution=0.775,
-        friction=0.3,  # ESTIMATE, as for the snare. RL2 used 0.3-0.5
-    ),
-    # Tom 1 and tom 2: Roland PDA100L-BK. 10 x 4 inch shell, overall 0.295 x 0.330 x 0.125 m, 1.9 kg.
-    # https://www.roland.com/global/products/pda100l-bk/specifications/
-    "pda100l": dict(
-        color=(0.08, 0.4, 0.18),  # display colour only, to tell the drums apart
-        shell_radius=0.127,
-        head_radius=0.127,
-        shell_depth=0.1016,
-        rim_width=0.012,
-        rim_height=0.010,
-        # ESTIMATE, not measured. On the real kit a dropped stick bounces more on these than
-        # on the 12 inch pads (about 4 bounces against 3), so it is set above them; how far
-        # above is a guess. RL2 used 0.50-0.70.
-        restitution=0.85,
-        friction=0.3,  # ESTIMATE, as for the snare. RL2 used 0.3-0.5
-    ),
-}
-
-# Cymbal pads: a shallow dome with a bell at the centre, thin at the edge, with a flat
-# underside. Trigger zones: bow and edge, and the bell on the ride. All four pads are
-# given the same bell shape.
-#   radius                     half of the manufacturer's overall width
-#   thickness                  ESTIMATE of the thickness at the centre, bell excluded (the value
-#                              drum_robot_RL2 used). It is not the overall height, which
-#                              includes the mount and, for the hi-hat, the lower unit
-#   edge_thickness             ESTIMATE of the thickness at the rim of the pad
-#   edge_width                 ESTIMATE: radial width of the edge zone
-#   restitution, friction      drum_robot_RL2 estimates (middle of its ranges), not measured
-CYMBALS = {
-    # Hi-hat: Roland VH-10. 12 inch, overall 0.314 x 0.314 x 0.103 m, 1.2 kg. Top pad only.
-    # https://www.roland.com/global/products/vh-10/specifications/
-    "vh10": dict(
-        color=(0.8, 0.65, 0.15),  # display colour only, to tell the drums apart
-        radius=0.157,
-        thickness=0.015,
-        edge_thickness=0.003,
-        edge_width=0.02,
-        restitution=0.50,  # RL2: 0.40-0.60, closed rubber hi-hat
-        friction=0.8,  # RL2: 0.6-1.0, wooden tip on rubber
-    ),
-    # Crash 1 and crash 2: Roland CY-12C-T. 12 inch, overall 0.305 x 0.305 x 0.047 m, 0.83 kg.
-    "cy12ct": dict(
-        color=(0.85, 0.4, 0.1),  # display colour only, to tell the drums apart
-        radius=0.1525,
-        thickness=0.015,
-        edge_thickness=0.003,
-        edge_width=0.02,
-        restitution=0.40,  # RL2: 0.30-0.50, rubber cymbal pad
-        friction=0.8,  # RL2: 0.6-1.0
-    ),
-    # Ride: Roland CY-14R-T. 14 inch, overall 0.356 x 0.356 x 0.057 m, 1.2 kg.
-    # https://www.roland.com/global/products/cy-14r-t/specifications/
-    "cy14rt": dict(
-        color=(0.45, 0.2, 0.6),  # display colour only, to tell the drums apart
-        radius=0.178,
-        thickness=0.015,
-        edge_thickness=0.003,
-        edge_width=0.02,
-        restitution=0.40,  # RL2: 0.30-0.50, rubber cymbal pad
-        friction=0.8,  # RL2: 0.6-1.0
-    ),
-}
 
 
 def add_mesh(stage, path, points, counts, indices, color=None):
