@@ -1,6 +1,7 @@
 """Settings of the score. A plain dataclass, so that the score and its tests do not need
 the simulator. The values are first settings for experiments, not tuned ones."""
 
+import math
 from dataclasses import dataclass, field
 
 
@@ -31,6 +32,35 @@ class ScoreCfg:
     excluded_pairs: list[tuple[str, str]] = field(default_factory=list)
 
     seed: int = 0
+
+    def __post_init__(self):
+        def number(name, value, low=0.0, high=math.inf):
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or not low <= value <= high:
+                raise ValueError(f"ScoreCfg.{name} = {value!r}: expected a number from {low} to {high}")
+
+        for name in ("num_hits", "future_hits"):
+            if isinstance(getattr(self, name), bool) or not isinstance(getattr(self, name), int) or getattr(self, name) < 1:
+                raise ValueError(f"ScoreCfg.{name} = {getattr(self, name)!r}: expected a whole number of at least 1")
+        if isinstance(self.seed, bool) or not isinstance(self.seed, int):
+            raise ValueError(f"ScoreCfg.seed = {self.seed!r}: expected a whole number")
+        number("lead_in_s", self.lead_in_s)
+        number("tail_s", self.tail_s)
+        number("double_hit_probability", self.double_hit_probability, high=1.0)
+        for name, high in (("interval_s", math.inf), ("intensity_range", 1.0)):
+            pair = getattr(self, name)
+            if len(pair) != 2:
+                raise ValueError(f"ScoreCfg.{name} = {pair!r}: expected (lowest, highest)")
+            number(f"{name}[0]", pair[0], high=high)
+            number(f"{name}[1]", pair[1], low=pair[0], high=high)
+        if self.interval_s[0] <= 0:
+            raise ValueError(f"ScoreCfg.interval_s = {self.interval_s!r}: the lowest interval has to be above 0")
+        if self.mode not in ("random", "repeat"):
+            raise ValueError(f"ScoreCfg.mode = {self.mode!r}: expected 'random' or 'repeat'")
+        if self.drums is not None and (len(self.drums) == 0 or len(set(self.drums)) != len(self.drums)):
+            raise ValueError(f"ScoreCfg.drums = {self.drums!r}: expected None or drum names, each once")
+        for pair in self.excluded_pairs:
+            if len(pair) != 2 or pair[0] == pair[1]:
+                raise ValueError(f"ScoreCfg.excluded_pairs: {pair!r} is not a pair of two different drums")
 
     def max_duration_s(self) -> float:
         """Longest a score can last, the lead-in and the tail included [s]."""

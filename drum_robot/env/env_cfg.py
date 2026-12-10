@@ -7,6 +7,7 @@ from isaaclab.utils import configclass
 from drum_robot.observations.observation_cfg import ObservationCfg
 from drum_robot.simulation.scene_cfg import SCENE_CFG
 from drum_robot.simulation.simulation_cfg import SIMULATION_CFG
+from drum_robot.tasks.hit_matcher_cfg import HitMatcherCfg
 from drum_robot.tasks.score_cfg import ScoreCfg
 
 
@@ -41,6 +42,7 @@ class DrumEnvCfg:
 
     observation: ObservationCfg = ObservationCfg()
     score: ScoreCfg = ScoreCfg()
+    matcher: HitMatcherCfg = HitMatcherCfg()
 
     # Time limit from outside [s]; None = none. An episode ends by itself when its score is
     # over, after 5.5 to 10 s with the default settings (terminated); this limit ends it

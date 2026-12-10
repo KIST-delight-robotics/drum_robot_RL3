@@ -3,6 +3,7 @@
     pytest tests/test_score.py
 """
 
+import pytest
 import torch
 
 from drum_robot.tasks.score import NO_TICK, Score
@@ -154,3 +155,51 @@ def test_longest_score():
     assert cfg.max_duration_s() == 0.5 + 15 * 0.6 + 0.5  # 10 s
     score = make()
     assert (score.end_tick * DT <= cfg.max_duration_s() + 1e-9).all()
+
+
+@pytest.mark.parametrize("settings", [
+    {"num_hits": 0}, {"num_hits": 2.5}, {"future_hits": 0}, {"seed": 1.5},
+    {"lead_in_s": -0.1}, {"lead_in_s": float("nan")}, {"tail_s": float("inf")},
+    {"interval_s": (0.0, 0.5)}, {"interval_s": (0.6, 0.3)}, {"interval_s": (0.3, float("inf"))}, {"interval_s": (0.3,)},
+    {"intensity_range": (0.5, 1.2)}, {"intensity_range": (0.8, 0.3)}, {"intensity_range": (float("nan"), 0.5)},
+    {"double_hit_probability": 1.5}, {"mode": "loop"},
+    {"drums": []}, {"drums": ["snare", "snare"]}, {"excluded_pairs": [("snare", "snare")]},
+])
+def test_bad_settings_are_refused(settings):
+    with pytest.raises(ValueError):
+        ScoreCfg(**settings)
+
+
+def test_settings_that_do_not_fit_the_drums_or_the_time_step_are_refused():
+    for settings, dt in (({"drums": ["snare", "gong"]}, DT), ({"excluded_pairs": [("snare", "gong")]}, DT),
+                         ({"interval_s": (0.0001, 0.5)}, DT), ({}, 0.0), ({}, float("nan"))):
+        with pytest.raises(ValueError):
+            Score(ScoreCfg(**settings), N, NAMES, dt, "cpu")
+    with pytest.raises(ValueError):
+        Score(ScoreCfg(), N, ["snare", "snare"], DT, "cpu")
+
+
+def test_bad_score_from_outside_is_refused():
+    score = make()
+    env = torch.tensor([0])
+    ticks, drum, intensity = torch.tensor([[100, 200]]), torch.tensor([[[0, -1], [1, 2]]]), torch.tensor([[[0.5, 0.0], [0.5, 0.5]]])
+    score.set(env, ticks, drum, intensity)  # this one is fine
+    bad = [
+        (torch.tensor([[200, 100]]), drum, intensity),  # not ascending
+        (torch.tensor([[100, 100]]), drum, intensity),  # the same time twice
+        (torch.tensor([[-1, 100]]), drum, intensity),  # before the start
+        (torch.tensor([[100, 2**40]]), drum, intensity),  # too large
+        (ticks.float(), drum, intensity),  # not whole ticks
+        (ticks[:, :1], drum, intensity),  # shapes differ
+        (torch.arange(1, 18)[None], torch.zeros(1, 17, 2, dtype=torch.long), torch.zeros(1, 17, 2)),  # longer than num_hits
+        (ticks, torch.tensor([[[0, -1], [1, 8]]]), intensity),  # no such drum
+        (ticks, torch.tensor([[[0, -1], [-1, -1]]]), torch.tensor([[[0.5, 0.0], [0.0, 0.0]]])),  # a hit time without a drum
+        (ticks, drum, torch.tensor([[[0.5, 0.0], [1.5, 0.5]]])),  # intensity above 1
+        (ticks, drum, torch.tensor([[[0.5, 0.0], [float("nan"), 0.5]]])),
+        (ticks, drum, torch.tensor([[[0.5, 0.2], [0.5, 0.5]]])),  # intensity in an empty slot
+    ]
+    for case in bad:
+        with pytest.raises(ValueError):
+            score.set(env, *case)
+    assert score.hit_ticks[0, :2].tolist() == [100, 200]  # a refused score changes nothing
+

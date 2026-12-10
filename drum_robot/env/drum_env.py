@@ -1,14 +1,13 @@
 """Vectorized drum environment: joint position targets in, hit events and observations out.
 
 It connects the existing pieces (simulation, scene, motors, contact sensors, stick state,
-hit detector, score, observation) with one loop and nothing else. Rewards, the matching of
-hits with the score and the link to a learning library come later. Import only after the
-Isaac Sim app is running.
+hit detector, score, hit matcher, observation) with one loop and nothing else. Rewards and
+the link to a learning library come later. Import only after the Isaac Sim app is running.
 
 One policy step:
     action -> joint target (held for the whole step) -> `decimation` physics steps, the hit
-    detector after each one -> end of the score or time limit -> reset of the environments
-    that ended, each with a new score -> observation.
+    detector and the hit matcher after each one -> end of the score or time limit -> reset
+    of the environments that ended, each with a new score -> observation.
 """
 
 import torch
@@ -23,6 +22,7 @@ from drum_robot.robots.robot_cfg import WAIST_JOINT_HEIGHT
 from drum_robot.sensors.contact_cfg import STICK_PARTS, ZONES
 from drum_robot.state import stick_state
 from drum_robot.tasks.hit_detector import HitDetector
+from drum_robot.tasks.hit_matcher import HitMatcher
 from drum_robot.tasks.score import Score
 
 # What is kept of every physics step of a policy step: buffer name -> field of StickHits.
@@ -113,6 +113,17 @@ class DrumEnv:
         if cfg.score.future_hits != cfg.observation.future_hits:
             raise ValueError("ScoreCfg.future_hits and ObservationCfg.future_hits differ")
         self.score = Score(cfg.score, self.num_envs, drum_names, self.physics_dt, self.device)
+        # Which hits answered which targets of the score; `matcher` holds the events of the
+        # last policy step (correct, wrong, missed).
+        self.matcher = HitMatcher(cfg.matcher, self.score, self.detector.drum_of_zone, len(drum_names), self.physics_dt)
+        # The settings of the two have to fit each other.
+        tolerance = self.matcher.tolerance_ticks
+        if self.score.tail_ticks < tolerance:
+            raise ValueError("ScoreCfg.tail_s is shorter than HitMatcherCfg.timing_tolerance_s: "
+                             "the episode would end before the last target can be answered or missed")
+        if self.score.interval_ticks[0] <= 2 * tolerance:
+            raise ValueError("ScoreCfg.interval_s is not longer than twice HitMatcherCfg.timing_tolerance_s: "
+                             "the time windows of two targets would overlap")
         self.num_obs = self.observation.size
         self.obs = self.observation.obs  # (N, num_obs), refreshed by step and reset
 
@@ -135,6 +146,7 @@ class DrumEnv:
         self.joint_target[:, self.joint_ids] = torch.clamp(target, self.joint_low, self.joint_high)
         self.robot.set_joint_position_target(self.joint_target)
 
+        self.matcher.begin()
         for k in range(self.cfg.decimation):
             self.scene.write_data_to_sim()
             self.sim.step(render=False)
@@ -144,6 +156,7 @@ class DrumEnv:
                 stick_state.tip_position(self.robot, self.tip_ids),
                 stick_state.tip_velocity(self.robot, self.tip_ids),
             )
+            self.matcher.step(hits.physics_step, hits.hit, hits.speed, hits.distance)
             for name, field in EVENT_FIELDS.items():
                 self.events[name][k] = getattr(hits, field)
         if self.sim.has_gui():
@@ -169,8 +182,9 @@ class DrumEnv:
     def reset(self, env_ids: torch.Tensor | None = None):
         """Put the given environments (all if None) back at the start pose, at rest.
 
-        `events` is left as it is: it still describes the step that ended the episode, and
-        the next step overwrites it.
+        `events` and the events of `matcher` are left as they are: they still describe the
+        step that ended the episode, and the next step overwrites them. What the matcher
+        keeps per target reads with the score, which is new after this.
         """
         if env_ids is None:
             env_ids = self.all_envs
@@ -188,6 +202,7 @@ class DrumEnv:
         self.scene.update(0.0)
         self.observation.reset(env_ids)
         self.score.generate(env_ids)
+        self.matcher.reset(env_ids)
         self._observe()
 
     def _observe(self):

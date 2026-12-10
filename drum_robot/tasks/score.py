@@ -12,6 +12,8 @@ lower drum index first). Drums are indices into the drum names given at construc
 For now scores are random sequences (ScoreCfg).
 """
 
+import math
+
 import torch
 
 from drum_robot.tasks.score_cfg import ScoreCfg
@@ -21,9 +23,20 @@ NO_TICK = torch.iinfo(torch.int64).max  # hit time of an unused entry
 
 class Score:
     def __init__(self, cfg: ScoreCfg, num_envs: int, drum_names: list[str], physics_dt: float, device):
-        if cfg.mode not in ("random", "repeat"):
-            raise ValueError(f"unknown score mode {cfg.mode!r}")
+        if not math.isfinite(physics_dt) or physics_dt <= 0:
+            raise ValueError(f"physics_dt = {physics_dt!r}: expected a time step above 0")
+        if num_envs < 1:
+            raise ValueError(f"num_envs = {num_envs!r}: expected at least 1")
+        if len(drum_names) == 0 or len(set(drum_names)) != len(drum_names):
+            raise ValueError(f"drum_names = {drum_names!r}: expected drum names, each once")
+        unknown = [name for name in (cfg.drums or []) + [name for pair in cfg.excluded_pairs for name in pair] if name not in drum_names]
+        if unknown:
+            raise ValueError(f"ScoreCfg names drums that do not exist: {unknown}; the drums are {drum_names}")
+        if round(cfg.interval_s[0] / physics_dt) < 1:
+            raise ValueError(f"ScoreCfg.interval_s = {cfg.interval_s!r} is shorter than a physics step ({physics_dt} s): "
+                             "two hit times would fall on the same tick")
         self.cfg, self.num_envs, self.physics_dt, self.device = cfg, num_envs, physics_dt, device
+        self.num_drums = len(drum_names)
         size, drums, window = cfg.num_hits, len(drum_names), cfg.future_hits
 
         # The scores, kept for the whole episode.
@@ -86,9 +99,32 @@ class Score:
     def set(self, env_ids: torch.Tensor, hit_ticks: torch.Tensor, drum_ids: torch.Tensor, intensity: torch.Tensor):
         """Give the given environments this score.
 
-        hit_ticks: (n, K) ascending. drum_ids: (n, K, 2), -1 = empty slot. intensity:
-        (n, K, 2). K <= ScoreCfg.num_hits.
+        hit_ticks: (n, K) at least 0 and strictly ascending. drum_ids: (n, K, 2), -1 = empty
+        slot; at least one drum per hit time. intensity: (n, K, 2) from 0 to 1, 0 in an empty
+        slot. 1 <= K <= ScoreCfg.num_hits. Checked here, as the score comes from outside;
+        `generate` builds its own and does not check.
         """
+        n = len(env_ids)
+        hits = hit_ticks.shape[1] if hit_ticks.dim() == 2 else -1
+        if hit_ticks.shape != (n, hits) or not 1 <= hits <= self.cfg.num_hits:
+            raise ValueError(f"hit_ticks has shape {tuple(hit_ticks.shape)}: expected ({n}, K) with K from 1 to {self.cfg.num_hits}")
+        if drum_ids.shape != (n, hits, 2) or intensity.shape != (n, hits, 2):
+            raise ValueError(f"drum_ids {tuple(drum_ids.shape)} and intensity {tuple(intensity.shape)}: expected ({n}, {hits}, 2)")
+        if hit_ticks.dtype != torch.int64 or drum_ids.dtype != torch.int64 or not intensity.is_floating_point():
+            raise ValueError("hit_ticks and drum_ids have to be int64, intensity floating point")
+        if (hit_ticks[:, 0] < 0).any() or (hit_ticks[:, 1:] <= hit_ticks[:, :-1]).any():
+            raise ValueError("hit_ticks have to be at least 0 and strictly ascending")
+        # Far below NO_TICK, so that arithmetic on hit times cannot overflow.
+        if (hit_ticks > torch.iinfo(torch.int32).max).any():
+            raise ValueError("hit_ticks are too large")
+        if (drum_ids < -1).any() or (drum_ids >= self.num_drums).any():
+            raise ValueError(f"drum_ids have to be -1 (empty) or from 0 to {self.num_drums - 1}")
+        if (drum_ids < 0).all(dim=-1).any():
+            raise ValueError("every hit time needs at least one drum")
+        if not intensity.isfinite().all() or (intensity < 0).any() or (intensity > 1).any():
+            raise ValueError("intensity has to be from 0 to 1")
+        if (intensity[drum_ids < 0] != 0).any():
+            raise ValueError("the intensity of an empty slot has to be 0")
         self._store(env_ids, hit_ticks, drum_ids, intensity)
 
     def _store(self, env_ids, ticks, drum, intensity):

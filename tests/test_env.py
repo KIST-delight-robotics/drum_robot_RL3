@@ -206,3 +206,26 @@ def test_score_end_at_the_time_limit_is_terminated_only(env):
     assert terminated.tolist() == [True, False, False, False]
     assert truncated.tolist() == [False, True, True, True]
 
+
+def test_strike_is_matched_with_the_score(env):
+    env.reset()
+    snare = 0  # index of the snare in DRUMS
+    ids = env.all_envs
+    # The left stick reaches the snare about 0.2 s after the start (check_env.py): ask for it then.
+    env.score.set(ids, torch.full((NUM_ENVS, 1), 200, device=env.device), torch.tensor([[[snare, -1]]], device=env.device).repeat(NUM_ENVS, 1, 1),
+                  torch.tensor([[[0.5, 0.0]]], device=env.device).repeat(NUM_ENVS, 1, 1))
+    action = zero(env)
+    for name, angle in SNARE_STRIKE.items():
+        i = env.joint_names.index(name)
+        action[:, i] = (angle - env.default_joint_pos[0, env.joint_ids[i]]) / env.action_scale
+    correct, wrong, missed = 0, 0, 0
+    for _ in range(STRIKE_STEPS):
+        terminated, _ = env.step(action)
+        assert not terminated.any()
+        correct, wrong, missed = correct + env.matcher.correct_count, wrong + env.matcher.wrong_count, missed + env.matcher.missed_count
+    assert correct.tolist() == [1] * NUM_ENVS and not missed.any()
+    assert (wrong >= 1).all()  # the stick is held down and bounces: every further hit is a wrong one
+    m = env.matcher
+    assert m.target_matched[:, 0, 0].all() and (m.stick[:, 0, 0] == 0).all() and (m.hit_speed[:, 0, 0] > 1.0).all()
+    assert (m.timing_error()[:, 0, 0].abs() <= 50).all()
+
