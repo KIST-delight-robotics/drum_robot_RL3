@@ -16,14 +16,12 @@ import math
 
 import torch
 
-from drum_robot.tasks import score_random
-from drum_robot.tasks.score_cfg import ScoreCfg
+from drum_robot.tasks import score_patterns, score_random
+from drum_robot.tasks.score_cfg import GRID_STEPS, KINDS, ScoreCfg
 
 NO_TICK = torch.iinfo(torch.int64).max  # hit time of an unused entry
 
 
-# Where a score came from; `Score.kind` holds the index. "given": put in with `set`.
-KINDS = ["given", "random"]
 
 class Score:
     def __init__(self, cfg: ScoreCfg, num_envs: int, drum_names: list[str], physics_dt: float, device):
@@ -64,8 +62,20 @@ class Score:
         self.lead_ticks = round(cfg.lead_in_s / physics_dt)
         self.interval_ticks = (round(cfg.interval_s[0] / physics_dt), round(cfg.interval_s[1] / physics_dt))
         self.tail_ticks = round(cfg.tail_s / physics_dt)
+        # The kinds of score to generate, and what the patterns need.
+        kinds = cfg.kinds_in_use()
+        self.kind_weights = torch.tensor([float(cfg.kind_weights.get(kind, 0.0)) for kind in KINDS], device=device)
+        self.random_in_use, self.patterns_in_use = "random" in kinds, kinds != ["random"]
+        step_ticks = round(30.0 / cfg.bpm_range[1] / physics_dt)  # an eighth note at the highest tempo
+        if self.patterns_in_use:
+            if cfg.max_hits < GRID_STEPS:
+                raise ValueError(f"ScoreCfg.max_hits = {cfg.max_hits}: the patterns need {GRID_STEPS} hit times")
+            if step_ticks < 1:
+                raise ValueError(f"ScoreCfg.bpm_range = {cfg.bpm_range!r}: a step of the grid is shorter than a physics step")
+            self.pattern_tables = score_patterns.tables(cfg, drum_names, self.allowed, self.pair_allowed)
         # Shortest time between two hit times of any score `generate` can make.
-        self.min_interval_ticks = self.interval_ticks[0]
+        self.min_interval_ticks = min(([self.interval_ticks[0]] if self.random_in_use else [])
+                                      + ([step_ticks] if self.patterns_in_use else []))
         self.generator = torch.Generator(device=device)
         self.generator.manual_seed(cfg.seed)
 
@@ -78,10 +88,25 @@ class Score:
     # -- writing -------------------------------------------------------------------------------
 
     def generate(self, env_ids: torch.Tensor):
-        """Give the given environments a new score."""
-        ticks, drum, intensity, lengths = score_random.generate(
-            self.cfg, len(env_ids), self.generator, self.allowed, self.pair_allowed, self.lead_ticks, self.interval_ticks)
-        self._store(env_ids, ticks, drum, intensity, KINDS.index("random"), lengths)
+        """Give the given environments a new score, each of a kind drawn by ScoreCfg.kind_weights."""
+        n, g = len(env_ids), self.generator
+        if self.random_in_use:
+            random = score_random.generate(self.cfg, n, g, self.allowed, self.pair_allowed, self.lead_ticks, self.interval_ticks)
+        if not self.patterns_in_use:
+            self._store(env_ids, *random[:3], KINDS.index("random"), random[3])
+            return
+        kind = torch.multinomial(self.kind_weights, n, replacement=True, generator=g)  # (n,)
+        ticks, drum, intensity, lengths = score_patterns.generate(
+            self.cfg, kind, g, self.pattern_tables, self.allowed, self.lead_ticks, self.physics_dt)
+        if self.random_in_use:
+            # Both were made for every environment; each takes the one of its kind.
+            is_random = kind == KINDS.index("random")
+            size = max(ticks.shape[1], random[0].shape[1])
+            ticks = torch.where(is_random[:, None], _widen(random[0], size, 0), _widen(ticks, size, 0))
+            drum = torch.where(is_random[:, None, None], _widen(random[1], size, -1), _widen(drum, size, -1))
+            intensity = torch.where(is_random[:, None, None], _widen(random[2], size, 0.0), _widen(intensity, size, 0.0))
+            lengths = torch.where(is_random, random[3], lengths)
+        self._store(env_ids, ticks, drum, intensity, kind, lengths)
 
     def set(self, env_ids: torch.Tensor, hit_ticks: torch.Tensor, drum_ids: torch.Tensor, intensity: torch.Tensor):
         """Give the given environments this score.
@@ -116,7 +141,7 @@ class Score:
 
     def _store(self, env_ids, ticks, drum, intensity, kind, lengths=None):
         """Write scores into the buffers. ticks: (n, K), drum and intensity: (n, K, 2),
-        K <= max_hits. lengths: (n,) hit times each environment uses, counted from the
+        K <= max_hits. kind: an index of KINDS, or (n,) of them. lengths: (n,) hit times each environment uses, counted from the
         first, at least 1; None = all K. What lies beyond is ignored and becomes padding:
         no time (NO_TICK), no drum (-1), intensity 0."""
         n, hits = ticks.shape
@@ -160,3 +185,12 @@ class Score:
         self.goal_drum.scatter_(3, drum.clamp(min=0)[..., None], used[..., None].float())
         self.target_intensity.copy_(torch.where(used, self.intensity.gather(1, both), 0.0))
         return self.goal_drum, self.time_to_hit, self.target_intensity
+
+
+def _widen(x: torch.Tensor, size: int, value) -> torch.Tensor:
+    """x (n, K, ...) with its second dimension filled up to `size` with `value`."""
+    if x.shape[1] >= size:
+        return x
+    out = x.new_full((x.shape[0], size) + x.shape[2:], value)
+    out[:, :x.shape[1]] = x
+    return out

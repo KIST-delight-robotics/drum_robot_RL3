@@ -254,3 +254,13 @@ def test_reward_and_metrics(env):
     assert 0.0 <= metrics["saturation"] <= 1.0 and metrics["resting"] == 0.0
     assert env.metrics()["episodes"] == 0  # cleared
 
+
+def test_score_of_the_first_training(env):
+    env.reset()
+    score = env.score
+    assert env.cfg.score.kind_weights == {"repeat": 1.0}
+    expected = 500 + 600 * torch.arange(16, device=env.device)  # 16 hits 0.6 s apart from 0.5 s on
+    assert (score.hit_ticks[:, :16] == expected).all() and (score.score_length == 16).all() and (score.end_tick == 10000).all()
+    assert (score.drum_ids[:, :16, 0] == score.drum_ids[:, :1, 0]).all() and (score.drum_ids[..., 1] == -1).all()
+    assert (score.intensity[:, :16, 0] == 0.5).all()
+
