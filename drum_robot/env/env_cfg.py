@@ -12,6 +12,12 @@ from drum_robot.tasks.hit_matcher_cfg import HitMatcherCfg
 from drum_robot.tasks.score_cfg import ScoreCfg
 
 
+# One drum per environment (a different one each), 16 quarter notes at 100 BPM: 0.6 s apart
+# from 0.5 s on, 10 s in all. The simplest task, for tests and for comparison; not what the
+# first training plays.
+REPEAT_SCORE_CFG = ScoreCfg(kind_weights={"repeat": 1.0}, bpm_range=(100, 100), quarter_note_probability=1.0)
+
+
 @configclass
 class DrumEnvCfg:
     sim: SimulationCfg = SIMULATION_CFG  # physics step and device
@@ -42,16 +48,23 @@ class DrumEnvCfg:
     action_scale: float = 1.0  # [rad] per unit of action, every joint
 
     observation: ObservationCfg = ObservationCfg()
-    # What to play. Set for the first training, which only shows whether hitting is learned
-    # at all: one drum per environment (a different one each), 16 quarter notes at 100 BPM,
-    # 0.6 s apart from 0.5 s on, 10 s in all. The training after it mixes the kinds:
+    # What to play. Set for the first training: every kind of score with the same share, the
+    # patterns at 100 BPM (an eighth note 0.3 s), the random scores 0.3 to 0.6 s apart,
+    # intensity 0.5. A score lasts 5.5 to 10.3 s. Planned for later:
     #   ScoreCfg(kind_weights={"repeat": 0.1, "rudiment": 0.1, "groove": 0.3, "groove_fill": 0.1,
     #                          "syncopation": 0.1, "random": 0.3})   with the default 60 to 120 BPM
-    score: ScoreCfg = ScoreCfg(kind_weights={"repeat": 1.0}, bpm_range=(100, 100), quarter_note_probability=1.0)
+    score: ScoreCfg = ScoreCfg(
+        kind_weights={"repeat": 1.0, "rudiment": 1.0, "groove": 1.0, "groove_fill": 1.0, "syncopation": 1.0, "random": 1.0},
+        bpm_range=(100, 100),
+        quarter_note_probability=0.5,
+        intensity_range=(0.5, 0.5),
+        interval_s=(0.3, 0.6),
+        max_hits=32,
+        num_hits=16,
+    )
     matcher: HitMatcherCfg = HitMatcherCfg()
     reward: RewardCfg = RewardCfg()
 
     # Time limit from outside [s]; None = none. An episode ends by itself when its score is
-    # over, after 10 s with the score of the first training (terminated); this limit ends it
-    # earlier (truncated).
+    # over (terminated); this limit ends it earlier (truncated).
     episode_length_s: float | None = None

@@ -14,7 +14,7 @@ import pytest
 import torch
 
 from drum_robot.env.drum_env import DrumEnv
-from drum_robot.env.env_cfg import DrumEnvCfg
+from drum_robot.env.env_cfg import REPEAT_SCORE_CFG, DrumEnvCfg
 from drum_robot.sensors.contact_cfg import ZONES
 from drum_robot.state import stick_state
 
@@ -29,7 +29,8 @@ STRIKE_STEPS = 60  # policy steps: the arm first has to travel there from the st
 
 @pytest.fixture(scope="module")
 def env():
-    cfg = DrumEnvCfg(num_envs=NUM_ENVS)
+    # One repeated drum: every environment has the same hit times, which the tests count on.
+    cfg = DrumEnvCfg(num_envs=NUM_ENVS, score=REPEAT_SCORE_CFG)
     cfg.episode_length_s = EPISODE_STEPS * cfg.decimation * cfg.sim.dt
     environment = DrumEnv(cfg)
     yield environment
@@ -255,7 +256,14 @@ def test_reward_and_metrics(env):
     assert env.metrics()["episodes"] == 0  # cleared
 
 
-def test_score_of_the_first_training(env):
+def test_score_settings(env):
+    # The first training plays every kind of score with the same share, at 100 BPM.
+    first = DrumEnvCfg().score
+    assert set(first.kind_weights) == {"repeat", "rudiment", "groove", "groove_fill", "syncopation", "random"}
+    assert set(first.kind_weights.values()) == {1.0} and first.bpm_range == (100, 100) and first.quarter_note_probability == 0.5
+    assert first.intensity_range == (0.5, 0.5) and first.interval_s == (0.3, 0.6) and (first.max_hits, first.num_hits) == (32, 16)
+    assert first.max_duration_s() == pytest.approx(0.5 + 31 * 0.3 + 0.5)
+    # The tests use one repeated drum.
     env.reset()
     score = env.score
     assert env.cfg.score.kind_weights == {"repeat": 1.0}
