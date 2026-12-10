@@ -7,7 +7,10 @@ from dataclasses import dataclass, field
 
 @dataclass
 class ScoreCfg:
-    # Hit times of one score.
+    # Hit times a score can hold: the size of the buffers. A score may use fewer; the
+    # rest is padding.
+    max_hits: int = 32
+    # Hit times of a random score.
     num_hits: int = 16
     # Time before the first hit [s].
     lead_in_s: float = 0.5
@@ -38,9 +41,11 @@ class ScoreCfg:
             if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or not low <= value <= high:
                 raise ValueError(f"ScoreCfg.{name} = {value!r}: expected a number from {low} to {high}")
 
-        for name in ("num_hits", "future_hits"):
+        for name in ("max_hits", "num_hits", "future_hits"):
             if isinstance(getattr(self, name), bool) or not isinstance(getattr(self, name), int) or getattr(self, name) < 1:
                 raise ValueError(f"ScoreCfg.{name} = {getattr(self, name)!r}: expected a whole number of at least 1")
+        if self.num_hits > self.max_hits:
+            raise ValueError(f"ScoreCfg.num_hits = {self.num_hits} does not fit in max_hits = {self.max_hits}")
         if isinstance(self.seed, bool) or not isinstance(self.seed, int):
             raise ValueError(f"ScoreCfg.seed = {self.seed!r}: expected a whole number")
         number("lead_in_s", self.lead_in_s)

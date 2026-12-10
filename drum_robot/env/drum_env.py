@@ -124,8 +124,8 @@ class DrumEnv:
         if self.score.tail_ticks < tolerance:
             raise ValueError("ScoreCfg.tail_s is shorter than HitMatcherCfg.timing_tolerance_s: "
                              "the episode would end before the last target can be answered or missed")
-        if self.score.interval_ticks[0] <= 2 * tolerance:
-            raise ValueError("ScoreCfg.interval_s is not longer than twice HitMatcherCfg.timing_tolerance_s: "
+        if self.score.min_interval_ticks <= 2 * tolerance:
+            raise ValueError("The shortest interval of the score is not longer than twice HitMatcherCfg.timing_tolerance_s: "
                              "the time windows of two targets would overlap")
         self.num_obs = self.observation.size
         self.obs = self.observation.obs  # (N, num_obs), refreshed by step and reset

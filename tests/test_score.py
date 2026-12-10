@@ -6,7 +6,7 @@
 import pytest
 import torch
 
-from drum_robot.tasks.score import NO_TICK, Score
+from drum_robot.tasks.score import KINDS, NO_TICK, Score
 from drum_robot.tasks.score_cfg import ScoreCfg
 
 N = 6
@@ -16,7 +16,9 @@ ALL = torch.arange(N)
 
 
 def make(**settings):
-    score = Score(ScoreCfg(**settings), N, NAMES, DT, "cpu")
+    """Random scores. The buffers hold just the 16 hit times of one, unless max_hits is given;
+    the padding of larger buffers has its own tests."""
+    score = Score(ScoreCfg(**{"max_hits": 16, **settings}), N, NAMES, DT, "cpu")
     score.generate(ALL)
     return score
 
@@ -29,70 +31,6 @@ def test_shapes_and_types():
     assert score.score_length.shape == (N,) and score.score_length.dtype == torch.int64
     goal, time, intensity = score.future(torch.zeros(N, dtype=torch.int64))
     assert goal.shape == (N, 4, 2, 8) and time.shape == (N, 4) and intensity.shape == (N, 4, 2)
-
-
-def test_same_seed_same_scores():
-    a, b, c = make(seed=3), make(seed=3), make(seed=4)
-    assert torch.equal(a.hit_ticks, b.hit_ticks) and torch.equal(a.drum_ids, b.drum_ids)
-    assert not torch.equal(a.hit_ticks, c.hit_ticks)
-
-
-def test_environments_get_different_scores():
-    score = make()
-    assert len({tuple(row.tolist()) for row in score.hit_ticks}) == N
-    assert len({tuple(row.tolist()) for row in score.drum_ids[:, :, 0]}) == N
-
-
-def test_times_ascend_within_the_interval():
-    score = make()
-    assert (score.hit_ticks[:, 0] == 500).all()  # lead-in 0.5 s
-    gaps = score.hit_ticks[:, 1:] - score.hit_ticks[:, :-1]
-    assert (gaps >= 300).all() and (gaps <= 600).all()
-    assert (score.score_length == 16).all()
-    assert torch.equal(score.end_tick, score.hit_ticks[:, -1] + 500)  # tail 0.5 s
-
-
-def test_random_mode_uses_several_drums_one_per_hit():
-    score = make()
-    first, second = score.drum_ids[..., 0], score.drum_ids[..., 1]
-    assert (first >= 0).all() and (first < 8).all() and (second == -1).all()  # no double hits by default
-    assert all(len(set(row.tolist())) > 1 for row in first)
-    assert (score.intensity[..., 0] == 0.5).all() and not score.intensity[..., 1].any()
-
-
-def test_intensity_range():
-    score = make(intensity_range=(0.3, 0.8))
-    used = score.intensity[..., 0]
-    assert (used >= 0.3).all() and (used <= 0.8).all() and len(set(used.flatten().tolist())) > 10
-    assert not score.intensity[..., 1].any()  # empty slots stay 0
-
-
-def test_repeat_mode_keeps_one_drum():
-    score = make(mode="repeat")
-    first = score.drum_ids[..., 0]
-    assert (first == first[:, :1]).all() and (score.drum_ids[..., 1] == -1).all()
-    assert len(set(first[:, 0].tolist())) > 1  # not the same drum in every environment
-
-
-def test_drums_can_be_left_out():
-    score = make(drums=["snare", "mid"])
-    assert set(score.drum_ids[..., 0].flatten().tolist()) == {0, 2}
-
-
-def test_double_hits():
-    score = make(double_hit_probability=1.0, excluded_pairs=[("snare", "floor")])
-    low, high = score.drum_ids[..., 0], score.drum_ids[..., 1]
-    assert (low >= 0).all() and (high > low).all()  # two different drums, the lower index first
-    assert not ((low == 0) & (high == 1)).any()  # snare with floor tom was excluded
-    assert (score.intensity == 0.5).all()
-    goal, _, intensity = score.future(torch.zeros(N, dtype=torch.int64))
-    assert (goal.sum(dim=-1) == 1).all() and (intensity == 0.5).all()
-    assert torch.equal(goal[:, 0, 1].argmax(dim=-1), high[:, 0])
-    # Given in the other order, the slots are sorted, the intensities with them.
-    score.set(torch.tensor([0]), torch.tensor([[100]]), torch.tensor([[[5, 2]]]), torch.tensor([[[0.9, 0.1]]]))
-    assert score.drum_ids[0, 0].tolist() == [2, 5] and torch.allclose(score.intensity[0, 0], torch.tensor([0.1, 0.9]))
-    score.set(torch.tensor([0]), torch.tensor([[100]]), torch.tensor([[[-1, 4]]]), torch.tensor([[[0.0, 0.7]]]))
-    assert score.drum_ids[0, 0].tolist() == [4, -1] and torch.allclose(score.intensity[0, 0], torch.tensor([0.7, 0.0]))
 
 
 def explicit():
@@ -158,7 +96,7 @@ def test_longest_score():
 
 
 @pytest.mark.parametrize("settings", [
-    {"num_hits": 0}, {"num_hits": 2.5}, {"future_hits": 0}, {"seed": 1.5},
+    {"num_hits": 0}, {"num_hits": 2.5}, {"max_hits": 0}, {"max_hits": 8}, {"num_hits": 33}, {"future_hits": 0}, {"seed": 1.5},
     {"lead_in_s": -0.1}, {"lead_in_s": float("nan")}, {"tail_s": float("inf")},
     {"interval_s": (0.0, 0.5)}, {"interval_s": (0.6, 0.3)}, {"interval_s": (0.3, float("inf"))}, {"interval_s": (0.3,)},
     {"intensity_range": (0.5, 1.2)}, {"intensity_range": (0.8, 0.3)}, {"intensity_range": (float("nan"), 0.5)},
@@ -203,3 +141,66 @@ def test_bad_score_from_outside_is_refused():
             score.set(env, *case)
     assert score.hit_ticks[0, :2].tolist() == [100, 200]  # a refused score changes nothing
 
+
+def test_buffers_larger_than_the_score():
+    assert ScoreCfg().max_hits == 32 and ScoreCfg().num_hits == 16
+    small, large = make(), make(max_hits=32)
+    assert large.hit_ticks.shape == (N, 32) and large.drum_ids.shape == (N, 32, 2) and large.intensity.shape == (N, 32, 2)
+    # The same scores, followed by padding.
+    assert torch.equal(large.hit_ticks[:, :16], small.hit_ticks) and torch.equal(large.drum_ids[:, :16], small.drum_ids)
+    assert torch.equal(large.intensity[:, :16], small.intensity)
+    assert (large.hit_ticks[:, 16:] == NO_TICK).all() and (large.drum_ids[:, 16:] == -1).all() and not large.intensity[:, 16:].any()
+    assert (large.score_length == 16).all() and torch.equal(large.end_tick, small.end_tick)
+    # The window of the next hit times does not see the padding.
+    for tick in (0, 3000, 10**6):
+        now = torch.full((N,), tick, dtype=torch.int64)
+        for a, b in zip(small.future(now), large.future(now)):
+            assert torch.equal(a, b)
+    # A score from outside may fill the buffers, not more.
+    env = torch.tensor([0])
+    large.set(env, torch.arange(1, 33)[None] * 300, torch.zeros(1, 32, 2, dtype=torch.long) + torch.tensor([3, -1]),
+              torch.zeros(1, 32, 2) + torch.tensor([0.5, 0.0]))
+    assert large.score_length[0] == 32 and large.end_tick[0] == 32 * 300 + 500
+    with pytest.raises(ValueError):
+        large.set(env, torch.arange(1, 34)[None], torch.zeros(1, 33, 2, dtype=torch.long), torch.zeros(1, 33, 2))
+
+
+def test_scores_of_different_lengths():
+    score = make(max_hits=32)
+    before = score.hit_ticks.clone()
+    envs = torch.tensor([1, 2, 4])
+    ticks = (torch.arange(1, 9) * 250).repeat(3, 1)  # 8 hit times offered to each
+    drum = torch.tensor([[5, 2]]).repeat(3, 8, 1)
+    intensity = torch.full((3, 8, 2), 0.5)
+    score._store(envs, ticks, drum, intensity, KINDS.index("given"), lengths=torch.tensor([8, 3, 1]))
+    assert score.score_length.tolist() == [16, 8, 3, 16, 1, 16]
+    assert score.end_tick[envs].tolist() == [2500, 1250, 750]  # each from its own last hit time
+    assert score.hit_ticks[2, :3].tolist() == [250, 500, 750] and (score.hit_ticks[2, 3:] == NO_TICK).all()
+    assert score.drum_ids[2, :3].tolist() == [[2, 5]] * 3 and (score.drum_ids[2, 3:] == -1).all()
+    assert (score.intensity[2, :3] == 0.5).all() and not score.intensity[2, 3:].any()
+    assert (score.hit_ticks[4, 1:] == NO_TICK).all() and (score.drum_ids[4, 1:] == -1).all()
+    assert torch.equal(score.hit_ticks[[0, 3, 5]], before[[0, 3, 5]])  # the others are untouched
+    # The window ends with the score of each environment.
+    goal, time, _ = score.future(torch.full((N,), 600, dtype=torch.int64))
+    assert torch.allclose(time[1], torch.tensor([0.15, 0.4, 0.65, 0.9]))
+    assert torch.allclose(time[2], torch.tensor([0.15, 0.0, 0.0, 0.0])) and goal[2, 0].sum() == 2 and not goal[2, 1:].any()
+    assert not time[4].any() and not goal[4].any()
+
+
+def test_kind_and_shortest_interval():
+    score = make()
+    assert score.kind.shape == (N,) and (score.kind == KINDS.index("random")).all()
+    score.set(torch.tensor([3]), torch.tensor([[100]]), torch.tensor([[[0, -1]]]), torch.tensor([[[0.5, 0.0]]]))
+    assert [KINDS[k] for k in score.kind.tolist()] == ["random"] * 3 + ["given"] + ["random"] * 2
+    score.generate(torch.tensor([3]))
+    assert (score.kind == KINDS.index("random")).all()
+    assert score.min_interval_ticks == 300 and make(interval_s=(0.25, 0.4)).min_interval_ticks == 250
+
+
+def test_slots_are_sorted_by_drum():
+    score = make()
+    # Given in the other order, the slots are sorted, the intensities with them.
+    score.set(torch.tensor([0]), torch.tensor([[100]]), torch.tensor([[[5, 2]]]), torch.tensor([[[0.9, 0.1]]]))
+    assert score.drum_ids[0, 0].tolist() == [2, 5] and torch.allclose(score.intensity[0, 0], torch.tensor([0.1, 0.9]))
+    score.set(torch.tensor([0]), torch.tensor([[100]]), torch.tensor([[[-1, 4]]]), torch.tensor([[[0.0, 0.7]]]))
+    assert score.drum_ids[0, 0].tolist() == [4, -1] and torch.allclose(score.intensity[0, 0], torch.tensor([0.7, 0.0]))

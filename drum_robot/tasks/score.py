@@ -16,10 +16,14 @@ import math
 
 import torch
 
+from drum_robot.tasks import score_random
 from drum_robot.tasks.score_cfg import ScoreCfg
 
 NO_TICK = torch.iinfo(torch.int64).max  # hit time of an unused entry
 
+
+# Where a score came from; `Score.kind` holds the index. "given": put in with `set`.
+KINDS = ["given", "random"]
 
 class Score:
     def __init__(self, cfg: ScoreCfg, num_envs: int, drum_names: list[str], physics_dt: float, device):
@@ -37,7 +41,7 @@ class Score:
                              "two hit times would fall on the same tick")
         self.cfg, self.num_envs, self.physics_dt, self.device = cfg, num_envs, physics_dt, device
         self.num_drums = len(drum_names)
-        size, drums, window = cfg.num_hits, len(drum_names), cfg.future_hits
+        size, drums, window = cfg.max_hits, len(drum_names), cfg.future_hits
 
         # The scores, kept for the whole episode.
         self.hit_ticks = torch.full((num_envs, size), NO_TICK, dtype=torch.int64, device=device)  # (N, S)
@@ -45,6 +49,7 @@ class Score:
         self.intensity = torch.zeros(num_envs, size, 2, device=device)  # (N, S, 2)
         self.score_length = torch.zeros(num_envs, dtype=torch.int64, device=device)  # (N,) hit times in use
         self.end_tick = torch.zeros(num_envs, dtype=torch.int64, device=device)  # (N,) last hit + tail
+        self.kind = torch.zeros(num_envs, dtype=torch.int64, device=device)  # (N,) index in KINDS
 
         # Drums to draw from, and which two may be asked for at once: (D, D), 1 = allowed.
         names = drum_names if cfg.drums is None else cfg.drums
@@ -59,6 +64,8 @@ class Score:
         self.lead_ticks = round(cfg.lead_in_s / physics_dt)
         self.interval_ticks = (round(cfg.interval_s[0] / physics_dt), round(cfg.interval_s[1] / physics_dt))
         self.tail_ticks = round(cfg.tail_s / physics_dt)
+        # Shortest time between two hit times of any score `generate` can make.
+        self.min_interval_ticks = self.interval_ticks[0]
         self.generator = torch.Generator(device=device)
         self.generator.manual_seed(cfg.seed)
 
@@ -71,43 +78,23 @@ class Score:
     # -- writing -------------------------------------------------------------------------------
 
     def generate(self, env_ids: torch.Tensor):
-        """Give the given environments a new random score."""
-        cfg, n, size, g = self.cfg, len(env_ids), self.cfg.num_hits, self.generator
-        low, high = self.interval_ticks
-        ticks = torch.empty(n, size, dtype=torch.int64, device=self.device)
-        ticks[:, 0] = self.lead_ticks
-        if size > 1:
-            gaps = torch.randint(low, high + 1, (n, size - 1), generator=g, device=self.device)
-            ticks[:, 1:] = self.lead_ticks + gaps.cumsum(dim=1)
-
-        draws = 1 if cfg.mode == "repeat" else size
-        pick = torch.randint(0, len(self.allowed), (n, draws), generator=g, device=self.device)
-        first = self.allowed[pick].expand(n, size)
-        second = torch.full((n, size), -1, dtype=torch.int64, device=self.device)
-        if cfg.double_hit_probability > 0:
-            weights = self.pair_allowed[first.reshape(-1)]  # (n * S, D) partners of the first drum
-            has_partner = weights.sum(dim=1) > 0
-            weights = torch.where(has_partner[:, None], weights, torch.ones_like(weights))  # multinomial needs a nonzero row
-            partner = torch.multinomial(weights, 1, generator=g).reshape(n, size)
-            double = torch.rand(n, size, generator=g, device=self.device) < cfg.double_hit_probability
-            second = torch.where(double & has_partner.reshape(n, size), partner, second)
-        drum = torch.stack([first, second], dim=-1)
-        low, high = cfg.intensity_range
-        intensity = low + (high - low) * torch.rand(n, size, 2, generator=g, device=self.device)
-        self._store(env_ids, ticks, drum, (drum >= 0).float() * intensity)
+        """Give the given environments a new score."""
+        ticks, drum, intensity, lengths = score_random.generate(
+            self.cfg, len(env_ids), self.generator, self.allowed, self.pair_allowed, self.lead_ticks, self.interval_ticks)
+        self._store(env_ids, ticks, drum, intensity, KINDS.index("random"), lengths)
 
     def set(self, env_ids: torch.Tensor, hit_ticks: torch.Tensor, drum_ids: torch.Tensor, intensity: torch.Tensor):
         """Give the given environments this score.
 
         hit_ticks: (n, K) at least 0 and strictly ascending. drum_ids: (n, K, 2), -1 = empty
         slot; at least one drum per hit time. intensity: (n, K, 2) from 0 to 1, 0 in an empty
-        slot. 1 <= K <= ScoreCfg.num_hits. Checked here, as the score comes from outside;
+        slot. 1 <= K <= ScoreCfg.max_hits. Checked here, as the score comes from outside;
         `generate` builds its own and does not check.
         """
         n = len(env_ids)
         hits = hit_ticks.shape[1] if hit_ticks.dim() == 2 else -1
-        if hit_ticks.shape != (n, hits) or not 1 <= hits <= self.cfg.num_hits:
-            raise ValueError(f"hit_ticks has shape {tuple(hit_ticks.shape)}: expected ({n}, K) with K from 1 to {self.cfg.num_hits}")
+        if hit_ticks.shape != (n, hits) or not 1 <= hits <= self.cfg.max_hits:
+            raise ValueError(f"hit_ticks has shape {tuple(hit_ticks.shape)}: expected ({n}, K) with K from 1 to {self.cfg.max_hits}")
         if drum_ids.shape != (n, hits, 2) or intensity.shape != (n, hits, 2):
             raise ValueError(f"drum_ids {tuple(drum_ids.shape)} and intensity {tuple(intensity.shape)}: expected ({n}, {hits}, 2)")
         if hit_ticks.dtype != torch.int64 or drum_ids.dtype != torch.int64 or not intensity.is_floating_point():
@@ -125,20 +112,29 @@ class Score:
             raise ValueError("intensity has to be from 0 to 1")
         if (intensity[drum_ids < 0] != 0).any():
             raise ValueError("the intensity of an empty slot has to be 0")
-        self._store(env_ids, hit_ticks, drum_ids, intensity)
+        self._store(env_ids, hit_ticks, drum_ids, intensity, KINDS.index("given"))
 
-    def _store(self, env_ids, ticks, drum, intensity):
-        hits = ticks.shape[1]
+    def _store(self, env_ids, ticks, drum, intensity, kind, lengths=None):
+        """Write scores into the buffers. ticks: (n, K), drum and intensity: (n, K, 2),
+        K <= max_hits. lengths: (n,) hit times each environment uses, counted from the
+        first, at least 1; None = all K. What lies beyond is ignored and becomes padding:
+        no time (NO_TICK), no drum (-1), intensity 0."""
+        n, hits = ticks.shape
+        if lengths is None:
+            lengths = torch.full((n,), hits, dtype=torch.int64, device=ticks.device)
+        used = torch.arange(hits, device=ticks.device) < lengths[:, None]  # (n, K)
+        drum = torch.where(used[:, :, None], drum, -1)
         # Slot order: lower drum index first, empty slots last; the intensities follow.
         order = torch.where(drum < 0, NO_TICK, drum).argsort(dim=-1)
         self.hit_ticks[env_ids] = NO_TICK
         self.drum_ids[env_ids] = -1
         self.intensity[env_ids] = 0.0
-        self.hit_ticks[env_ids, :hits] = ticks
+        self.hit_ticks[env_ids, :hits] = torch.where(used, ticks, NO_TICK)
         self.drum_ids[env_ids, :hits] = drum.gather(-1, order)
-        self.intensity[env_ids, :hits] = intensity.gather(-1, order)
-        self.score_length[env_ids] = hits
-        self.end_tick[env_ids] = ticks[:, -1] + self.tail_ticks
+        self.intensity[env_ids, :hits] = (intensity * (drum >= 0)).gather(-1, order)
+        self.score_length[env_ids] = lengths
+        self.end_tick[env_ids] = ticks.gather(1, lengths[:, None] - 1).squeeze(1) + self.tail_ticks
+        self.kind[env_ids] = kind
 
     # -- reading -------------------------------------------------------------------------------
 

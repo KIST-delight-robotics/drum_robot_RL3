@@ -5,6 +5,7 @@
 """
 
 import argparse
+import dataclasses
 import time
 
 from isaaclab.app import AppLauncher
@@ -12,6 +13,7 @@ from isaaclab.app import AppLauncher
 parser = argparse.ArgumentParser(description="Check the drum environment.")
 parser.add_argument("--num_envs", type=int, default=1)
 parser.add_argument("--speed_steps", type=int, default=200, help="Policy steps of the speed measurement.")
+parser.add_argument("--max_hits", type=int, default=None, help="Hit times a score can hold; default: as in ScoreCfg.")
 AppLauncher.add_app_launcher_args(parser)
 args = parser.parse_args()
 simulation_app = AppLauncher(args).app
@@ -54,7 +56,10 @@ STRIKE_STEPS = 60  # policy steps: the arms first have to travel there from the 
 
 
 def main():
-    env = DrumEnv(DrumEnvCfg(num_envs=args.num_envs, episode_length_s=EPISODE_S))
+    cfg = DrumEnvCfg(num_envs=args.num_envs, episode_length_s=EPISODE_S)
+    if args.max_hits is not None:
+        cfg.score = dataclasses.replace(cfg.score, max_hits=args.max_hits)
+    env = DrumEnv(cfg)
     n, a, d = env.num_envs, env.num_actions, env.cfg.decimation
     robot = env.robot
     zero = torch.zeros(n, a, device=env.device)
@@ -168,8 +173,10 @@ def main():
         env.step(0.5 * torch.randn(n, a, device=env.device))
     torch.cuda.synchronize() if "cuda" in str(env.device) else None
     t0 = time.perf_counter()
-    for _ in range(args.speed_steps):
-        env.step(0.5 * torch.randn(n, a, device=env.device))
+    ended = torch.zeros(args.speed_steps, device=env.device)  # environments reset at each step
+    for k in range(args.speed_steps):
+        terminated, truncated = env.step(0.5 * torch.randn(n, a, device=env.device))
+        ended[k] = (terminated | truncated).sum()
     torch.cuda.synchronize() if "cuda" in str(env.device) else None
     elapsed = time.perf_counter() - t0
     per_step = elapsed / args.speed_steps
@@ -177,7 +184,9 @@ def main():
         f"{n / per_step:,.0f} environment steps/s, {n * env.policy_dt / per_step:.1f} x real time in total")
     # Where the time of a physics step goes.
     sync = torch.cuda.synchronize if "cuda" in str(env.device) else (lambda: None)
-    parts = {"write + physics": 0.0, "scene update (sensors)": 0.0, "stick state + hit detector + buffers": 0.0}
+    say(f"score buffers: {env.score.hit_ticks.shape[1]} hit times, {int(env.score.score_length.max())} in use; "
+        f"resets: at {(ended > 0).float().mean().item():.1%} of the steps, {ended.mean().item():.1f} environments per step on average")
+    parts = {"write + physics": 0.0, "scene update (sensors)": 0.0, "stick state + hit detector + buffers": 0.0, "hit matcher": 0.0}
     rounds = 200
     for k in range(rounds):
         sync(); t = time.perf_counter()
@@ -190,8 +199,28 @@ def main():
                                  stick_state.tip_velocity(robot, env.tip_ids))
         for name, field in EVENT_FIELDS.items():
             env.events[name][k % d] = getattr(hits, field)
-        sync(); parts["stick state + hit detector + buffers"] += time.perf_counter() - t
+        sync(); parts["stick state + hit detector + buffers"] += time.perf_counter() - t; t = time.perf_counter()
+        if k % d == 0:
+            env.matcher.begin()
+        env.matcher.step(hits.physics_step, hits.hit, hits.speed, hits.distance)
+        sync(); parts["hit matcher"] += time.perf_counter() - t
     say("per physics step: " + ", ".join(f"{name} {value / rounds * 1e3:.2f} ms" for name, value in parts.items()))
+    # Once per policy step, and a reset.
+    tips = stick_state.tip_position(robot, env.tip_ids)
+    resting = env.events["tip_resting"] | env.events["body_resting"]
+    sync(); t = time.perf_counter()
+    for _ in range(rounds):
+        env.reward.compute(tips, resting, env.actions, env.last_actions)
+    sync(); reward_time = (time.perf_counter() - t) / rounds
+    few = env.all_envs[:max(1, n // 100)]
+    resets = {}
+    for name, ids in (("all environments", env.all_envs), (f"{len(few)} of them", few)):
+        sync(); t = time.perf_counter()
+        for _ in range(10):
+            env.reset(ids)
+        sync(); resets[name] = (time.perf_counter() - t) / 10
+    say(f"per policy step: reward {reward_time * 1e3:.2f} ms; one reset: "
+        + ", ".join(f"{name} {value * 1e3:.2f} ms" for name, value in resets.items()))
     env.close()
 
 
