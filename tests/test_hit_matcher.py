@@ -241,8 +241,26 @@ def test_bad_settings_are_refused():
     for value in (-0.01, float("nan"), float("inf"), "0.05"):
         with pytest.raises(ValueError):
             HitMatcherCfg(timing_tolerance_s=value)
+        with pytest.raises(ValueError):
+            HitMatcherCfg(min_hit_speed=value)
     score = Score(ScoreCfg(), N, NAMES, DT, "cpu")
     for dt in (0.0, -0.001, float("nan")):
         with pytest.raises(ValueError):
             HitMatcher(HitMatcherCfg(), score, DRUM_OF_ZONE, 8, dt)
+
+
+def test_slow_contact_is_no_hit():
+    assert HitMatcherCfg().min_hit_speed == 0.5
+    # Laid on the drum at the right time: not correct, not wrong, and the target is missed.
+    run = Run([(1000, 0)]).play({1000: [hit(LEFT, 0, speed=0.42)]}, 1200)
+    assert run.totals() == (0, 0, 1)
+    # On a drum that was not asked for: not a wrong hit either.
+    run = Run([(1000, 0)]).play({1000: [hit(LEFT, 3, speed=0.2)]}, 1040)
+    assert run.totals() == (0, 0, 0)
+    # The target stays pending: a real hit after the slow contact still answers it.
+    run = Run([(1000, 0)]).play({990: [hit(LEFT, 0, speed=0.3)], 1020: [hit(RIGHT, 0, speed=1.5)]}, 1200)
+    assert run.totals() == (1, 0, 0) and run.matcher.actual_tick[0, 0, 0] == 1020 and run.matcher.stick[0, 0, 0] == RIGHT
+    # Exactly the lowest speed counts.
+    assert Run([(1000, 0)]).play({1000: [hit(LEFT, 0, speed=0.5)]}, 1200).totals() == (1, 0, 0)
+    assert Run([(1000, 0)]).play({1000: [hit(LEFT, 0, speed=0.49)]}, 1200).totals() == (0, 0, 1)
 

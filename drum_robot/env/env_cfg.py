@@ -41,10 +41,16 @@ class DrumEnvCfg:
     action_scale: float = 1.0  # [rad] per unit of action, every joint
 
     observation: ObservationCfg = ObservationCfg()
-    score: ScoreCfg = ScoreCfg()
+    # Stages of training, easiest first; A is set. Only these settings change between them.
+    #   A  one drum repeated (a different one per environment), 0.6 s apart
+    #   B  one drum repeated, 0.3 to 0.6 s apart       interval_s=(0.3, 0.6)
+    #   C  drums drawn anew for every hit, 0.6 s apart  mode="random"
+    #   D  drums drawn anew, 0.3 to 0.6 s apart
+    #   E  with two drums at once                       double_hit_probability > 0
+    score: ScoreCfg = ScoreCfg(mode="repeat", interval_s=(0.6, 0.6))
     matcher: HitMatcherCfg = HitMatcherCfg()
 
     # Time limit from outside [s]; None = none. An episode ends by itself when its score is
-    # over, after 5.5 to 10 s with the default settings (terminated); this limit ends it
-    # earlier (truncated).
+    # over, after 10 s with the settings of stage A (terminated); this limit ends it earlier
+    # (truncated).
     episode_length_s: float | None = None

@@ -176,9 +176,11 @@ def test_observation_shows_the_score(env):
     assert torch.allclose(env.obs[:, s["time_to_hit"]][:, 0], torch.full((NUM_ENVS,), 0.5, device=env.device))
     env.step(zero(env))
     assert torch.allclose(env.obs[:, s["time_to_hit"]][:, 0], torch.full((NUM_ENVS,), 0.49, device=env.device))
-    before = env.score.hit_ticks.clone()
-    env.reset(torch.tensor([2], device=env.device))  # a new score for environment 2 only
-    assert torch.equal(env.score.hit_ticks[[0, 1, 3]], before[[0, 1, 3]]) and not torch.equal(env.score.hit_ticks[2], before[2])
+    # A new score for environment 2 only. With hit times at fixed intervals every score has
+    # the same times, so the old scores are marked to tell them from a new one.
+    env.score.hit_ticks[:, 0] = 7
+    env.reset(torch.tensor([2], device=env.device))
+    assert env.score.hit_ticks[:, 0].tolist() == [7, 7, env.score.lead_ticks, 7]
 
 
 def test_default_episode_does_not_cut_the_score():
@@ -189,12 +191,12 @@ def test_default_episode_does_not_cut_the_score():
 def test_end_of_the_score_terminates_that_environment(env):
     env.reset()
     env.score.end_tick[1] = 3 * env.cfg.decimation  # environment 1: the score is over after 3 policy steps
-    old = env.score.hit_ticks[1].clone()
+    env.score.hit_ticks[:, 0] = 7  # marks the old scores (see test_observation_shows_the_score)
     for k in range(1, 4):
         terminated, truncated = env.step(zero(env))
         assert terminated.tolist() == [False, k == 3, False, False] and not truncated.any()
     assert env.episode_step.tolist() == [3, 0, 3, 3]
-    assert not torch.equal(env.score.hit_ticks[1], old)  # a new score
+    assert env.score.hit_ticks[:, 0].tolist() == [7, env.score.lead_ticks, 7, 7]  # a new score for environment 1 only
     assert int(env.score.end_tick[1]) >= 5500  # of full length again
 
 

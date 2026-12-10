@@ -9,10 +9,12 @@ It sorts what happened into three kinds of event and gives no reward:
               on a target already answered, a hit after the score
     missed    a target whose time, tolerance included, went by without a hit
 
-A hit is what the hit detector calls `hit`: the tip coming down on a played zone. Its other
-events (off_center, tip_bad_zone, body_touch) are neither correct nor wrong here. Which
-stick hit does not matter, and neither does how hard: the stick, the speed and the place of
-a correct hit are kept for the reward to judge.
+A hit is what the hit detector calls `hit`, the tip coming down on a played zone, at no
+less than HitMatcherCfg.min_hit_speed. A slower contact is neither correct nor wrong and
+leaves its target pending: laying the stick on the drum does not answer a target. The
+detector's other events (off_center, tip_bad_zone, body_touch) are neither correct nor
+wrong either. Which stick hit does not matter, and beyond the lowest speed neither does
+how hard: the stick, the speed and the place of a correct hit are kept for the reward.
 
 A stick that hits several zones of one drum in the same physics step hits once. Two sticks
 on one drum in the same step are two hits.
@@ -92,6 +94,7 @@ class HitMatcher:
         (N, 2, Z) of the hit detector's result for this step.
         """
         num_envs, targets = tick.shape[0], self.num_targets
+        hit = hit & (speed >= self.cfg.min_hit_speed)  # speed: towards the surface, as the detector gives it
         # Hits per stick and drum. The detector measures speed and distance per drum and
         # writes them to every zone of it that the tip started to touch, so the zones of one
         # hit carry the same two numbers; the lowest zone that was hit stands for the hit.
