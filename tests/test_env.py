@@ -165,3 +165,44 @@ def test_observation_follows_the_robot(env):
     assert not torch.allclose(env.obs[:, s["joint_pos"]][:, -9:], pose, atol=1e-5)  # the newest frame moved
     assert torch.allclose(env.obs[:, s["joint_pos"]][:, :9], pose, atol=1e-5)  # the oldest did not
 
+
+def test_observation_shows_the_score(env):
+    env.reset()
+    s = env.observation.slices
+    assert int(env.score.score_length.min()) == env.cfg.score.num_hits
+    first = env.score.drum_ids[:, 0, 0]  # first drum of every environment
+    goal = env.obs[:, s["goal_drum"]].reshape(NUM_ENVS, 4, 2, 8)
+    assert torch.equal(goal[:, 0, 0].argmax(dim=-1), first) and (goal.sum(dim=-1)[:, :, 0] == 1).all()
+    assert torch.allclose(env.obs[:, s["time_to_hit"]][:, 0], torch.full((NUM_ENVS,), 0.5, device=env.device))
+    env.step(zero(env))
+    assert torch.allclose(env.obs[:, s["time_to_hit"]][:, 0], torch.full((NUM_ENVS,), 0.49, device=env.device))
+    before = env.score.hit_ticks.clone()
+    env.reset(torch.tensor([2], device=env.device))  # a new score for environment 2 only
+    assert torch.equal(env.score.hit_ticks[[0, 1, 3]], before[[0, 1, 3]]) and not torch.equal(env.score.hit_ticks[2], before[2])
+
+
+def test_default_episode_does_not_cut_the_score():
+    cfg = DrumEnvCfg()
+    assert cfg.episode_length_s is None or cfg.episode_length_s >= cfg.score.max_duration_s()
+
+
+def test_end_of_the_score_terminates_that_environment(env):
+    env.reset()
+    env.score.end_tick[1] = 3 * env.cfg.decimation  # environment 1: the score is over after 3 policy steps
+    old = env.score.hit_ticks[1].clone()
+    for k in range(1, 4):
+        terminated, truncated = env.step(zero(env))
+        assert terminated.tolist() == [False, k == 3, False, False] and not truncated.any()
+    assert env.episode_step.tolist() == [3, 0, 3, 3]
+    assert not torch.equal(env.score.hit_ticks[1], old)  # a new score
+    assert int(env.score.end_tick[1]) >= 5500  # of full length again
+
+
+def test_score_end_at_the_time_limit_is_terminated_only(env):
+    env.reset()
+    env.score.end_tick[0] = EPISODE_STEPS * env.cfg.decimation  # environment 0: the score ends at the time limit
+    for _ in range(EPISODE_STEPS):
+        terminated, truncated = env.step(zero(env))
+    assert terminated.tolist() == [True, False, False, False]
+    assert truncated.tolist() == [False, True, True, True]
+

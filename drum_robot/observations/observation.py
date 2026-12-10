@@ -5,10 +5,12 @@
     action        10 x 9   action, as the policy gave it
     drum_pos       8 x 3   centre of each playing surface in the robot frame [m]
     drum_normal    8 x 3   normal of each playing surface in the robot frame
-    goal_drum  4 x 2 x 8   for each of the next hit times and each hand (left, right): one-hot
-                           of the drum to hit, all zeros if the hand does not play
+    goal_drum  4 x 2 x 8   for each of the next hit times and each of its two target slots:
+                           one-hot of the drum to hit, all zeros if the slot is empty. One
+                           drum uses slot 0; two drums at once use both, the lower drum
+                           index first. A slot is not a hand.
     time_to_hit        4   time to each of the next hit times [s]
-    intensity      4 x 2   how hard each hand has to hit
+    intensity      4 x 2   how hard to hit, per slot
 
 The last three are given by the caller, which knows the score; this file does not. A hit
 time that does not exist (the score has ended) is all zeros in the three of them.

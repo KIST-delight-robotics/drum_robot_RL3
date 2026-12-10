@@ -1,13 +1,14 @@
 """Vectorized drum environment: joint position targets in, hit events and observations out.
 
 It connects the existing pieces (simulation, scene, motors, contact sensors, stick state,
-hit detector, observation) with one loop and nothing else. Rewards, the score and the link
-to a learning library come later. Import only after the Isaac Sim app is running.
+hit detector, score, observation) with one loop and nothing else. Rewards, the matching of
+hits with the score and the link to a learning library come later. Import only after the
+Isaac Sim app is running.
 
 One policy step:
     action -> joint target (held for the whole step) -> `decimation` physics steps, the hit
-    detector after each one -> episode counters -> reset of the environments that ended ->
-    observation.
+    detector after each one -> end of the score or time limit -> reset of the environments
+    that ended, each with a new score -> observation.
 """
 
 import torch
@@ -22,6 +23,7 @@ from drum_robot.robots.robot_cfg import WAIST_JOINT_HEIGHT
 from drum_robot.sensors.contact_cfg import STICK_PARTS, ZONES
 from drum_robot.state import stick_state
 from drum_robot.tasks.hit_detector import HitDetector
+from drum_robot.tasks.score import Score
 
 # What is kept of every physics step of a policy step: buffer name -> field of StickHits.
 EVENT_FIELDS = {
@@ -106,12 +108,11 @@ class DrumEnv:
         drum_pos = self.detector.drum_pos[0] - self.scene.env_origins[0] - waist_joint  # (M, 3)
         self.observation = Observation(cfg.observation, self.robot, self.joint_ids, self.num_envs,
                                        drum_pos, self.detector.drum_normal)
-        # The next hits of the score, as the observation takes them. There is no score yet:
-        # they stay zero, which is how a hit time that does not exist looks.
-        hits = cfg.observation.future_hits
-        self.goal_drum = torch.zeros(self.num_envs, hits, 2, len(drum_names), device=self.device)  # one-hot
-        self.time_to_hit = torch.zeros(self.num_envs, hits, device=self.device)  # [s]
-        self.intensity = torch.zeros(self.num_envs, hits, 2, device=self.device)
+        # What to play: a new score for an environment at each of its resets. The
+        # observation gets the next hit times from it as tensors.
+        if cfg.score.future_hits != cfg.observation.future_hits:
+            raise ValueError("ScoreCfg.future_hits and ObservationCfg.future_hits differ")
+        self.score = Score(cfg.score, self.num_envs, drum_names, self.physics_dt, self.device)
         self.num_obs = self.observation.size
         self.obs = self.observation.obs  # (N, num_obs), refreshed by step and reset
 
@@ -151,15 +152,18 @@ class DrumEnv:
         # Order to keep when they are added: score and reward here, from the state before
         # any reset; then end of episode, reset, and the next observation after the reset.
         self.episode_step += 1
-        self.terminated[:] = False  # no failure condition yet
+        # Terminated: the score is over (last hit + tail), the regular end of the task.
+        # Truncated: the time limit from outside, if one is set. No failure condition yet.
+        torch.ge(self.episode_step * self.cfg.decimation, self.score.end_tick, out=self.terminated)
         self.truncated[:] = False if self.max_episode_steps is None else self.episode_step >= self.max_episode_steps
+        self.truncated &= ~self.terminated  # both at the same step: the score ended, terminated only
         terminated, truncated = self.terminated.clone(), self.truncated.clone()
         self.observation.update(self.actions)
         ended = (terminated | truncated).nonzero().squeeze(-1)
         if len(ended) > 0:
             self.reset(ended)  # also refreshes the observation
         else:
-            self.observation.get(self.goal_drum, self.time_to_hit, self.intensity)
+            self._observe()
         return terminated, truncated
 
     def reset(self, env_ids: torch.Tensor | None = None):
@@ -183,7 +187,13 @@ class DrumEnv:
         self.sim.forward()
         self.scene.update(0.0)
         self.observation.reset(env_ids)
-        self.observation.get(self.goal_drum, self.time_to_hit, self.intensity)
+        self.score.generate(env_ids)
+        self._observe()
+
+    def _observe(self):
+        """Refresh `obs` with the joint histories and the next hit times of the score."""
+        physics_tick = self.episode_step * self.cfg.decimation  # (N,) since the reset
+        self.observation.get(*self.score.future(physics_tick))
 
     # -- reading -------------------------------------------------------------------------------
 

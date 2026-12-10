@@ -1,4 +1,4 @@
-"""Settings of the drum environment. Rewards and the score are not part of it yet."""
+"""Settings of the drum environment. Rewards are not part of it yet."""
 
 from isaaclab.scene import InteractiveSceneCfg
 from isaaclab.sim import SimulationCfg
@@ -7,6 +7,7 @@ from isaaclab.utils import configclass
 from drum_robot.observations.observation_cfg import ObservationCfg
 from drum_robot.simulation.scene_cfg import SCENE_CFG
 from drum_robot.simulation.simulation_cfg import SIMULATION_CFG
+from drum_robot.tasks.score_cfg import ScoreCfg
 
 
 @configclass
@@ -39,6 +40,9 @@ class DrumEnvCfg:
     action_scale: float = 1.0  # [rad] per unit of action, every joint
 
     observation: ObservationCfg = ObservationCfg()
+    score: ScoreCfg = ScoreCfg()
 
-    # Episode length [s]; None = no time limit. To be set with the score.
+    # Time limit from outside [s]; None = none. An episode ends by itself when its score is
+    # over, after 5.5 to 10 s with the default settings (terminated); this limit ends it
+    # earlier (truncated).
     episode_length_s: float | None = None
