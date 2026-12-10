@@ -21,13 +21,20 @@ ROBOT_USD_PATH = str(Path(__file__).resolve().parents[2] / "assets" / "robot" / 
 WAIST_JOINT_HEIGHT = 1.0
 WAIST_JOINT_TO_LINK = 0.0755
 
+# The contact material of the two sticks is stored in the USD file
+# (/World/physics_materials/stick, bound to both stick_collider prims): friction 1.0,
+# restitution 0. This is the one change made to the file taken from drum_robot_RL2.
+# The friction is high on purpose: the drums combine friction with "min" and restitution
+# with "max", so the values written on each drum are the ones that apply.
 DRUM_ROBOT_CFG = ArticulationCfg(
     spawn=sim_utils.UsdFileCfg(
         usd_path=ROBOT_USD_PATH,
         articulation_props=sim_utils.ArticulationRootPropertiesCfg(
             enabled_self_collisions=True,
-            solver_position_iteration_count=4,
-            solver_velocity_iteration_count=1,
+            # With the RL2 counts (4, 1) a stick rebounds at about half the restitution set
+            # on the drum; with (16, 4) it follows it (scripts/check_drums.py).
+            solver_position_iteration_count=16,
+            solver_velocity_iteration_count=4,
         ),
         rigid_props=sim_utils.RigidBodyPropertiesCfg(
             disable_gravity=False,

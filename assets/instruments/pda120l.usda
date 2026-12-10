@@ -273,9 +273,9 @@ def Xform "Pad"
             prepend apiSchemas = ["PhysicsMaterialAPI", "PhysxMaterialAPI"]
         )
         {
-            float physics:dynamicFriction = 0.4
-            float physics:restitution = 0.6
-            float physics:staticFriction = 0.4
+            float physics:dynamicFriction = 0.3
+            float physics:restitution = 0.775
+            float physics:staticFriction = 0.3
             uniform token physxMaterial:frictionCombineMode = "min"
             uniform token physxMaterial:restitutionCombineMode = "max"
         }

@@ -52,8 +52,8 @@ PADS = {
         shell_depth=0.1016,
         rim_width=0.012,
         rim_height=0.010,
-        restitution=0.775,  # RL2: 0.70-0.85, tight mesh head
-        friction=0.4,  # RL2: 0.3-0.5, wooden tip on a mesh head
+        restitution=0.775,  # ESTIMATE. RL2: 0.70-0.85, tight mesh head
+        friction=0.3,  # ESTIMATE: smooth lacquered stick on woven mesh. RL2 used 0.3-0.5
     ),
     # Tom 3 (floor): Roland PDA120L-BK. 12 x 4 inch shell, overall 0.345 x 0.380 x 0.125 m, 2.3 kg.
     # https://www.roland.com/global/products/pda120l-bk/specifications/
@@ -64,8 +64,10 @@ PADS = {
         shell_depth=0.1016,
         rim_width=0.012,
         rim_height=0.010,
-        restitution=0.60,  # RL2: 0.50-0.70, mesh tom
-        friction=0.4,  # RL2: 0.3-0.5
+        # ESTIMATE: same as the snare. Same head size and, on the real kit, same tension.
+        # RL2 used 0.50-0.70.
+        restitution=0.775,
+        friction=0.3,  # ESTIMATE, as for the snare. RL2 used 0.3-0.5
     ),
     # Tom 1 and tom 2: Roland PDA100L-BK. 10 x 4 inch shell, overall 0.295 x 0.330 x 0.125 m, 1.9 kg.
     # https://www.roland.com/global/products/pda100l-bk/specifications/
@@ -76,8 +78,11 @@ PADS = {
         shell_depth=0.1016,
         rim_width=0.012,
         rim_height=0.010,
-        restitution=0.60,  # RL2: 0.50-0.70, mesh tom
-        friction=0.4,  # RL2: 0.3-0.5
+        # ESTIMATE, not measured. On the real kit a dropped stick bounces more on these than
+        # on the 12 inch pads (about 4 bounces against 3), so it is set above them; how far
+        # above is a guess. RL2 used 0.50-0.70.
+        restitution=0.85,
+        friction=0.3,  # ESTIMATE, as for the snare. RL2 used 0.3-0.5
     ),
 }
 
