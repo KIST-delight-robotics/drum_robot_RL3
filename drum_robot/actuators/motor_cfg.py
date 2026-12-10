@@ -10,6 +10,8 @@ and communication delay are not modelled.
 Units: stiffness N m/rad, damping N m s/rad, effort N m, velocity rad/s, armature kg m^2.
 """
 
+import math
+
 from isaaclab.actuators import ImplicitActuatorCfg
 
 # CubeMars AK10-9 V2.0 KV60, 48 V supply.
@@ -18,8 +20,11 @@ from isaaclab.actuators import ImplicitActuatorCfg
 #   rated speed 228 rpm, no-load speed 320 rpm, reduction ratio 9:1,
 #   rated current 10.6 A, peak current 29.8 A, rotor inertia 1002 g cm^2
 AK10_9 = ImplicitActuatorCfg(
-    stiffness=80.0,  # MIT-mode Kp set on the real robot
-    damping=4.0,  # MIT-mode Kd set on the real robot
+    # Provisional, chosen in simulation. The waist turns about 0.98 kg m^2, 120 times its
+    # rotor inertia, and MIT mode accepts a Kd of at most 5, so it cannot be damped well:
+    # (40, 5) overshoots 25 % and settles in 1.3 s; RL2's (80, 4) overshot 48 % and took 1.8 s.
+    stiffness=40.0,
+    damping=5.0,  # upper limit of MIT mode
     effort_limit_sim=48.0,  # peak torque
     velocity_limit_sim=26.0,  # maximum joint speed (not the no-load speed, 33.5 rad/s)
     # Rotor inertia reflected to the output shaft. Assumes the published value is
@@ -33,22 +38,36 @@ AK10_9 = ImplicitActuatorCfg(
 #   rated speed 310 rpm, no-load speed 480 rpm, reduction ratio 10:1,
 #   rated current 7.2 A, peak current 23.2 A, rotor inertia 753.4788 g cm^2
 AK70_10 = ImplicitActuatorCfg(
-    stiffness=80.0,  # MIT-mode Kp set on the real robot
-    damping=4.0,  # MIT-mode Kd set on the real robot
+    # drum_robot_RL2 values, kept: with the inertia the shoulders and elbows turn they give
+    # 6.5-11 Hz at a damping ratio of 1.0-1.7.
+    stiffness=80.0,
+    damping=4.0,
     effort_limit_sim=24.8,  # peak torque
     velocity_limit_sim=50.2655,  # no-load speed, 480 rpm; no maximum joint speed is published
     # Rotor inertia reflected to the output shaft, under the same assumption as above.
     armature=753.4788e-7 * 10**2,
 )
 
-# Wrist motor (Maxon).
-# TODO: verify against the manufacturer's datasheet once it arrives (requested, not in yet).
-# Until then the model name, the gear ratio (35), the gain conversion below and the limits
-# are unverified values carried over from drum_robot_RL2.
+# Maxon wrist drive: DCX22L GB KL 48 V motor + GPX22HP gearhead + ENX16 EASY 1024IMP encoder.
+# Source: Maxon_wrist_motor.pdf, p.6-9 (manufacturer datasheet).
+#   gearhead reduction 4554/130 (about 35.03:1), maximum output torque 3.0 N m,
+#   maximum input speed 10000 rpm, maximum efficiency 75 %
+#   mass inertia: motor 8.85, gearhead 1.31, encoder 0.05 g cm^2
+#   encoder 1024 pulses per turn
+# TODO: the gains are provisional and chosen in simulation. Verify how the real controller
+# converts its kp and kd, so that the same gains in N m/rad can be set on the real robot.
+# drum_robot_RL2 used 1.4 and 0.14 (controller kp 40 and kd 4, x gear ratio 35 / 1000).
+MAXON_GEAR_RATIO = 4554 / 130
 MAXON_GPX22HP = ImplicitActuatorCfg(
-    stiffness=1.4,  # controller kp (40) x gear ratio (35) / 1000
-    damping=0.14,  # controller kd (4) x gear ratio (35) / 1000
-    effort_limit_sim=2.5,
-    velocity_limit_sim=30.0,
-    armature=1.1e-3,
+    # 10 Hz at a damping ratio of 1 for the 2.7e-3 kg m^2 the wrist turns (link + armature).
+    # Settles in 0.09 s and sags 0.5 degrees under the stick's weight; RL2's values took
+    # 0.32 s and sagged 3.8 degrees. Steps above 0.28 rad reach the torque limit.
+    stiffness=10.6,
+    damping=0.34,
+    effort_limit_sim=3.0,  # maximum output torque of the gearhead
+    # Maximum input speed of the gearhead at the output shaft: 29.9 rad/s.
+    velocity_limit_sim=10000 * 2 * math.pi / 60 / MAXON_GEAR_RATIO,
+    # Motor, gearhead and encoder inertia reflected to the output shaft: 1.25e-3 kg m^2.
+    # Assumes all three are given at the motor shaft. 1 g cm^2 = 1e-7 kg m^2.
+    armature=(8.85 + 1.31 + 0.05) * 1e-7 * MAXON_GEAR_RATIO**2,
 )
