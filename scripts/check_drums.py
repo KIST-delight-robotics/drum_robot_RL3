@@ -1,4 +1,4 @@
-"""Check the contact between the left stick and the drums: resting, strikes at several speeds, every zone.
+"""Check the contact between a stick and the drums: resting, strikes at several speeds, every zone.
 
     python scripts/check_drums.py --headless
 
@@ -38,8 +38,15 @@ from drum_robot.state import stick_state
 from drum_robot.instruments.drum_cfg import DRUMS, PLAYING_RADIUS
 from drum_robot.tasks.hit_detector import CENTER_LIMIT, REST_TIME, STICKS, HitDetector
 
-ARM = ["left_shoulder_1", "left_shoulder_2", "left_elbow", "left_wrist"]
-SHOULDER_RADIUS = 0.26  # left shoulder: distance from the waist axis [m]
+ARM = ["shoulder_1", "shoulder_2", "elbow", "wrist"]
+SHOULDER_RADIUS = 0.26  # shoulder: distance from the waist axis [m]
+# shoulder_1 angle that holds the arm not in use out to the side [rad]
+PARKED = {"left": -2.9, "right": -0.2}
+# Arm shapes of the real robot to start the pose search from (drum_robot_RL2 IK results, as USD angles).
+STARTS = {
+    "left": ((-1.4, 0.0, 1.5, -0.17), (-1.3, -0.8, 1.8, -0.17), (-1.6, 0.3, 1.3, -0.17), (-1.6, 0.3, 2.2, 1.2)),
+    "right": ((-1.7, 0.3, -1.4, 0.17), (-1.7, 0.5, -1.6, 0.17), (-1.5, -0.4, -1.1, 0.17), (-2.5, -1.2, -0.5, -0.5)),
+}
 CLEARANCE = 0.05  # start height of the stick above the surface [m]
 PITCH = 20.0  # default start angle between the stick and the surface [deg]
 # Strike speeds of the stick's end at the snare [m/s].
@@ -56,8 +63,10 @@ STRIKES = [
     ("floor", "center", 0.0, "near", 20, "left_tip"),
     ("mid", "center", 0.0, "near", 20, "left_tip"),
     ("high", "center", 0.0, "near", 20, "left_tip"),
-    ("hihat", "bow", 0.08, "near", 20, "left_tip"),
-    ("hihat", "bow", 0.0, "near", 20, "left_tip"),  # on the bell, which counts as bow on the hi-hat
+    # The hi-hat bow is played by the right arm: inside its joint limits the left arm can only
+    # hold the stick over it with the elbow and the wrist at their ends.
+    ("hihat", "bow", 0.08, "near", 20, "right_tip"),
+    ("hihat", "bow", 0.0, "near", 20, "right_tip"),  # on the bell, which counts as bow on the hi-hat
     ("hihat", "edge", 0.147, "side", 20, "left_tip"),
     ("crash_l", "bow", 0.08, "near", 20, "left_tip"),
     ("crash_r", "bow", 0.08, "near", 20, "left_tip"),
@@ -76,13 +85,19 @@ class Checker:
         self.robot = scene["robot"]
         self.dt = sim.get_physics_dt()
         self.names = self.robot.joint_names
-        self.arm = [self.names.index(name) for name in ARM]
         self.waist = self.names.index("waist_joint")
-        self.wrist_body = self.robot.body_names.index("left_wrist")
+        self.use("left")
         self.tip_ids = stick_state.tip_body_ids(self.robot)
         self.stick_radius = stick_state.TIP_RADIUS
         self.axis_local = torch.tensor([[1.0, 0.0, 0.0]], device=sim.device)
         self.detector = HitDetector(scene.env_origins, self.dt)
+
+    def use(self, side):
+        """Choose the arm that strikes; the other one is held out to the side."""
+        self.side, self.other = side, "right" if side == "left" else "left"
+        self.k = 0 if side == "left" else 1  # index of the stick
+        self.arm = [self.names.index(f"{side}_{name}") for name in ARM]
+        self.wrist_body = self.robot.body_names.index(f"{side}_wrist")
 
     # -- drums ---------------------------------------------------------------------------------
 
@@ -124,12 +139,13 @@ class Checker:
     # -- robot ---------------------------------------------------------------------------------
 
     def stick(self):
-        """World position of the centre of the left stick's tip, and the stick direction."""
+        """World position of the centre of the striking stick's tip, and the stick direction."""
         quat = self.robot.data.body_quat_w[0, self.wrist_body].unsqueeze(0)
-        return stick_state.tip_position(self.robot, self.tip_ids)[0, 0], math_utils.quat_apply(quat, self.axis_local)[0]
+        return stick_state.tip_position(self.robot, self.tip_ids)[0, self.k], math_utils.quat_apply(quat, self.axis_local)[0]
 
     def joint_vector(self, arm, waist):
         q = self.robot.data.default_joint_pos.clone()
+        q[0, self.names.index(f"{self.other}_shoulder_1")] = PARKED[self.other]  # away from the drums
         q[0, self.arm] = arm
         q[0, self.waist] = waist
         return q
@@ -147,27 +163,28 @@ class Checker:
         self.sim.step(render=False)
         self.scene.update(self.dt)
 
-    @staticmethod
-    def shoulder(waist):
-        return (-SHOULDER_RADIUS * math.cos(waist), -SHOULDER_RADIUS * math.sin(waist), 1.0)
+    def shoulder(self, waist):
+        x = -SHOULDER_RADIUS if self.side == "left" else SHOULDER_RADIUS
+        return (x * math.cos(waist), x * math.sin(waist), 1.0)
 
     def reach(self, point, normal, waist, pitch):
         """Arm joints that put the stick tip CLEARANCE above `point` at `pitch` [rad] to the surface, or None."""
         goal = point + normal * (CLEARANCE + self.stick_radius)
         shoulder = self.shoulder(waist)
-        azimuth = math.pi / 2 + math.atan2(goal[0].item() - shoulder[0], goal[1].item() - shoulder[1]) + waist
 
         def residual(x):
             end, direction = self.place(x, waist)
             return torch.cat([end - goal, 0.1 * (direction @ normal + math.sin(pitch)).reshape(1)])
 
-        for guess in ((0.42, -0.975, 1.0), (0.0, -1.2, 0.6), (0.9, -1.5, 1.0)):
-            arm = torch.tensor([azimuth, *guess], device=self.sim.device)
+        # Start from arm shapes of the real robot and stay inside the joint limits; without
+        # them the search can settle on the other shape of the arm (elbow bent backwards).
+        limits = self.robot.data.joint_pos_limits[0, self.arm]
+        for start in STARTS[self.side]:
+            arm = torch.tensor(start, device=self.sim.device).clamp(limits[:, 0], limits[:, 1])
             for _ in range(40):
                 r = residual(arm)
                 if r[:3].norm() < 5e-4 and r[3].abs() < 1e-3:
-                    # Accept only a pose where the stick points away from the shoulder. The
-                    # other solution reaches over the drum from behind and puts the wrist in it.
+                    # Accept only a pose where the stick points away from the shoulder.
                     _, direction = self.stick()
                     outwards = (goal[0].item() - shoulder[0]) * direction[0].item() + (goal[1].item() - shoulder[1]) * direction[1].item()
                     if outwards > 0:
@@ -179,7 +196,7 @@ class Checker:
                     bumped[i] += 1e-3
                     jacobian[:, i] = (residual(bumped) - r) / 1e-3
                 damped = jacobian @ jacobian.T + 1e-6 * torch.eye(4, device=arm.device)
-                arm = arm + (-jacobian.T @ torch.linalg.solve(damped, r)).clamp(-0.3, 0.3)
+                arm = (arm + (-jacobian.T @ torch.linalg.solve(damped, r)).clamp(-0.3, 0.3)).clamp(limits[:, 0], limits[:, 1])
         return None
 
     def strike(self, drum, radius, side, speed, duration, pitch=PITCH):
@@ -192,22 +209,38 @@ class Checker:
         """
         matrix, profile = self.drum(drum)
         centre = matrix.ExtractTranslation()
-        # Turn the waist so that the drum is at a comfortable distance from the left shoulder.
-        candidates = [0.05 * k for k in range(-28, 29)]
-        waist = min(candidates, key=lambda w: (abs(math.dist(centre, self.shoulder(w)) - 0.58), abs(w)))
-        # Struck point, in the drum frame.
-        shoulder = self.shoulder(waist)
-        towards = (shoulder[0] - centre[0], shoulder[1] - centre[1], 0.0)
-        if side == "side":
-            towards = (-towards[1], towards[0], 0.0)
-        local = matrix.GetInverse().TransformDir(towards)
-        scale = radius / math.hypot(local[0], local[1])
-        point = matrix.Transform((local[0] * scale, local[1] * scale, self.surface_height(profile, radius)))
+        # Turn the waist so that the drum is at a comfortable distance from the left shoulder;
+        # try the next best angles if the arm cannot take the pose inside its joint limits.
         device = self.sim.device
-        point = torch.tensor(list(point), device=device, dtype=torch.float32)
         normal = torch.tensor(list(matrix.TransformDir((0.0, 0.0, 1.0))), device=device, dtype=torch.float32)
-
-        arm = self.reach(point, normal, waist, math.radians(pitch))
+        candidates = [0.05 * k for k in range(-31, 32)]
+        candidates.sort(key=lambda w: (abs(math.dist(centre, self.shoulder(w)) - 0.58), abs(w)))
+        arm = None
+        for waist in candidates[:6] + [0.0]:
+            # Struck point, in the drum frame.
+            shoulder = self.shoulder(waist)
+            towards = (shoulder[0] - centre[0], shoulder[1] - centre[1], 0.0)
+            if side == "side":
+                towards = (-towards[1], towards[0], 0.0)
+            local = matrix.GetInverse().TransformDir(towards)
+            scale = radius / math.hypot(local[0], local[1])
+            point = matrix.Transform((local[0] * scale, local[1] * scale, self.surface_height(profile, radius)))
+            point = torch.tensor(list(point), device=device, dtype=torch.float32)
+            arm = self.reach(point, normal, waist, math.radians(pitch))
+            if arm is None:
+                continue
+            # The wrist must be able to swing 0.1 rad past the surface inside its limits.
+            self.place(arm, waist)
+            start = self.height(matrix, profile)
+            bumped = arm.clone()
+            bumped[3] += 1e-3
+            self.place(bumped, waist)
+            gain = (self.height(matrix, profile) - start) / 1e-3  # [m/rad]
+            end = arm[3].item() - (CLEARANCE / abs(gain) + 0.1) * math.copysign(1.0, gain)
+            low, high = self.robot.data.joint_pos_limits[0, self.arm[3]].tolist()
+            if low < end < high:
+                break
+            arm = None
         if arm is None:
             return None
 
@@ -234,8 +267,8 @@ class Checker:
         for _ in range(round(duration / self.dt)):
             self.step()
             heights.append(self.height(matrix, profile))
-            positions.append(stick_state.tip_position(self.robot, self.tip_ids)[0, 0].clone())
-            velocities.append(stick_state.tip_velocity(self.robot, self.tip_ids)[0, 0].clone())
+            positions.append(stick_state.tip_position(self.robot, self.tip_ids)[0, self.k].clone())
+            velocities.append(stick_state.tip_velocity(self.robot, self.tip_ids)[0, self.k].clone())
             forces = stick_state.contact_forces(self.scene)
             force = forces[0].norm(dim=-1)
             free.append(not bool(force.any()))
@@ -325,11 +358,12 @@ def report_zones(c: Checker):
     say()
     say("=== 4. Strike on every zone, ordered at 2 m/s ===")
     say("'sensors' lists every stick part and zone that reported more than 0.5 N; 'ok' means exactly the cell aimed at.")
-    say("drum     zone    stick  waist [rad]  approach [m/s]  deepest [mm]  rebound/approach  sensors")
+    say("drum     zone    stick        waist [rad]  approach [m/s]  deepest [mm]  rebound/approach  sensors")
     wrong, worst_velocity_error, fastest = 0, 0.0, 0.0
     logs = []
     for strike in STRIKES:
         drum, zone, radius, side, pitch, part = strike
+        c.use(part.split("_")[0])
         log = c.strike(drum, radius, side, speed=2.0, duration=0.4, pitch=pitch)
         logs.append(log)
         if log is None:
@@ -343,9 +377,10 @@ def report_zones(c: Checker):
         ok = bool(((log["contact"] > 0.5) == expected).all())
         wrong += not ok
         worst_velocity_error, fastest = max(worst_velocity_error, log["velocity_error"]), max(fastest, log["speed"])
-        shown = "tip" if part == "left_tip" else "shaft"
-        say(f"{drum:8s} {zone:6s}  {shown:5s} {log['waist']:11.2f}  {v_in:14.2f}  {lowest * 1e3:+12.2f}  {v_out / v_in:16.2f}  {'ok ' if ok else 'NOT AS AIMED '}[{touched(log['contact'])}]")
+        shown = part.replace("_body", "_shaft")
+        say(f"{drum:8s} {zone:6s}  {shown:11s} {log['waist']:11.2f}  {v_in:14.2f}  {lowest * 1e3:+12.2f}  {v_out / v_in:16.2f}  {'ok ' if ok else 'NOT AS AIMED '}[{touched(log['contact'])}]")
     say()
+    c.use("left")
     say(f"strikes where the sensors did not report exactly the zone aimed at: {wrong} of {len(STRIKES)}")
     say(f"reported tip velocity against the change of the reported tip position, outside contact: largest difference {worst_velocity_error:.3f} m/s (tip speeds up to {fastest:.1f} m/s)")
     return logs
@@ -363,7 +398,8 @@ def report_hits(c: Checker, logs):
         if log is None:
             continue
         aimed = radius / PLAYING_RADIUS[drum]
-        if part == "left_body":
+        k = 0 if part.startswith("left") else 1
+        if part.endswith("_body"):
             expected = "body_touch"
         elif zone in ("rim", "shell"):
             expected = "tip_bad_zone"
@@ -378,15 +414,15 @@ def report_hits(c: Checker, logs):
             wrong += 1
             continue
         step, kind, stick, where, speed, distance = events[0]
-        ok = kind == expected and stick == 0 and where == index
+        ok = kind == expected and stick == k and where == index
         count = hits.hit_count[0].sum().item()
         # Everything reported on another zone, by the other stick, or of a kind that is neither the first nor a hit.
-        other = sorted({f"{e[1]}>{'/'.join(ZONES[e[3]])}" for e in events if (e[2], e[3]) != (0, index) or e[1] not in (kind, "hit")})
+        other = sorted({f"{e[1]}>{'/'.join(ZONES[e[3]])}" for e in events if (e[2], e[3]) != (k, index) or e[1] not in (kind, "hit")})
         counted = sum(e[1] == "hit" for e in events)
         ok &= counted == count
         wrong += not ok
         say(f"{drum:8s} {zone:6s} {aimed:10.2f}  {expected:12s}  {kind:12s} {step:8d}  {speed:11.2f}  {log['v_in']:11.2f}  {distance:5.2f}  {count:4d}  {', '.join(other) or '-':22s} "
-            f"{hits.tip_contact_time[0, 0].item() * 1e3:6.0f}{' resting' if hits.tip_resting[0, 0] else ''}  {'ok' if ok else 'NOT AS EXPECTED'}")
+            f"{hits.tip_contact_time[0, k].item() * 1e3:6.0f}{' resting' if hits.tip_resting[0, k] else ''}  {'ok' if ok else 'NOT AS EXPECTED'}")
     say()
     say(f"strikes whose first report was not the expected one: {wrong} of {len(STRIKES)}")
     # Drum frames used by the detector against those of the prims on the stage.

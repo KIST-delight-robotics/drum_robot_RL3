@@ -1,0 +1,41 @@
+"""Settings of the drum environment. Observations, rewards and the score are not part of it yet."""
+
+from isaaclab.scene import InteractiveSceneCfg
+from isaaclab.sim import SimulationCfg
+from isaaclab.utils import configclass
+
+from drum_robot.simulation.scene_cfg import SCENE_CFG
+from drum_robot.simulation.simulation_cfg import SIMULATION_CFG
+
+
+@configclass
+class DrumEnvCfg:
+    sim: SimulationCfg = SIMULATION_CFG  # physics step and device
+    scene: InteractiveSceneCfg = SCENE_CFG
+    num_envs: int = 1024
+
+    # Physics steps per policy step: 1000 Hz physics, 10 ms policy (100 Hz).
+    # drum_robot_RL2 and the values it exported for the real controller used 15 ms.
+    decimation: int = 10
+
+    # Joints the policy drives. The action follows the order these have in the robot.
+    controlled_joints: list[str] = [
+        "waist_joint",
+        "left_shoulder_1",
+        "left_shoulder_2",
+        "left_elbow",
+        "left_wrist",
+        "right_shoulder_1",
+        "right_shoulder_2",
+        "right_elbow",
+        "right_wrist",
+    ]
+
+    # Joint target = start pose (robot_cfg.py) + action_scale * action, then kept within
+    # effort limit / stiffness of the measured angle (so that the position error alone never
+    # asks for more than the motor's torque limit; from drum_robot_RL2), then within the
+    # joint limits. The action itself is not clipped: the joint limits set the range.
+    action_scale: float = 1.0  # [rad] per unit of action, every joint
+
+    # Episode length [s]; None = no time limit. To be set with the score.
+    episode_length_s: float | None = None

@@ -18,7 +18,7 @@ def run(
 ):
     """Step the simulation until the app closes, or for `duration` simulated seconds.
 
-    The motors hold the initial joint pose. `joint_targets` (joint name -> angle in rad)
+    The robot starts in its initial joint pose and the motors hold it. `joint_targets` (joint name -> angle in rad)
     replaces the position target of the named joints, and `later_targets` replaces them
     again `later_time` simulated seconds in. A line is printed whenever a stick starts to
     touch a drum zone.
@@ -29,6 +29,9 @@ def run(
     sim.reset()
 
     robot = scene["robot"]
+    # Start in the initial pose. Without this the robot starts with every joint at 0 and the
+    # motors swing the arms up into the pose, through whatever is in the way.
+    robot.write_joint_state_to_sim(robot.data.default_joint_pos, robot.data.default_joint_vel)
     target = robot.data.default_joint_pos.clone()
     for name, angle in (joint_targets or {}).items():
         target[:, robot.find_joints(name)[0]] = angle

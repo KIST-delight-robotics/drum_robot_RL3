@@ -37,7 +37,13 @@ def contact_forces(scene: InteractiveScene) -> torch.Tensor:
     Returns (num_envs, len(STICK_PARTS), len(ZONES), 3) in the world frame [N]. A part that
     touches something else (the robot, the ground) shows no force here.
     """
-    per_filter = torch.stack([scene[f"{part}_contact"].data.force_matrix_w[:, 0] for part in STICK_PARTS], dim=1)
-    zone_of_filter = torch.tensor(ZONE_OF_FILTER, device=per_filter.device)
-    per_zone = torch.zeros(*per_filter.shape[:2], len(ZONES), 3, device=per_filter.device)
-    return per_zone.index_add_(2, zone_of_filter, per_filter)
+    per_filter = torch.stack([scene[name].data.force_matrix_w[:, 0] for name in _SENSOR_NAMES], dim=1)
+    device = per_filter.device
+    if device not in _zone_of_filter:  # built once per device, not at every call
+        _zone_of_filter[device] = torch.tensor(ZONE_OF_FILTER, device=device)
+    per_zone = torch.zeros(*per_filter.shape[:2], len(ZONES), 3, device=device)
+    return per_zone.index_add_(2, _zone_of_filter[device], per_filter)
+
+
+_SENSOR_NAMES = [f"{part}_contact" for part in STICK_PARTS]
+_zone_of_filter = {}

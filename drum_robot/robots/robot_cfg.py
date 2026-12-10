@@ -21,7 +21,18 @@ ROBOT_USD_PATH = str(Path(__file__).resolve().parents[2] / "assets" / "robot" / 
 WAIST_JOINT_HEIGHT = 1.0
 WAIST_JOINT_TO_LINK = 0.0755
 
-# Two changes were made to the USD file taken from drum_robot_RL2:
+# Three changes were made to the USD file taken from drum_robot_RL2:
+# - The joints have the limits of the real robot (the file allowed +-180 deg everywhere, so
+#   an arm could also reach a point with the elbow bent the other way). From
+#   drum_robot_RL2 specs.joint_limit, which is in real-robot angles; a USD angle is that
+#   angle times -1 for the shoulder_1 joints, right_shoulder_2, right_elbow and left_wrist.
+#   Checked with drum_robot_RL2's IK: its poses, converted this way, put the stick tips
+#   within 6 mm of the real robot's hit points. USD angles [deg]:
+#       waist_joint       -90 ..  90
+#       left_shoulder_1  -180 .. -30      right_shoulder_1  -150 ..   0
+#       left_shoulder_2   -60 ..  90      right_shoulder_2   -90 ..  60
+#       left_elbow          0 .. 140      right_elbow       -140 ..   0
+#       left_wrist       -100 ..  90      right_wrist        -90 .. 100
 # - The last 20 mm of each stick is its own link (left_stick_tip, right_stick_tip), fixed
 #   to the wrist link, so that a contact sensor can tell the tip from the rest of the
 #   stick. The link origin is the centre of the rounded end. 20 mm and the tip mass of
@@ -50,7 +61,22 @@ DRUM_ROBOT_CFG = ArticulationCfg(
     ),
     init_state=ArticulationCfg.InitialStateCfg(
         pos=(0.0, 0.0, WAIST_JOINT_HEIGHT + WAIST_JOINT_TO_LINK),
-        joint_pos={".*": 0.0},
+        # Start pose of the robot: facing forward, upper arms hanging straight down, elbows
+        # bent 90 deg (forearms level, pointing forward), wrists bent 90 deg (sticks pointing
+        # up). Angles worked out from the URDF, not checked in the simulator.
+        joint_pos={
+            "waist_joint": 0.0,
+            "head": 0.0,
+            "head_2": 0.0,
+            "left_shoulder_1": -1.5708,
+            "left_shoulder_2": 0.0,
+            "left_elbow": 1.5708,
+            "left_wrist": -1.5708,
+            "right_shoulder_1": -1.5708,
+            "right_shoulder_2": 0.0,
+            "right_elbow": -1.5708,
+            "right_wrist": 1.5708,
+        },
     ),
     # Which motor drives which joint. Every joint is listed: a joint left out would
     # silently keep the position drive that the URDF importer wrote into the USD file.

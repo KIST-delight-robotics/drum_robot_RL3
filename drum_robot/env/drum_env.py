@@ -1,0 +1,182 @@
+"""Vectorized drum environment: joint position targets in, hit events out.
+
+It connects the existing pieces (simulation, scene, motors, contact sensors, stick state,
+hit detector) with one loop and nothing else. Observations, rewards, the score and the
+link to a learning library come later. Import only after the Isaac Sim app is running.
+
+One policy step:
+    action -> joint target (held for the whole step) -> `decimation` physics steps, the hit
+    detector after each one -> episode counters -> reset of the environments that ended.
+"""
+
+import torch
+
+from isaaclab.scene import InteractiveScene
+from isaaclab.sim import SimulationContext
+
+from drum_robot.env.env_cfg import DrumEnvCfg
+from drum_robot.instruments.drum_cfg import DRUMS
+from drum_robot.sensors.contact_cfg import STICK_PARTS, ZONES
+from drum_robot.state import stick_state
+from drum_robot.tasks.hit_detector import HitDetector
+
+# What is kept of every physics step of a policy step: buffer name -> field of StickHits.
+EVENT_FIELDS = {
+    "hit": "hit",
+    "tip_onset": "tip_onset",
+    "off_center": "off_center",
+    "tip_bad_zone": "tip_bad_zone",
+    "body_touch": "body_touch",
+    "hit_speed": "speed",
+    "hit_distance": "distance",
+    "physics_step": "physics_step",
+    "tip_resting": "tip_resting",
+    "body_resting": "body_resting",
+}
+
+
+class DrumEnv:
+    def __init__(self, cfg: DrumEnvCfg):
+        self.cfg = cfg
+        decimation = cfg.decimation
+        # The contact sensors keep the forces of every physics step of a policy step.
+        sensors = {f"{part}_contact": getattr(cfg.scene, f"{part}_contact").replace(history_length=decimation)
+                   for part in STICK_PARTS}
+        self.sim = SimulationContext(cfg.sim)
+        self.scene = InteractiveScene(cfg.scene.replace(num_envs=cfg.num_envs, **sensors))
+        self.sim.reset()
+
+        self.robot = self.scene["robot"]
+        self.device = self.sim.device
+        self.num_envs = self.scene.num_envs
+        self.physics_dt = self.sim.get_physics_dt()
+        self.policy_dt = self.physics_dt * decimation
+        self.max_episode_steps = None if cfg.episode_length_s is None else round(cfg.episode_length_s / self.policy_dt)
+
+        # Controlled joints, in the order they have in the robot.
+        joint_ids, self.joint_names = self.robot.find_joints(cfg.controlled_joints)
+        self.joint_ids = torch.tensor(joint_ids, device=self.device)
+        self.num_actions = len(joint_ids)
+
+        # Start pose of all joints; target lead and limits of the controlled ones.
+        self.default_joint_pos = self.robot.data.default_joint_pos.clone()
+        self.action_scale = cfg.action_scale  # [rad]
+        # Largest distance of a target from the measured angle: effort limit / stiffness of the motor.
+        lead = torch.zeros(self.robot.num_joints, device=self.device)
+        for actuator in self.robot.actuators.values():
+            if set(actuator.joint_names) & set(self.joint_names):
+                lead[actuator.joint_indices] = actuator.cfg.effort_limit_sim / actuator.cfg.stiffness
+        self.max_lead = lead[self.joint_ids]  # (A,) [rad]
+        limits = self.robot.data.joint_pos_limits[0, self.joint_ids]
+        self.joint_low, self.joint_high = limits[:, 0], limits[:, 1]
+
+        self.tip_ids = torch.tensor(stick_state.tip_body_ids(self.robot), device=self.device)
+        self.detector = HitDetector(self.scene.env_origins, self.physics_dt)
+        # Zone -> drum, to count a stroke that lands on two zones of a drum once.
+        drum_names = list(DRUMS)
+        self.zone_to_drum = torch.zeros(len(ZONES), len(drum_names), device=self.device)
+        for zone, (drum, _) in enumerate(ZONES):
+            self.zone_to_drum[zone, drum_names.index(drum)] = 1.0
+
+        # State of the policy step.
+        num_zones = len(ZONES)
+        self.actions = torch.zeros(self.num_envs, self.num_actions, device=self.device)  # last action
+        self.joint_target = self.default_joint_pos.clone()  # all joints
+        self.episode_step = torch.zeros(self.num_envs, dtype=torch.long, device=self.device)
+        self.terminated = torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
+        self.truncated = torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
+        # Events of every physics step of the last policy step, oldest first: (D, N, ...).
+        self.events = {
+            name: torch.zeros(decimation, self.num_envs, 2, num_zones, dtype=dtype, device=self.device)
+            for name, dtype in (("hit", torch.bool), ("tip_onset", torch.bool), ("off_center", torch.bool),
+                                ("tip_bad_zone", torch.bool), ("body_touch", torch.bool),
+                                ("hit_speed", torch.float32), ("hit_distance", torch.float32))
+        }
+        self.events["physics_step"] = torch.zeros(decimation, self.num_envs, dtype=torch.long, device=self.device)
+        self.events["tip_resting"] = torch.zeros(decimation, self.num_envs, 2, dtype=torch.bool, device=self.device)
+        self.events["body_resting"] = torch.zeros_like(self.events["tip_resting"])
+        self.all_envs = torch.arange(self.num_envs, device=self.device)
+
+        self.reset()
+
+    # -- stepping ------------------------------------------------------------------------------
+
+    def step(self, actions: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Advance one policy step.
+
+        actions: (N, A) for `joint_names`. Returns (terminated, truncated), each (N,) bool; an
+        environment with either set has already been reset when this returns. `events` holds
+        what the sticks did during the step, also for the environments that were then reset.
+        """
+        self.actions.copy_(actions)
+        target = self.default_joint_pos[:, self.joint_ids] + self.action_scale * self.actions
+        measured = self.robot.data.joint_pos[:, self.joint_ids]
+        target = torch.clamp(target, measured - self.max_lead, measured + self.max_lead)
+        self.joint_target[:, self.joint_ids] = torch.clamp(target, self.joint_low, self.joint_high)
+        self.robot.set_joint_position_target(self.joint_target)
+
+        for k in range(self.cfg.decimation):
+            self.scene.write_data_to_sim()
+            self.sim.step(render=False)
+            self.scene.update(self.physics_dt)
+            hits = self.detector.step(
+                stick_state.contact_forces(self.scene),
+                stick_state.tip_position(self.robot, self.tip_ids),
+                stick_state.tip_velocity(self.robot, self.tip_ids),
+            )
+            for name, field in EVENT_FIELDS.items():
+                self.events[name][k] = getattr(hits, field)
+        if self.sim.has_gui():
+            self.sim.render()
+
+        # Order to keep when they are added: score and reward here, from the state before
+        # any reset; then end of episode, reset, and the next observation after the reset.
+        self.episode_step += 1
+        self.terminated[:] = False  # no failure condition yet
+        self.truncated[:] = False if self.max_episode_steps is None else self.episode_step >= self.max_episode_steps
+        terminated, truncated = self.terminated.clone(), self.truncated.clone()
+        ended = (terminated | truncated).nonzero().squeeze(-1)
+        if len(ended) > 0:
+            self.reset(ended)
+        return terminated, truncated
+
+    def reset(self, env_ids: torch.Tensor | None = None):
+        """Put the given environments (all if None) back at the start pose, at rest.
+
+        `events` is left as it is: it still describes the step that ended the episode, and
+        the next step overwrites it.
+        """
+        if env_ids is None:
+            env_ids = self.all_envs
+        position = self.default_joint_pos[env_ids]
+        self.robot.write_joint_state_to_sim(position, torch.zeros_like(position), env_ids=env_ids)
+        self.joint_target[env_ids] = position
+        self.robot.set_joint_position_target(position, env_ids=env_ids)
+        self.scene.reset(env_ids)  # motors and contact sensors
+        self.detector.reset(env_ids)
+        self.actions[env_ids] = 0.0
+        self.episode_step[env_ids] = 0
+        # Make the new pose visible in the link states (tip positions) before the next physics step.
+        self.scene.write_data_to_sim()
+        self.sim.forward()
+        self.scene.update(0.0)
+
+    # -- reading -------------------------------------------------------------------------------
+
+    def hits_per_drum(self) -> torch.Tensor:
+        """Hits of the last policy step by drum: (D, N, 2, M) bool. A stroke that lands on two
+        zones of a drum in the same physics step is one hit here."""
+        return (self.events["hit"].float() @ self.zone_to_drum) > 0
+
+    def contact_force_history(self) -> torch.Tensor:
+        """Forces of every physics step of the last policy step, oldest first:
+        (D, N, stick parts, sensor colliders, 3). The sensors keep the history; this call
+        builds a new tensor from it. Zero for environments reset since: read it before the reset.
+        `stick_state.contact_forces` turns one step of it into zones."""
+        history = torch.stack([self.scene[f"{part}_contact"].data.force_matrix_w_history[:, :, 0] for part in STICK_PARTS], dim=2)
+        return history.flip(1).transpose(0, 1)
+
+    def close(self):
+        """Release the simulation; needed before the app closes."""
+        self.sim.clear_all_callbacks()
+        self.sim.clear_instance()
