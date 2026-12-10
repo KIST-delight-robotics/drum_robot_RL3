@@ -14,7 +14,7 @@ class ScoreCfg:
     # Time between two hit times, drawn uniformly (lowest, highest) [s].
     interval_s: tuple[float, float] = (0.3, 0.6)
     # Target intensity of a hit, drawn uniformly (lowest, highest). The same two values =
-    # fixed. What an intensity means physically is not defined yet.
+    # fixed. The reward turns it into a tip speed (RewardCfg.min_speed, max_speed).
     intensity_range: tuple[float, float] = (0.5, 0.5)
     # Chance that a hit time asks for two drums at once.
     double_hit_probability: float = 0.0

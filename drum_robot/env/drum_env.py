@@ -1,13 +1,13 @@
 """Vectorized drum environment: joint position targets in, hit events and observations out.
 
 It connects the existing pieces (simulation, scene, motors, contact sensors, stick state,
-hit detector, score, hit matcher, observation) with one loop and nothing else. Rewards and
-the link to a learning library come later. Import only after the Isaac Sim app is running.
+hit detector, score, hit matcher, reward, observation) with one loop and nothing else. The
+link to a learning library comes later. Import only after the Isaac Sim app is running.
 
 One policy step:
     action -> joint target (held for the whole step) -> `decimation` physics steps, the hit
-    detector and the hit matcher after each one -> end of the score or time limit -> reset
-    of the environments that ended, each with a new score -> observation.
+    detector and the hit matcher after each one -> reward -> end of the score or time limit
+    -> reset of the environments that ended, each with a new score -> observation.
 """
 
 import torch
@@ -18,6 +18,7 @@ from isaaclab.sim import SimulationContext
 from drum_robot.env.env_cfg import DrumEnvCfg
 from drum_robot.instruments.drum_cfg import DRUMS
 from drum_robot.observations.observation import Observation
+from drum_robot.rewards.reward import Reward
 from drum_robot.robots.robot_cfg import WAIST_JOINT_HEIGHT
 from drum_robot.sensors.contact_cfg import STICK_PARTS, ZONES
 from drum_robot.state import stick_state
@@ -38,6 +39,8 @@ EVENT_FIELDS = {
     "tip_resting": "tip_resting",
     "body_resting": "body_resting",
 }
+# Summed over an episode by the environment itself, next to what the reward counts.
+ENV_SUMS = ["reward", "steps", "saturation", "off_center", "tip_bad_zone", "body_touch", "slow_contact"]
 
 
 class DrumEnv:
@@ -127,6 +130,19 @@ class DrumEnv:
         self.num_obs = self.observation.size
         self.obs = self.observation.obs  # (N, num_obs), refreshed by step and reset
 
+        self.last_actions = torch.zeros_like(self.actions)  # the action before `actions`
+        self.reward = Reward(cfg.reward, self.score, self.matcher, self.detector.drum_pos, self.detector.drum_normal,
+                             self.physics_dt, self.policy_dt)
+        self.rew = self.reward.total  # (N,) reward of the last policy step, refreshed by step
+        # Sums over the running episode of every environment: the reward and its terms, what
+        # the reward counts, and what only the environment sees. `finished` adds up the
+        # episodes that ended since the last call of `metrics`.
+        zeros = torch.zeros(self.num_envs, device=self.device)
+        self.episode_sums = {name: torch.zeros_like(value) for name, value in (self.reward.terms | self.reward.stats).items()}
+        self.episode_sums.update({name: zeros.clone() for name in ENV_SUMS})
+        self.finished = {name: torch.zeros_like(value[0]) for name, value in self.episode_sums.items()}
+        self.finished_episodes = 0
+
         self.reset()
 
     # -- stepping ------------------------------------------------------------------------------
@@ -139,11 +155,13 @@ class DrumEnv:
         what the sticks did during the step, also for the environments that were then reset.
         `obs` is the observation for the next action, after any reset.
         """
+        self.last_actions.copy_(self.actions)
         self.actions.copy_(actions)
-        target = self.default_joint_pos[:, self.joint_ids] + self.action_scale * self.actions
+        asked = self.default_joint_pos[:, self.joint_ids] + self.action_scale * self.actions
         measured = self.robot.data.joint_pos[:, self.joint_ids]
-        target = torch.clamp(target, measured - self.max_lead, measured + self.max_lead)
-        self.joint_target[:, self.joint_ids] = torch.clamp(target, self.joint_low, self.joint_high)
+        target = torch.clamp(asked, measured - self.max_lead, measured + self.max_lead)
+        target = torch.clamp(target, self.joint_low, self.joint_high)
+        self.joint_target[:, self.joint_ids] = target
         self.robot.set_joint_position_target(self.joint_target)
 
         self.matcher.begin()
@@ -162,8 +180,23 @@ class DrumEnv:
         if self.sim.has_gui():
             self.sim.render()
 
-        # Order to keep when they are added: score and reward here, from the state before
-        # any reset; then end of episode, reset, and the next observation after the reset.
+        # The reward, from the state before any reset; then end of episode, reset, and the
+        # next observation after the reset.
+        events = self.events
+        self.reward.compute(stick_state.tip_position(self.robot, self.tip_ids),
+                            events["tip_resting"] | events["body_resting"], self.actions, self.last_actions)
+        sums = self.episode_sums
+        for name, value in self.reward.terms.items():
+            sums[name] += value
+        for name, value in self.reward.stats.items():
+            sums[name] += value
+        sums["reward"] += self.rew
+        sums["steps"] += 1.0
+        sums["saturation"] += (target != asked).float().mean(dim=1)  # share of the joints whose target was cut
+        for name in ("off_center", "tip_bad_zone", "body_touch"):
+            sums[name] += events[name].sum(dim=(0, 2, 3))
+        # Arrivals on a played zone that were too slow to count as a hit.
+        sums["slow_contact"] += (events["hit"] & (events["hit_speed"] < self.cfg.matcher.min_hit_speed)).sum(dim=(0, 2, 3))
         self.episode_step += 1
         # Terminated: the score is over (last hit + tail), the regular end of the task.
         # Truncated: the time limit from outside, if one is set. No failure condition yet.
@@ -174,6 +207,9 @@ class DrumEnv:
         self.observation.update(self.actions)
         ended = (terminated | truncated).nonzero().squeeze(-1)
         if len(ended) > 0:
+            for name, value in sums.items():
+                self.finished[name] += value[ended].sum(dim=0)
+            self.finished_episodes += len(ended)
             self.reset(ended)  # also refreshes the observation
         else:
             self._observe()
@@ -195,7 +231,10 @@ class DrumEnv:
         self.scene.reset(env_ids)  # motors and contact sensors
         self.detector.reset(env_ids)
         self.actions[env_ids] = 0.0
+        self.last_actions[env_ids] = 0.0
         self.episode_step[env_ids] = 0
+        for value in self.episode_sums.values():
+            value[env_ids] = 0.0
         # Make the new pose visible in the link states (tip positions) before the next physics step.
         self.scene.write_data_to_sim()
         self.sim.forward()
@@ -224,6 +263,51 @@ class DrumEnv:
         `stick_state.contact_forces` turns one step of it into zones."""
         history = torch.stack([self.scene[f"{part}_contact"].data.force_matrix_w_history[:, :, 0] for part in STICK_PARTS], dim=2)
         return history.flip(1).transpose(0, 1)
+
+    def metrics(self, clear: bool = True) -> dict[str, float]:
+        """Results of the episodes that ended since the last call that cleared them. Ratios
+        are taken over all of those episodes together; nan where nothing was counted. Not
+        for every step: it reads from the GPU.
+
+        A target counts once it is answered or missed, so an episode cut by the time limit
+        is judged on the targets whose time had come.
+        """
+        total = {name: value.tolist() for name, value in self.finished.items()}
+        episodes = self.finished_episodes
+        if clear:
+            for value in self.finished.values():
+                value.zero_()
+            self.finished_episodes = 0
+
+        def ratio(a, b):
+            return a / b if b > 0 else float("nan")
+
+        correct, wrong, missed = total["correct_hits"], total["wrong_hits"], total["missed_targets"]
+        targets = correct + missed
+        out = {"episodes": float(episodes), "reward/total": ratio(total["reward"], episodes)}
+        out.update({f"reward/{name}": ratio(total[name], episodes) for name in self.reward.terms})  # per episode
+        out.update({
+            "precision": ratio(correct, correct + wrong),
+            "recall": ratio(correct, targets),
+            "f1": ratio(2 * correct, 2 * correct + wrong + missed),
+            "full_success": ratio(total["full_success"], targets),  # right drum, time and speed
+            "timing_mae_ms": 1000 * ratio(total["timing_abs"], correct),
+            "speed_mae": ratio(total["speed_abs"], correct),  # [m/s]
+            "speed_error": ratio(total["speed_signed"], correct),  # [m/s], negative: hits too softly
+            "timing_quality": ratio(total["timing_quality"], correct),  # mean Qt of the reward, 0 to 1
+            "speed_quality": ratio(total["speed_quality"], correct),  # mean Qv of the reward, 0 to 1
+            "wrong_per_target": ratio(wrong, targets),
+            "left_hand": ratio(total["left_hits"], correct),  # share of the correct hits
+            "resting": ratio(total["resting_time"], 2 * total["steps"] * self.policy_dt),  # share of the time, per stick
+            "saturation": ratio(total["saturation"], total["steps"]),  # share of the joint targets that were cut
+            "off_center": ratio(total["off_center"], episodes),  # per episode
+            "tip_bad_zone": ratio(total["tip_bad_zone"], episodes),
+            "body_touch": ratio(total["body_touch"], episodes),
+            "slow_contact": ratio(total["slow_contact"], episodes),
+        })
+        for drum, hit, asked in zip(DRUMS, total["drum_correct"], total["drum_targets"]):
+            out[f"recall/{drum}"] = ratio(hit, asked)
+        return out
 
     def close(self):
         """Release the simulation; needed before the app closes."""

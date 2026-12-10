@@ -8,6 +8,8 @@ from isaaclab.app import AppLauncher
 
 simulation_app = AppLauncher(headless=True).app
 
+import math
+
 import pytest
 import torch
 
@@ -230,4 +232,25 @@ def test_strike_is_matched_with_the_score(env):
     m = env.matcher
     assert m.target_matched[:, 0, 0].all() and (m.stick[:, 0, 0] == 0).all() and (m.hit_speed[:, 0, 0] > 1.0).all()
     assert (m.timing_error()[:, 0, 0].abs() <= 50).all()
+
+
+def test_reward_and_metrics(env):
+    env.reset()
+    env.metrics()  # clears what earlier tests left
+    total = torch.zeros(NUM_ENVS, device=env.device)
+    for step in range(EPISODE_STEPS):
+        env.step(0.1 * torch.ones(NUM_ENVS, env.num_actions, device=env.device) * ((step + 1) % 2))
+        assert env.rew.shape == (NUM_ENVS,) and torch.allclose(env.rew, sum(env.reward.terms.values()))
+        total += env.rew
+        if step == 0:
+            assert torch.allclose(env.reward.terms["action_rate"], torch.full((NUM_ENVS,), -0.01 * 9 * 0.01, device=env.device))
+            assert (env.reward.terms["proximity"] > 0).all()  # a target is pending from the start
+    # The time limit ended every episode at the last step: they are in the metrics now.
+    assert (env.episode_step == 0).all() and all((value == 0).all() for value in env.episode_sums.values())
+    metrics = env.metrics()
+    assert metrics["episodes"] == NUM_ENVS and metrics["reward/total"] == pytest.approx(total.mean().item(), rel=1e-4)
+    assert metrics["reward/total"] == pytest.approx(sum(metrics[f"reward/{name}"] for name in env.reward.terms), rel=1e-4)
+    assert metrics["recall"] == 0.0 and math.isnan(metrics["timing_mae_ms"])  # the first target was missed, none hit
+    assert 0.0 <= metrics["saturation"] <= 1.0 and metrics["resting"] == 0.0
+    assert env.metrics()["episodes"] == 0  # cleared
 

@@ -1,10 +1,11 @@
-"""Settings of the drum environment. Rewards are not part of it yet."""
+"""Settings of the drum environment."""
 
 from isaaclab.scene import InteractiveSceneCfg
 from isaaclab.sim import SimulationCfg
 from isaaclab.utils import configclass
 
 from drum_robot.observations.observation_cfg import ObservationCfg
+from drum_robot.rewards.reward_cfg import RewardCfg
 from drum_robot.simulation.scene_cfg import SCENE_CFG
 from drum_robot.simulation.simulation_cfg import SIMULATION_CFG
 from drum_robot.tasks.hit_matcher_cfg import HitMatcherCfg
@@ -49,6 +50,7 @@ class DrumEnvCfg:
     #   E  with two drums at once                       double_hit_probability > 0
     score: ScoreCfg = ScoreCfg(mode="repeat", interval_s=(0.6, 0.6))
     matcher: HitMatcherCfg = HitMatcherCfg()
+    reward: RewardCfg = RewardCfg()
 
     # Time limit from outside [s]; None = none. An episode ends by itself when its score is
     # over, after 10 s with the settings of stage A (terminated); this limit ends it earlier
