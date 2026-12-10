@@ -112,6 +112,8 @@ def report_parameters(c: Checker):
             ok = True
             for key, values in applied.items():
                 want = getattr(actuator.cfg, key)
+                if isinstance(want, dict):  # given per joint
+                    want = want[c.names[i]]
                 if want is not None and abs(float(values[i]) - float(want)) > 1e-6 * max(1.0, abs(float(want))):
                     ok = False
             all_ok &= ok

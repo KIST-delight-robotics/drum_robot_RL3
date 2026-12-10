@@ -109,3 +109,22 @@ CRASH_LEFT = AssetBaseCfg(
     spawn=sim_utils.UsdFileCfg(usd_path=str(INSTRUMENT_USD_DIR / "cy12ct.usda")),
     init_state=pad_pose(position=(-0.260, 0.700, -0.147), roll_deg=11.3, pitch_deg=4.2),
 )
+
+# Contact zones of each drum, in the order used by the contact sensors:
+# scene prim name -> zone -> collider prims of the asset (under collisions/).
+# The zones follow the triggers of the real pads; the shell is not a trigger.
+# "center" is the whole playing surface (the drum head) inside the rim, not only its middle.
+PAD_ZONES = {"center": ["center"], "rim": ["rim"], "shell": ["shell"]}
+# The hi-hat and the crashes have no bell trigger: their bell collider counts as bow.
+CYMBAL_ZONES = {"bow": ["bow", "bell"], "edge": ["edge"]}
+RIDE_ZONES = {"bow": ["bow"], "bell": ["bell"], "edge": ["edge"]}
+DRUM_ZONES = {
+    "snare": PAD_ZONES,
+    "floor": PAD_ZONES,
+    "mid": PAD_ZONES,
+    "high": PAD_ZONES,
+    "hihat": CYMBAL_ZONES,
+    "ride": RIDE_ZONES,
+    "crash_r": CYMBAL_ZONES,
+    "crash_l": CYMBAL_ZONES,
+}

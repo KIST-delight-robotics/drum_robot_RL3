@@ -4,7 +4,8 @@
 
 The stick is placed above a point on a drum, then swung down by the wrist. Heights are
 measured from the drum surface (taken from the visual meshes) to the lowest point of the
-stick's end. Which collider was hit is inferred from the geometry; no contact sensor is used.
+stick's tip. The zone table also shows what the contact sensors reported, against the zone
+that was aimed at.
 
     --position-iterations N --velocity-iterations N   override the robot's solver iteration counts
 """
@@ -30,33 +31,37 @@ import isaaclab.utils.math as math_utils
 from isaaclab.scene import InteractiveScene
 from isaaclab.sim import SimulationContext
 
+from drum_robot.sensors.contact_cfg import FILTER_PRIM_PATHS, STICK_PARTS, ZONES
 from drum_robot.simulation.scene_cfg import SCENE_CFG
 from drum_robot.simulation.simulation_cfg import SIMULATION_CFG
+from drum_robot.state import stick_state
 
 ARM = ["left_shoulder_1", "left_shoulder_2", "left_elbow", "left_wrist"]
 SHOULDER_RADIUS = 0.26  # left shoulder: distance from the waist axis [m]
 CLEARANCE = 0.05  # start height of the stick above the surface [m]
-PITCH = math.radians(20.0)  # start angle between the stick and the surface
+PITCH = 20.0  # default start angle between the stick and the surface [deg]
 # Strike speeds of the stick's end at the snare [m/s].
 SPEEDS = [0.2, 0.5, 1.0, 2.0, 4.0, 8.0]
-# (drum, zone, radius of the struck point from the drum centre [m], side of the drum).
+# (drum, zone aimed at, radius of the struck point from the drum centre [m], side of the
+# drum, angle between the stick and the surface [deg], stick part expected to touch).
 # "near": towards the shoulder. "side": 90 degrees from that, so that the stick lies along
 # the rim or edge and its swing stays over it.
-ZONES = [
-    ("snare", "head", 0.0, "near"),
-    ("snare", "rim", 0.158, "side"),
-    ("floor", "head", 0.0, "near"),
-    ("mid", "head", 0.0, "near"),
-    ("high", "head", 0.0, "near"),
-    ("hihat", "bow", 0.08, "near"),
-    ("hihat", "edge", 0.147, "side"),
-    ("crash_l", "bow", 0.08, "near"),
-    ("crash_r", "bow", 0.08, "near"),
-    ("ride", "bow", 0.09, "near"),
-    ("ride", "bell", 0.0, "near"),
-    ("ride", "edge", 0.168, "side"),
+STRIKES = [
+    ("snare", "center", 0.0, "near", 20, "left_tip"),
+    ("snare", "rim", 0.158, "side", 20, "left_tip"),
+    ("snare", "rim", 0.10, "near", 3, "left_body"),  # nearly flat: the shaft lands on the rim
+    ("floor", "center", 0.0, "near", 20, "left_tip"),
+    ("mid", "center", 0.0, "near", 20, "left_tip"),
+    ("high", "center", 0.0, "near", 20, "left_tip"),
+    ("hihat", "bow", 0.08, "near", 20, "left_tip"),
+    ("hihat", "bow", 0.0, "near", 20, "left_tip"),  # on the bell, which counts as bow on the hi-hat
+    ("hihat", "edge", 0.147, "side", 20, "left_tip"),
+    ("crash_l", "bow", 0.08, "near", 20, "left_tip"),
+    ("crash_r", "bow", 0.08, "near", 20, "left_tip"),
+    ("ride", "bow", 0.09, "near", 20, "left_tip"),
+    ("ride", "bell", 0.0, "near", 20, "left_tip"),
+    ("ride", "edge", 0.168, "side", 20, "left_tip"),
 ]
-
 
 def say(text=""):
     print(text, flush=True)
@@ -71,12 +76,8 @@ class Checker:
         self.arm = [self.names.index(name) for name in ARM]
         self.waist = self.names.index("waist_joint")
         self.wrist_body = self.robot.body_names.index("left_wrist")
-        # End of the stick: centre of the capsule's end sphere, in the wrist link frame.
-        stick = sim.stage.GetPrimAtPath("/World/envs/env_0/Robot/drumrobot_RL_urdf/left_wrist/stick_collider")
-        centre = UsdGeom.Xformable(stick).GetOrderedXformOps()[0].Get()
-        self.stick_radius = stick.GetAttribute("radius").Get()
-        end = (centre[0] + stick.GetAttribute("height").Get() / 2, centre[1], centre[2])
-        self.end_local = torch.tensor([end], device=sim.device, dtype=torch.float32)
+        self.tip_ids = stick_state.tip_body_ids(self.robot)
+        self.stick_radius = stick_state.TIP_RADIUS
         self.axis_local = torch.tensor([[1.0, 0.0, 0.0]], device=sim.device)
 
     # -- drums ---------------------------------------------------------------------------------
@@ -119,10 +120,9 @@ class Checker:
     # -- robot ---------------------------------------------------------------------------------
 
     def stick(self):
-        """World position of the centre of the stick's end sphere, and the stick direction."""
-        pos = self.robot.data.body_pos_w[0, self.wrist_body]
+        """World position of the centre of the left stick's tip, and the stick direction."""
         quat = self.robot.data.body_quat_w[0, self.wrist_body].unsqueeze(0)
-        return pos + math_utils.quat_apply(quat, self.end_local)[0], math_utils.quat_apply(quat, self.axis_local)[0]
+        return stick_state.tip_position(self.robot, self.tip_ids)[0, 0], math_utils.quat_apply(quat, self.axis_local)[0]
 
     def joint_vector(self, arm, waist):
         q = self.robot.data.default_joint_pos.clone()
@@ -147,22 +147,28 @@ class Checker:
     def shoulder(waist):
         return (-SHOULDER_RADIUS * math.cos(waist), -SHOULDER_RADIUS * math.sin(waist), 1.0)
 
-    def reach(self, point, normal, waist):
-        """Arm joints that put the stick end CLEARANCE above `point` at PITCH to the surface, or None."""
+    def reach(self, point, normal, waist, pitch):
+        """Arm joints that put the stick tip CLEARANCE above `point` at `pitch` [rad] to the surface, or None."""
         goal = point + normal * (CLEARANCE + self.stick_radius)
         shoulder = self.shoulder(waist)
         azimuth = math.pi / 2 + math.atan2(goal[0].item() - shoulder[0], goal[1].item() - shoulder[1]) + waist
 
         def residual(x):
             end, direction = self.place(x, waist)
-            return torch.cat([end - goal, 0.1 * (direction @ normal + math.sin(PITCH)).reshape(1)])
+            return torch.cat([end - goal, 0.1 * (direction @ normal + math.sin(pitch)).reshape(1)])
 
         for guess in ((0.42, -0.975, 1.0), (0.0, -1.2, 0.6), (0.9, -1.5, 1.0)):
             arm = torch.tensor([azimuth, *guess], device=self.sim.device)
             for _ in range(40):
                 r = residual(arm)
                 if r[:3].norm() < 5e-4 and r[3].abs() < 1e-3:
-                    return arm
+                    # Accept only a pose where the stick points away from the shoulder. The
+                    # other solution reaches over the drum from behind and puts the wrist in it.
+                    _, direction = self.stick()
+                    outwards = (goal[0].item() - shoulder[0]) * direction[0].item() + (goal[1].item() - shoulder[1]) * direction[1].item()
+                    if outwards > 0:
+                        return arm
+                    break
                 jacobian = torch.zeros(4, 4, device=arm.device)
                 for i in range(4):
                     bumped = arm.clone()
@@ -172,8 +178,10 @@ class Checker:
                 arm = arm + (-jacobian.T @ torch.linalg.solve(damped, r)).clamp(-0.3, 0.3)
         return None
 
-    def strike(self, drum, radius, side, speed, duration):
-        """Swing the wrist down onto a drum from CLEARANCE above it and log the stick end.
+    def strike(self, drum, radius, side, speed, duration, pitch=PITCH):
+        """Swing the wrist down onto a drum from CLEARANCE above it and log the stick tip.
+
+        pitch: angle between the stick and the surface at the start [deg].
 
         speed: speed of the stick end towards the surface at the start [m/s]; 0 lets the motor lower it.
         Returns None if the start pose could not be reached, else the height and its rate at every step.
@@ -195,7 +203,7 @@ class Checker:
         point = torch.tensor(list(point), device=device, dtype=torch.float32)
         normal = torch.tensor(list(matrix.TransformDir((0.0, 0.0, 1.0))), device=device, dtype=torch.float32)
 
-        arm = self.reach(point, normal, waist)
+        arm = self.reach(point, normal, waist, math.radians(pitch))
         if arm is None:
             return None
 
@@ -215,12 +223,26 @@ class Checker:
         self.robot.write_joint_state_to_sim(q, qd)
         self.robot.reset()
         self.robot.set_joint_position_target(target)
-        heights = []
+        heights, positions, velocities, free = [], [], [], []
+        contact = torch.zeros(len(STICK_PARTS), len(ZONES), device=device)  # largest force per stick part and zone [N]
         for _ in range(round(duration / self.dt)):
             self.step()
             heights.append(self.height(matrix, profile))
+            positions.append(stick_state.tip_position(self.robot, self.tip_ids)[0, 0].clone())
+            velocities.append(stick_state.tip_velocity(self.robot, self.tip_ids)[0, 0].clone())
+            force = stick_state.contact_forces(self.scene)[0].norm(dim=-1)
+            free.append(not bool(force.any()))
+            contact = torch.maximum(contact, force)
         h = torch.tensor(heights)
-        return {"h": h, "v": torch.diff(h, prepend=h[:1]) / self.dt, "waist": waist, "start": start}
+        # Reported tip velocity against the change of the reported tip position, away from
+        # impacts (the velocity jumps there, so the two cannot agree within one step).
+        p, v = torch.stack(positions), torch.stack(velocities)
+        free = torch.tensor(free)
+        clear = free[1:] & free[:-1]
+        clear[1:] &= free[:-2]
+        velocity_error = ((p[1:] - p[:-1]) / self.dt - v[1:]).norm(dim=-1)[clear].max().item()
+        return {"h": h, "v": torch.diff(h, prepend=h[:1]) / self.dt, "waist": waist, "start": start,
+                "contact": contact.cpu(), "velocity_error": velocity_error, "speed": v.norm(dim=-1).max().item()}
 
 
 def impact(log, dt):
@@ -243,14 +265,16 @@ def report_setup(c: Checker):
     say(f"physics step {c.dt * 1e3:.1f} ms")
     say(f"robot solver iterations: position {props.solver_position_iteration_count}, velocity {props.solver_velocity_iteration_count}")
     say(f"bounce threshold velocity {physx.get_bounce_threshold():.2f} m/s (slower contacts do not bounce)")
-    stick = c.sim.stage.GetPrimAtPath("/World/envs/env_0/Robot/drumrobot_RL_urdf/left_wrist/stick_collider")
-    head = c.sim.stage.GetPrimAtPath("/World/envs/env_0/snare/collisions/head")
-    for label, prim in (("stick", stick), ("snare head", head)):
+    stick = c.sim.stage.GetPrimAtPath("/World/envs/env_0/Robot/drumrobot_RL_urdf/left_stick_tip/tip_collider")
+    head = c.sim.stage.GetPrimAtPath("/World/envs/env_0/snare/collisions/center")
+    for label, prim in (("stick tip", stick), ("snare head", head)):
         offsets = [prim.GetAttribute(f"physxCollision:{name}Offset") for name in ("contact", "rest")]
         values = [str(a.Get()) if a and a.HasAuthoredValue() else "not set (PhysX default)" for a in offsets]
         material = prim.GetRelationship("material:binding:physics").GetTargets()
         say(f"{label:11s} contact offset: {values[0]}, rest offset: {values[1]}, material: {material[0] if material else 'none (default)'}")
-    say(f"stick end sphere radius {c.stick_radius * 1e3:.1f} mm")
+    say(f"stick tip radius {c.stick_radius * 1e3:.1f} mm")
+    say(f"robot: {len(c.robot.joint_names)} joints, {len(c.robot.body_names)} links, total mass {c.robot.root_physx_view.get_masses()[0].sum().item():.4f} kg")
+    say(f"contact sensors: {len(STICK_PARTS)} stick parts x {len(ZONES)} zones ({len(FILTER_PRIM_PATHS)} colliders)")
 
 
 def report_rest(c: Checker):
@@ -277,17 +301,35 @@ def report_speeds(c: Checker):
         say(f"{speed:13.1f}  {v_in:14.2f}  {lowest * 1e3:+12.2f}  {v_out:13.2f}  {v_out / v_in:16.2f}")
 
 
+def touched(contact, threshold=0.5):
+    """Sensor cells above `threshold` N, as text: 'part>drum/zone force'."""
+    cells = (contact > threshold).nonzero().tolist()
+    return ", ".join(f"{STICK_PARTS[i]}>{'/'.join(ZONES[j])} {contact[i, j].item():.0f}N" for i, j in cells) or "nothing"
+
+
 def report_zones(c: Checker):
     say()
     say("=== 4. Strike on every zone, ordered at 2 m/s ===")
-    say("drum     zone  waist [rad]  approach [m/s]  deepest [mm]  rebound [m/s]  rebound/approach")
-    for drum, zone, radius, side in ZONES:
-        log = c.strike(drum, radius, side, speed=2.0, duration=0.4)
+    say("'sensors' lists every stick part and zone that reported more than 0.5 N; 'ok' means exactly the cell aimed at.")
+    say("drum     zone   stick  waist [rad]  approach [m/s]  deepest [mm]  rebound/approach  sensors")
+    wrong, worst_velocity_error, fastest = 0, 0.0, 0.0
+    for drum, zone, radius, side, pitch, part in STRIKES:
+        log = c.strike(drum, radius, side, speed=2.0, duration=0.4, pitch=pitch)
         if log is None:
             say(f"{drum:8s} {zone:5s} start pose not reachable")
+            wrong += 1
             continue
         v_in, lowest, v_out = impact(log, c.dt)
-        say(f"{drum:8s} {zone:5s} {log['waist']:11.2f}  {v_in:14.2f}  {lowest * 1e3:+12.2f}  {v_out:13.2f}  {v_out / v_in:16.2f}")
+        expected = torch.zeros(len(STICK_PARTS), len(ZONES), dtype=torch.bool)
+        expected[STICK_PARTS.index(part), ZONES.index((drum, zone))] = True
+        ok = bool(((log["contact"] > 0.5) == expected).all())
+        wrong += not ok
+        worst_velocity_error, fastest = max(worst_velocity_error, log["velocity_error"]), max(fastest, log["speed"])
+        shown = "tip" if part == "left_tip" else "shaft"
+        say(f"{drum:8s} {zone:5s}  {shown:5s} {log['waist']:11.2f}  {v_in:14.2f}  {lowest * 1e3:+12.2f}  {v_out / v_in:16.2f}  {'ok ' if ok else 'NOT AS AIMED '}[{touched(log['contact'])}]")
+    say()
+    say(f"strikes where the sensors did not report exactly the zone aimed at: {wrong} of {len(STRIKES)}")
+    say(f"reported tip velocity against the change of the reported tip position, outside contact: largest difference {worst_velocity_error:.3f} m/s (tip speeds up to {fastest:.1f} m/s)")
 
 
 def main():

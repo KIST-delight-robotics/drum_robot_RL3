@@ -9,9 +9,9 @@ surface and +z is its normal. Each trigger zone of the real pad is a separate co
 
     Mesh pads (snare, toms)                   Cymbal pads (hi-hat, crashes, ride)
     /Pad                                      /Cymbal
-      visuals/      head, shell, rim            visuals/      body
-      collisions/   head, shell, rim_NN         collisions/   bow, bell, edge_NN
-      physics_materials/head                    physics_materials/surface
+      visuals/      center, shell, rim          visuals/      body
+      collisions/   center, shell, rim          collisions/   bow, bell, edge
+      physics_materials/center                  physics_materials/surface
 
 Colliders are static and are not rendered, so mass and inertia are not used; the
 manufacturer's mass is recorded in the comments for reference. Stands are not modelled.
@@ -32,10 +32,11 @@ INCH = 0.0254
 # Thickness of the head disc. A modelling choice, not a property of the real pad:
 # the head and the shell together span the real shell depth.
 HEAD_THICKNESS = 0.01
-RING_COLLISION_SEGMENTS = 16
+RING_COLLISION_SEGMENTS = 48
 RING_VISUAL_SEGMENTS = 64
 
-# Mesh pads. Trigger zones: head, rim.
+# Mesh pads. Trigger zones: center (the drum head, everything inside the rim), rim.
+# The prims are named "center", not "head", because the robot has head joints.
 #   shell_radius, shell_depth  manufacturer's specification (nominal shell size)
 #   head_radius                radius of the playing surface. NOT PUBLISHED and not measured:
 #                              provisionally equal to the nominal shell radius
@@ -235,24 +236,31 @@ def add_ring_mesh(stage, path, inner_radius, outer_radius, z_bottom, z_top, colo
     mesh.CreateDisplayColorAttr([Gf.Vec3f(*color)])
 
 
-def add_ring_colliders(stage, prefix, inner_radius, width, z_bottom, z_top, material=None):
-    """A ring of rectangular cross-section, approximated by box colliders."""
-    n = RING_COLLISION_SEGMENTS
-    size = Gf.Vec3f(width, 2 * (inner_radius + width) * math.tan(math.pi / n), z_top - z_bottom)
-    centre_radius = inner_radius + width / 2
+def add_ring_collider(stage, path, profile, material=None):
+    """A ring as one collider prim. profile: corners (radius, z) of its cross-section, in order.
+
+    A ring is not convex, so PhysX splits the mesh into convex pieces when it loads it.
+    It stays one prim, which is what lets a contact sensor report the ring as one zone.
+    """
+    n, k = RING_COLLISION_SEGMENTS, len(profile)
+    points, counts, indices = [], [], []
     for i in range(n):
-        angle = 2 * math.pi * i / n
-        box = UsdGeom.Cube.Define(stage, f"{prefix}_{i:02d}")
-        box.CreateSizeAttr(1.0)
-        box.CreateExtentAttr([(-0.5, -0.5, -0.5), (0.5, 0.5, 0.5)])
-        box.AddTranslateOp().Set(
-            Gf.Vec3d(centre_radius * math.cos(angle), centre_radius * math.sin(angle), (z_bottom + z_top) / 2)
-        )
-        box.AddRotateZOp().Set(math.degrees(angle))
-        box.AddScaleOp().Set(size)
-        UsdPhysics.CollisionAPI.Apply(box.GetPrim())
-        if material is not None:
-            bind_physics_material(box.GetPrim(), material)
+        c, s = math.cos(2 * math.pi * i / n), math.sin(2 * math.pi * i / n)
+        points += [(radius * c, radius * s, z) for radius, z in profile]
+    for i in range(n):
+        a, b = k * i, k * ((i + 1) % n)
+        for j in range(k):  # the sides of the cross-section
+            counts.append(4)
+            indices += [a + j, b + j, b + (j + 1) % k, a + (j + 1) % k]
+    prim = add_mesh(stage, path, points, counts, indices)
+    UsdPhysics.CollisionAPI.Apply(prim)
+    UsdPhysics.MeshCollisionAPI.Apply(prim).CreateApproximationAttr("convexDecomposition")
+    decomposition = PhysxSchema.PhysxConvexDecompositionCollisionAPI.Apply(prim)
+    decomposition.CreateMaxConvexHullsAttr(32)
+    decomposition.CreateHullVertexLimitAttr(16)
+    decomposition.CreateShrinkWrapAttr(True)
+    if material is not None:
+        bind_physics_material(prim, material)
 
 
 def bind_physics_material(prim, material):
@@ -326,16 +334,13 @@ def build_cymbal(name, color, radius, thickness, edge_thickness, edge_width, res
         stage, "/Cymbal/collisions/bell", *dome_mesh(bell_radius, top, dome(bell_radius) - 0.002, 15, 3), material
     )
 
-    # Edge: the outer ring, as wedges that follow the dome.
-    n = RING_COLLISION_SEGMENTS
-    box_faces = ([4] * 6, [0, 1, 2, 3, 4, 5, 6, 7, 0, 1, 5, 4, 1, 2, 6, 5, 2, 3, 7, 6, 3, 0, 4, 7])
-    for i in range(n):
-        corners = []
-        for z_of in (lambda r: -thickness, top):  # bottom face, then top face
-            for r, side in ((bow_radius, -1), (radius, -1), (radius, 1), (bow_radius, 1)):
-                angle = 2 * math.pi * (i + side * 0.5) / n
-                corners.append((r * math.cos(angle), r * math.sin(angle), z_of(r)))
-        add_convex_collider(stage, f"/Cymbal/collisions/edge_{i:02d}", corners, *box_faces, material)
+    # Edge: the outer ring, following the dome.
+    add_ring_collider(
+        stage,
+        "/Cymbal/collisions/edge",
+        [(bow_radius, -thickness), (radius, -thickness), (radius, top(radius)), (bow_radius, top(bow_radius))],
+        material,
+    )
     save(stage, path)
 
 
@@ -345,18 +350,27 @@ def build_pad(name, color, shell_radius, head_radius, shell_depth, rim_width, ri
     shell_height = shell_depth - HEAD_THICKNESS
     shell_centre = -HEAD_THICKNESS - shell_height / 2
 
-    add_disc_mesh(stage, "/Pad/visuals/head", head_radius, -HEAD_THICKNESS, 0.0, white)
+    add_disc_mesh(stage, "/Pad/visuals/center", head_radius, -HEAD_THICKNESS, 0.0, white)
     add_disc_mesh(stage, "/Pad/visuals/shell", shell_radius, -shell_depth, -HEAD_THICKNESS, color)
     add_ring_mesh(stage, "/Pad/visuals/rim", head_radius, head_radius + rim_width, -HEAD_THICKNESS, rim_height, color)
 
-    head_material = add_contact_material(stage, "/Pad/physics_materials/head", restitution, friction)
-    head = add_cylinder(stage, "/Pad/collisions/head", head_radius, HEAD_THICKNESS, -HEAD_THICKNESS / 2)
+    head_material = add_contact_material(stage, "/Pad/physics_materials/center", restitution, friction)
+    head = add_cylinder(stage, "/Pad/collisions/center", head_radius, HEAD_THICKNESS, -HEAD_THICKNESS / 2)
     UsdPhysics.CollisionAPI.Apply(head)
     bind_physics_material(head, head_material)
     UsdPhysics.CollisionAPI.Apply(add_cylinder(stage, "/Pad/collisions/shell", shell_radius, shell_height, shell_centre))
     # The rim surrounds the head and stands rim_height above it. It has no material of
     # its own: no value is known, so the simulation default applies.
-    add_ring_colliders(stage, "/Pad/collisions/rim", head_radius, rim_width, -HEAD_THICKNESS, rim_height)
+    add_ring_collider(
+        stage,
+        "/Pad/collisions/rim",
+        [
+            (head_radius, -HEAD_THICKNESS),
+            (head_radius + rim_width, -HEAD_THICKNESS),
+            (head_radius + rim_width, rim_height),
+            (head_radius, rim_height),
+        ],
+    )
     save(stage, path)
 
 

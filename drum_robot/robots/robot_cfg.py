@@ -21,14 +21,21 @@ ROBOT_USD_PATH = str(Path(__file__).resolve().parents[2] / "assets" / "robot" / 
 WAIST_JOINT_HEIGHT = 1.0
 WAIST_JOINT_TO_LINK = 0.0755
 
-# The contact material of the two sticks is stored in the USD file
-# (/World/physics_materials/stick, bound to both stick_collider prims): friction 1.0,
-# restitution 0. This is the one change made to the file taken from drum_robot_RL2.
+# Two changes were made to the USD file taken from drum_robot_RL2:
+# - The last 20 mm of each stick is its own link (left_stick_tip, right_stick_tip), fixed
+#   to the wrist link, so that a contact sensor can tell the tip from the rest of the
+#   stick. The link origin is the centre of the rounded end. 20 mm and the tip mass of
+#   2.5 g are estimates; the mass was taken out of the wrist link, so the mass, centre of
+#   mass and inertia of wrist + tip equal the original wrist link. No joint was added to
+#   the 11 movable ones.
+# - The sticks have a contact material (/World/physics_materials/stick, bound to the
+#   stick_collider and tip_collider prims): friction 1.0, restitution 0.
 # The friction is high on purpose: the drums combine friction with "min" and restitution
 # with "max", so the values written on each drum are the ones that apply.
 DRUM_ROBOT_CFG = ArticulationCfg(
     spawn=sim_utils.UsdFileCfg(
         usd_path=ROBOT_USD_PATH,
+        activate_contact_sensors=True,  # lets the contact sensors read the links
         articulation_props=sim_utils.ArticulationRootPropertiesCfg(
             enabled_self_collisions=True,
             # With the RL2 counts (4, 1) a stick rebounds at about half the restitution set
