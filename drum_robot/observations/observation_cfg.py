@@ -10,7 +10,7 @@ class ObservationCfg:
     # newest included. 10 frames as in GEAR-SONIC; at 100 Hz they span 0.1 s.
     history_length: int = 10
 
-    # Hit times of the score that the policy sees ahead.
+    # Hits of the score that the policy sees ahead, for each hand.
     future_hits: int = 4
 
     # Joint velocity is divided by this [rad/s]. From drum_robot_RL2.

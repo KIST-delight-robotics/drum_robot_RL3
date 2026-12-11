@@ -28,14 +28,20 @@ def make(**settings):
     return score
 
 
+def future(score, tick):
+    """`Score.future` at a tick, with every hit resolved once its time has passed."""
+    now = torch.full((N,), tick, dtype=torch.int64)
+    return score.future(now, (score.hit_ticks < now[:, None])[:, :, None].expand(-1, -1, 2))
+
+
 def test_shapes_and_types():
     score = make()
     assert score.hit_ticks.shape == (N, 16) and score.hit_ticks.dtype == torch.int64
     assert score.drum_ids.shape == (N, 16, 2) and score.drum_ids.dtype == torch.int64
     assert score.intensity.shape == (N, 16, 2) and score.intensity.dtype == torch.float32
     assert score.score_length.shape == (N,) and score.score_length.dtype == torch.int64
-    goal, time, intensity = score.future(torch.zeros(N, dtype=torch.int64))
-    assert goal.shape == (N, 4, 2, 8) and time.shape == (N, 4) and intensity.shape == (N, 4, 2)
+    goal, time, intensity = future(score, 0)
+    assert goal.shape == (N, 4, 2, 8) and time.shape == (N, 4, 2) and intensity.shape == (N, 4, 2)
 
 
 def explicit():
@@ -48,7 +54,7 @@ def explicit():
 
 
 def at(score, tick):
-    goal, time, intensity = score.future(torch.full((N,), tick, dtype=torch.int64))
+    goal, time, intensity = future(score, tick)
     return goal[0], time[0], intensity[0]
 
 
@@ -57,11 +63,11 @@ def test_window_moves_with_time():
     assert score.score_length[0] == 6 and (score.hit_ticks[0, 6:] == NO_TICK).all()
     goal, time, intensity = at(score, 0)
     assert goal[:, 0].argmax(dim=-1).tolist() == [0, 1, 2, 3] and not goal[:, 1].any()
-    assert torch.allclose(time, torch.tensor([0.1, 0.25, 0.4, 0.9]))
+    assert torch.allclose(time[:, 0], torch.tensor([0.1, 0.25, 0.4, 0.9])) and not time[:, 1].any()
     assert torch.allclose(intensity, torch.tensor([[0.8, 0.0]] * 4))
     goal, time, _ = at(score, 101)  # the first hit time has passed, played or not
     assert goal[:, 0].argmax(dim=-1).tolist() == [1, 2, 3, 4]
-    assert torch.allclose(time, torch.tensor([0.149, 0.299, 0.799, 0.899]))
+    assert torch.allclose(time[:, 0], torch.tensor([0.149, 0.299, 0.799, 0.899]))
     # The whole score is still there.
     assert score.hit_ticks[0, :6].tolist() == [100, 250, 400, 900, 1000, 1600]
 
@@ -69,14 +75,14 @@ def test_window_moves_with_time():
 def test_hit_time_equal_to_now_is_still_a_goal():
     score = explicit()
     goal, time, _ = at(score, 100)
-    assert goal[0, 0].argmax().item() == 0 and time[0].item() == 0.0 and goal[0, 0].sum() == 1
+    assert goal[0, 0].argmax().item() == 0 and time[0, 0].item() == 0.0 and goal[0, 0].sum() == 1  # time 0, and a hit
 
 
 def test_zero_padding_at_the_end():
     score = explicit()
     goal, time, intensity = at(score, 950)  # two hit times left
     assert goal[:2, 0].argmax(dim=-1).tolist() == [4, 5] and not goal[2:].any()
-    assert torch.allclose(time, torch.tensor([0.05, 0.65, 0.0, 0.0])) and not intensity[2:].any()
+    assert torch.allclose(time[:, 0], torch.tensor([0.05, 0.65, 0.0, 0.0])) and not intensity[2:].any()
     goal, time, intensity = at(score, 1601)  # the score has ended
     assert not goal.any() and not time.any() and not intensity.any()
     goal, time, intensity = at(score, 10**7)
@@ -164,8 +170,7 @@ def test_buffers_larger_than_the_score():
     assert (large.score_length == 16).all() and torch.equal(large.end_tick, small.end_tick)
     # The window of the next hit times does not see the padding.
     for tick in (0, 3000, 10**6):
-        now = torch.full((N,), tick, dtype=torch.int64)
-        for a, b in zip(small.future(now), large.future(now)):
+        for a, b in zip([x.clone() for x in future(small, tick)], future(large, tick)):
             assert torch.equal(a, b)
     # A score from outside may fill the buffers, not more.
     env = torch.tensor([0])
@@ -192,9 +197,9 @@ def test_scores_of_different_lengths():
     assert (score.hit_ticks[4, 1:] == NO_TICK).all() and (score.drum_ids[4, 1:] == -1).all()
     assert torch.equal(score.hit_ticks[[0, 3, 5]], before[[0, 3, 5]])  # the others are untouched
     # The window ends with the score of each environment.
-    goal, time, _ = score.future(torch.full((N,), 600, dtype=torch.int64))
-    assert torch.allclose(time[1], torch.tensor([0.15, 0.4, 0.65, 0.9]))
-    assert torch.allclose(time[2], torch.tensor([0.15, 0.0, 0.0, 0.0])) and goal[2, 0].sum() == 2 and not goal[2, 1:].any()
+    goal, time, _ = future(score, 600)
+    assert torch.allclose(time[1], torch.tensor([[0.15, 0.4, 0.65, 0.9]] * 2).T)  # both hands play every hit time
+    assert torch.allclose(time[2], torch.tensor([[0.15, 0.0, 0.0, 0.0]] * 2).T) and goal[2, 0].sum() == 2 and not goal[2, 1:].any()
     assert not time[4].any() and not goal[4].any()
 
 
@@ -231,20 +236,48 @@ def test_hands_are_stored_as_given():
     assert (score.drum_ids[0, 4:] == -1).all() and (score.hit_ticks[0, 4:] == NO_TICK).all() and not score.intensity[0, 4:].any()
 
 
-def test_future_gives_each_hand_its_drum():
-    score, drum, intensity = by_hand()
-    goal, time, hard = at(score, 0)  # (4, 2, 8), (4,), (4, 2)
-    assert torch.allclose(time, torch.tensor([0.1, 0.4, 0.7, 1.0]))
-    for index in range(4):
-        for hand in (LEFT, RIGHT):
-            if drum[index, hand] < 0:
-                assert not goal[index, hand].any() and hard[index, hand] == 0
-            else:
-                assert goal[index, hand].argmax() == drum[index, hand] and goal[index, hand].sum() == 1
-                assert hard[index, hand] == intensity[index, hand]
-    goal, time, hard = at(score, 701)  # one hit time left: left on 6, right on 1
-    assert goal[0, LEFT].argmax() == 6 and goal[0, RIGHT].argmax() == 1 and torch.allclose(hard[0], torch.tensor([0.7, 0.3]))
-    assert not goal[1:].any() and not time[1:].any() and not hard[1:].any()
+def window(score, tick, env=0):
+    """What `future` gives an environment, per hand: [(drum, time [ms], intensity), ...] of its hits."""
+    goal, time, hard = future(score, tick)
+    out = []
+    for hand in (LEFT, RIGHT):
+        hits = [(int(goal[env, k, hand].argmax()), round(time[env, k, hand].item() * 1000), round(hard[env, k, hand].item(), 3))
+                for k in range(4) if goal[env, k, hand].any()]
+        used = len(hits)  # the hits come first, then zeros
+        assert goal[env, :used, hand].sum() == used and not goal[env, used:, hand].any()
+        assert not time[env, used:, hand].any() and not hard[env, used:, hand].any()
+        drums = score.next_drum[env, :, hand].tolist()  # the same drums as indices
+        assert drums == [hit[0] for hit in hits] + [-1] * (4 - used)
+        out.append(hits)
+    return out
+
+
+def test_future_gives_each_hand_its_own_hits():
+    score, _, _ = by_hand()  # left 3 @100, right 3 @400, left 1 + right 6 @700, left 6 + right 1 @1000
+    # The same entry of the two hands is at different times; two drums at once are in both.
+    assert window(score, 0) == [[(3, 100, 0.4), (1, 700, 0.2), (6, 1000, 0.7)], [(3, 400, 0.5), (6, 700, 0.9), (1, 1000, 0.3)]]
+    assert window(score, 101) == [[(1, 599, 0.2), (6, 899, 0.7)], [(3, 299, 0.5), (6, 599, 0.9), (1, 899, 0.3)]]
+    assert window(score, 700) == [[(1, 0, 0.2), (6, 300, 0.7)], [(6, 0, 0.9), (1, 300, 0.3)]]  # now: time 0, still a hit
+    assert window(score, 701) == [[(6, 299, 0.7)], [(1, 299, 0.3)]]
+    assert window(score, 1001) == [[], []]  # both hands are done
+
+
+def test_hand_sees_its_next_hit_behind_many_of_the_other():
+    score = make()
+    # Six hits of the right hand on the hi-hat, then the left on the snare, then two more of the right.
+    ticks = torch.tensor([[100, 200, 300, 400, 500, 600, 700, 800, 900]])
+    drum = torch.tensor([[[-1, 4]] * 6 + [[0, -1]] + [[-1, 4]] * 2])
+    score.set(torch.tensor([0]), ticks, drum, (drum >= 0).float() * 0.5)
+    # The snare is the 7th hit time of the score and the first of the left hand.
+    assert window(score, 0) == [[(0, 700, 0.5)], [(4, 100, 0.5), (4, 200, 0.5), (4, 300, 0.5), (4, 400, 0.5)]]
+    assert window(score, 450) == [[(0, 250, 0.5)], [(4, 50, 0.5), (4, 150, 0.5), (4, 350, 0.5), (4, 450, 0.5)]]
+    # Only the right hand has hits left.
+    assert window(score, 701) == [[], [(4, 99, 0.5), (4, 199, 0.5)]]
+    # The other environments keep their own windows; a new score for one of them is seen at once.
+    before = window(score, 0, env=3)
+    score.set(torch.tensor([1]), torch.tensor([[50]]), torch.tensor([[[-1, 7]]]), torch.tensor([[[0.0, 1.0]]]))
+    assert window(score, 0, env=1) == [[], [(7, 50, 1.0)]] and window(score, 0, env=3) == before
+    assert window(score, 0)[1][0] == (4, 100, 0.5)
 
 
 def test_hit_time_of_the_right_hand_only_is_a_hit_time():
@@ -252,9 +285,7 @@ def test_hit_time_of_the_right_hand_only_is_a_hit_time():
     ticks, drum = torch.tensor([[100, 400]]), torch.tensor([[[-1, 2], [-1, 5]]])
     score.set(torch.tensor([0]), ticks, drum, (drum >= 0).float() * 0.6)
     assert score.score_length[0] == 2 and score.end_tick[0] == 400 + score.tail_ticks
-    goal, time, _ = at(score, 0)
-    assert goal[:2, RIGHT].argmax(dim=-1).tolist() == [2, 5] and not goal[:, LEFT].any()
-    assert torch.allclose(time[:2], torch.tensor([0.1, 0.4]))
+    assert window(score, 0) == [[], [(2, 100, 0.6), (5, 400, 0.6)]]
 
 
 def test_new_score_keeps_the_hands_of_the_other_environments():
@@ -267,3 +298,23 @@ def test_new_score_keeps_the_hands_of_the_other_environments():
     assert score.drum_ids[1, 0].tolist() == [-1, 7] and score.drum_ids[2, 0].tolist() == [4, -1]
     assert (score.drum_ids[other, 1:] == -1).all() and not score.intensity[other, 1:].any()
     assert score.drum_ids[0, :4].tolist() == drum.tolist()
+
+
+def test_hit_stays_until_it_is_resolved():
+    score, _, _ = by_hand()  # left 3 @100, right 3 @400, left 1 + right 6 @700, left 6 + right 1 @1000
+    now = torch.full((N,), 130, dtype=torch.int64)
+    resolved = torch.zeros(N, score.hit_ticks.shape[1], 2, dtype=torch.bool)
+    # Nothing resolved: the hit of the left hand at 100 is late, and still its next one.
+    goal, time, _ = score.future(now, resolved)
+    assert goal[0, 0, LEFT].argmax() == 3 and time[0, 0, LEFT].item() == pytest.approx(-0.03)
+    assert goal[0, 0, RIGHT].argmax() == 3 and time[0, 0, RIGHT].item() == pytest.approx(0.27)
+    assert score.next_drum[0, :, LEFT].tolist() == [3, 1, 6, -1]
+    # Resolved (answered or missed): the next hit of that hand moves up, the other hand keeps its own.
+    resolved[0, 0, LEFT] = True
+    goal, time, _ = score.future(now, resolved)
+    assert goal[0, 0, LEFT].argmax() == 1 and time[0, 0, LEFT].item() == pytest.approx(0.57)
+    assert goal[0, 0, RIGHT].argmax() == 3 and time[0, 0, RIGHT].item() == pytest.approx(0.27)
+    # A hit resolved ahead of its time (answered early) is gone at once; one hand of two at once.
+    resolved[0, 2, RIGHT] = True
+    score.future(now, resolved)
+    assert score.next_drum[0, :, LEFT].tolist() == [1, 6, -1, -1] and score.next_drum[0, :, RIGHT].tolist() == [3, 1, -1, -1]

@@ -196,13 +196,14 @@ def main():
         env.scene.update(env.physics_dt)
         sync(); parts["scene update (sensors)"] += time.perf_counter() - t; t = time.perf_counter()
         hits = env.detector.step(stick_state.contact_forces(env.scene), stick_state.tip_position(robot, env.tip_ids),
-                                 stick_state.tip_velocity(robot, env.tip_ids))
+                                 stick_state.tip_velocity(robot, env.tip_ids),
+                                 *stick_state.wrist_swing(robot, env.tip_ids, env.wrist_ids, env.elbow_ids))
         for name, field in EVENT_FIELDS.items():
             env.events[name][k % d] = getattr(hits, field)
         sync(); parts["stick state + hit detector + buffers"] += time.perf_counter() - t; t = time.perf_counter()
         if k % d == 0:
             env.matcher.begin()
-        env.matcher.step(hits.physics_step, hits.hit, hits.speed, hits.distance)
+        env.matcher.step(hits.physics_step, hits.hit, hits.speed, hits.distance, hits.swing_speed, hits.angle)
         sync(); parts["hit matcher"] += time.perf_counter() - t
     say("per physics step: " + ", ".join(f"{name} {value / rounds * 1e3:.2f} ms" for name, value in parts.items()))
     # Once per policy step, and a reset.
@@ -210,7 +211,7 @@ def main():
     resting = env.events["tip_resting"] | env.events["body_resting"]
     sync(); t = time.perf_counter()
     for _ in range(rounds):
-        env.reward.compute(tips, resting, env.actions, env.last_actions)
+        env.reward.compute(tips, *env.waist_frame(), env.joint_range_pos(), resting, env.actions, env.last_actions)
     sync(); reward_time = (time.perf_counter() - t) / rounds
     few = env.all_envs[:max(1, n // 100)]
     resets = {}

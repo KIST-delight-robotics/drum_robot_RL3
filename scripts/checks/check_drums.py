@@ -274,7 +274,8 @@ class Checker:
             free.append(not bool(force.any()))
             contact = torch.maximum(contact, force)
             hits = self.detector.step(forces, stick_state.tip_position(self.robot, self.tip_ids),
-                                      stick_state.tip_velocity(self.robot, self.tip_ids))
+                                      stick_state.tip_velocity(self.robot, self.tip_ids),
+                                      *stick_state.wrist_swing(self.robot, self.tip_ids, *stick_state.wrist_body_ids(self.robot)))
             for kind in ("hit", "off_center", "tip_bad_zone", "body_touch"):
                 for stick, zone in getattr(hits, kind)[0].nonzero().tolist():
                     events.append((hits.physics_step[0].item(), kind, stick, zone,
@@ -472,7 +473,7 @@ def report_sequence(c: Checker):
             forces[0, tip["right"], zone, 2] = 10.0
         if k == 0:
             forces[1, tip["left"], center, 2] = 1e-4
-        hits = detector.step(forces, tip_pos, tip_vel)
+        hits = detector.step(forces, tip_pos, tip_vel, torch.zeros_like(tip_vel), torch.zeros_like(tip_vel))
         got = {(kind, stick, zone) for kind in ("hit", "off_center", "tip_bad_zone", "body_touch")
                for stick, zone in getattr(hits, kind)[0].nonzero().tolist()}
         quiet = not any(getattr(hits, kind)[1].any() for kind in ("hit", "off_center", "tip_bad_zone", "body_touch", "tip_onset"))

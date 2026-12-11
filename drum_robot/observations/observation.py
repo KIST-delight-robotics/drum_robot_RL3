@@ -1,24 +1,23 @@
-"""Observation of the policy: 394 numbers per environment with the default settings.
+"""Observation of the policy: 398 numbers per environment with the default settings.
 
     joint_pos     10 x 9   joint angle, -1 .. 1 over the joint's range
     joint_vel     10 x 9   joint velocity / joint_vel_scale
     action        10 x 9   action, as the policy gave it
     drum_pos       8 x 3   centre of each playing surface in the robot frame [m]
     drum_normal    8 x 3   normal of each playing surface in the robot frame
-    goal_drum  4 x 2 x 8   for each of the next hit times and each hand: one-hot of the
-                           drum that hand is to hit, all zeros if it has no hit then
-    time_to_hit        4   time to each of the next hit times [s], the same for both hands
-    intensity      4 x 2   how hard that hand is to hit, 0 if it has no hit then
+    goal_drum  4 x 2 x 8   for each of the next 4 hits of each hand: one-hot of the drum
+    time_to_hit    4 x 2   time to that hit [s]
+    intensity      4 x 2   how hard that hit is to be
 
-A slot of goal_drum and of intensity is a hand: slot 0 the left hand, slot 1 the right.
-One hit by the right hand fills slot 1 only; two drums at once fill the slot of the hand
-each drum is given to, whatever their drum indices. The next hit times are those of the
-whole score, not of each hand: at a hit time one of the two slots can be empty. There is no
-separate hand index or mask.
+The last three hold, for each hand by itself, its next 4 hits that are still open, in time: entry k of the left
+hand (slot 0) and entry k of the right (slot 1) are in general at different times. Two
+drums at once are in both, at the same time. There is no separate hand index or mask.
 
-The last three are given by the caller, which knows the score and gives each hit to a hand;
-this file does neither. A hit time that does not exist (the score has ended) is all zeros
-in the three of them.
+They are given by the caller, which knows the score and which hand plays each hit; this
+file does neither. An entry without a hit (the hand has fewer than 4 hits left) is all
+zeros in the three of them; goal_drum tells whether an entry is a hit, as the time to a
+hit can be 0. A hit stays until it is answered or missed, so the time to it is negative
+while it is late but can still be answered.
 
 The three histories hold the last 10 policy steps, oldest first. A frame is the joint state
 at the end of a policy step with the action of that step, which is the previous action when
@@ -58,7 +57,7 @@ class Observation:
         sizes = {
             "joint_pos": length * joints, "joint_vel": length * joints, "action": length * joints,
             "drum_pos": drums * 3, "drum_normal": drums * 3,
-            "goal_drum": hits * 2 * drums, "time_to_hit": hits, "intensity": hits * 2,
+            "goal_drum": hits * 2 * drums, "time_to_hit": hits * 2, "intensity": hits * 2,
         }
         self.slices, start = {}, 0
         for name, size in sizes.items():
@@ -92,16 +91,16 @@ class Observation:
         self.action.push(actions)
 
     def get(self, goal_drum: torch.Tensor, time_to_hit: torch.Tensor, intensity: torch.Tensor) -> torch.Tensor:
-        """Observation (N, size). goal_drum: (N, hits, 2, M), per hit time and hand (0 left,
-        1 right) the one-hot of the hand's drum, zeros if the hand has no hit. time_to_hit:
-        (N, hits) [s]. intensity: (N, hits, 2), per hit time and hand, 0 if the hand has no
-        hit. They are written as given: the hands are assigned by the caller. The returned
-        tensor is reused: the next call overwrites it."""
+        """Observation (N, size). Per hand (last axis but for the drum: 0 left, 1 right) its
+        next hits: goal_drum (N, hits, 2, M) the one-hot of the drum, time_to_hit
+        (N, hits, 2) [s], intensity (N, hits, 2); zeros where the hand has no such hit.
+        They are written as given. The returned tensor is reused: the next call overwrites
+        it."""
         obs, s = self.obs, self.slices
         obs[:, s["joint_pos"]] = self.joint_pos.flat()
         obs[:, s["joint_vel"]] = self.joint_vel.flat()
         obs[:, s["action"]] = self.action.flat()
         obs[:, s["goal_drum"]] = goal_drum.reshape(obs.shape[0], -1)
-        obs[:, s["time_to_hit"]] = time_to_hit
+        obs[:, s["time_to_hit"]] = time_to_hit.reshape(obs.shape[0], -1)
         obs[:, s["intensity"]] = intensity.reshape(obs.shape[0], -1)
         return obs

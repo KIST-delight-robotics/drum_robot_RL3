@@ -5,6 +5,7 @@
 
 from types import SimpleNamespace
 
+import pytest
 import torch
 
 from drum_robot.observations.history import History
@@ -26,7 +27,7 @@ def make():
 
 
 def no_goal():
-    return torch.zeros(N, 4, 2, DRUMS), torch.zeros(N, 4), torch.zeros(N, 4, 2)
+    return torch.zeros(N, 4, 2, DRUMS), torch.zeros(N, 4, 2), torch.zeros(N, 4, 2)
 
 
 def test_history_keeps_the_newest_last():
@@ -40,17 +41,17 @@ def test_history_keeps_the_newest_last():
 
 def test_size_and_layout():
     observation, _ = make()
-    assert observation.size == 394
+    assert observation.size == 398
     sizes = {name: s.stop - s.start for name, s in observation.slices.items()}
     assert sizes == {"joint_pos": 90, "joint_vel": 90, "action": 90, "drum_pos": 24, "drum_normal": 24,
-                     "goal_drum": 64, "time_to_hit": 4, "intensity": 8}
+                     "goal_drum": 64, "time_to_hit": 8, "intensity": 8}
     obs = observation.get(*no_goal())
-    assert obs.shape == (N, 394)
+    assert obs.shape == (N, 398)
     assert obs[0, observation.slices["drum_pos"]].tolist() == list(range(24))
     assert obs[0, observation.slices["drum_normal"]].tolist() == [-float(i) for i in range(24)]
     starts = {name: s.start for name, s in observation.slices.items()}
     assert starts == {"joint_pos": 0, "joint_vel": 90, "action": 180, "drum_pos": 270, "drum_normal": 294,
-                      "goal_drum": 318, "time_to_hit": 382, "intensity": 386}
+                      "goal_drum": 318, "time_to_hit": 382, "intensity": 390}
 
 
 def test_joint_state_is_normalized_and_ordered():
@@ -91,12 +92,13 @@ def test_goal_is_passed_through():
     observation, _ = make()
     s = observation.slices
     goal, time, intensity = no_goal()
-    goal[0, 0, 0, 0] = goal[0, 1, 0, 5] = goal[0, 1, 1, 7] = 1.0  # hit time, hand, drum
-    time[0] = torch.tensor([0.1, 0.5, 2.9, 0.0])
-    intensity[0] = torch.tensor([[0.4, 0.0], [0.6, 0.8], [1.0, 1.0], [0.0, 0.0]])
+    goal[0, 0, 0, 0] = goal[0, 1, 0, 5] = goal[0, 0, 1, 7] = 1.0  # entry, hand, drum
+    time[0] = torch.tensor([[0.1, 0.3], [0.5, 0.0], [0.0, 0.0], [0.0, 0.0]])  # the two hands at different times
+    intensity[0] = torch.tensor([[0.4, 0.8], [0.6, 0.0], [0.0, 0.0], [0.0, 0.0]])
     obs = observation.get(goal, time, intensity)
     assert torch.equal(obs[0, s["goal_drum"]].reshape(4, 2, DRUMS), goal[0])
-    assert torch.equal(obs[0, s["time_to_hit"]], time[0])  # seconds, not cut
+    assert torch.equal(obs[0, s["time_to_hit"]], time[0].reshape(-1))  # seconds, not cut; entry by entry, left then right
+    assert obs[0, s["time_to_hit"]].tolist()[:3] == pytest.approx([0.1, 0.3, 0.5])
     assert torch.equal(obs[0, s["intensity"]], intensity[0].reshape(-1))
     assert not obs[1, s["goal_drum"]].any() and not obs[1, s["time_to_hit"]].any() and not obs[1, s["intensity"]].any()
 
@@ -108,8 +110,8 @@ def hands(goal, intensity):
     """What the observation of environment 0 says for the next hit time: per hand the drum
     (None: no hit) and the intensity."""
     observation, _ = make()
-    obs = observation.get(goal, torch.zeros(N, 4), intensity)
-    assert obs.shape == (N, 394)
+    obs = observation.get(goal, torch.zeros(N, 4, 2), intensity)
+    assert obs.shape == (N, 398)
     drums = obs[0, observation.slices["goal_drum"]].reshape(4, 2, DRUMS)[0]
     hard = obs[0, observation.slices["intensity"]].reshape(4, 2)[0]
     return [(int(drums[h].argmax()) if drums[h].any() else None, round(hard[h].item(), 3)) for h in (LEFT, RIGHT)]
@@ -142,8 +144,8 @@ def test_hit_times_that_do_not_exist_are_zero():
     observation, _ = make()
     s = observation.slices
     goal, time, intensity = no_goal()
-    goal[0, 0, RIGHT, 2], time[0, 0], intensity[0, 0, RIGHT] = 1.0, 0.25, 0.5  # one hit left in the score
+    goal[0, 0, RIGHT, 2], time[0, 0, RIGHT], intensity[0, 0, RIGHT] = 1.0, 0.25, 0.5  # one hit left in the score
     obs = observation.get(goal, time, intensity)
     assert not obs[0, s["goal_drum"]].reshape(4, 2, DRUMS)[1:].any()
-    assert not obs[0, s["time_to_hit"]][1:].any() and not obs[0, s["intensity"]].reshape(4, 2)[1:].any()
-    assert obs[0, s["time_to_hit"]][0] == 0.25
+    assert not obs[0, s["time_to_hit"]].reshape(4, 2)[1:].any() and not obs[0, s["intensity"]].reshape(4, 2)[1:].any()
+    assert obs[0, s["time_to_hit"]].reshape(4, 2)[0].tolist() == [0.0, 0.25]

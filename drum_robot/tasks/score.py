@@ -51,6 +51,8 @@ class Score:
         self.cfg, self.num_envs, self.physics_dt, self.device = cfg, num_envs, physics_dt, device
         self.num_drums = len(drum_names)
         size, drums, window = cfg.max_hits, len(drum_names), cfg.future_hits
+        if window > size:
+            raise ValueError(f"ScoreCfg.future_hits = {window} is more than max_hits = {size}")
 
         # The scores, kept for the whole episode.
         self.hit_ticks = torch.full((num_envs, size), NO_TICK, dtype=torch.int64, device=device)  # (N, S)
@@ -94,11 +96,11 @@ class Score:
         self.generator = torch.Generator(device=device)
         self.generator.manual_seed(cfg.seed)
 
-        # The next hit times, as the observation takes them. Overwritten by `future`.
+        # The next hits of each hand, as the observation and the reward take them. Overwritten by `future`.
         self.goal_drum = torch.zeros(num_envs, window, 2, drums, device=device)  # one-hot
-        self.time_to_hit = torch.zeros(num_envs, window, device=device)  # [s]
+        self.time_to_hit = torch.zeros(num_envs, window, 2, device=device)  # [s]
         self.target_intensity = torch.zeros(num_envs, window, 2, device=device)
-        self._window = torch.arange(window, device=device)
+        self.next_drum = torch.full((num_envs, window, 2), -1, dtype=torch.int64, device=device)  # the drums of goal_drum
 
     # -- writing -------------------------------------------------------------------------------
 
@@ -178,29 +180,36 @@ class Score:
 
     # -- reading -------------------------------------------------------------------------------
 
-    def future(self, tick: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """The next hit times at or after `tick` (N,), physics ticks since the reset.
+    def future(self, tick: torch.Tensor, resolved: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """The next hits of each hand that are still open.
 
-        Returns goal_drum (N, W, 2, D), per hit time and hand (0 left, 1 right) the one-hot
-        of the hand's drum, zeros if the hand does not play; time_to_hit (N, W) [s]; and
-        target_intensity (N, W, 2) per hit time and hand. Nearest hit time first; all zero
-        where the score has no hit time left.
-        The window moves with time, whether or not the hits were played. The tensors are
-        reused: the next call overwrites them.
+        tick: (N,) physics ticks since the reset. resolved: (N, S, 2) bool, the hits (hit
+        time, hand) that are over, answered or missed (HitMatcher.resolved). A hit stays
+        until it is resolved, not until its time: one whose time has passed but that can
+        still be answered is still here, with a negative time.
+
+        Each hand has its own window: its next W open hits, taken from the whole score, the
+        earliest first. Entry k of the left hand and entry k of the right are in general at
+        different times; two drums at once are in both windows, at the same time.
+
+        Returns, per entry and hand (0 left, 1 right): goal_drum (N, W, 2, D) the one-hot of
+        the drum, time_to_hit (N, W, 2) [s] and target_intensity (N, W, 2). All zero where a
+        hand has no open hit left; whether an entry is a hit is told by goal_drum, as the
+        time to a hit can be 0. `next_drum` (N, W, 2) holds the same drums as indices, -1 =
+        none. This is the one place where the next hits are chosen: the observation and the
+        reward both read these tensors. They are reused: the next call overwrites them.
         """
-        passed = (self.hit_ticks < tick[:, None]).sum(dim=1)  # (N,)
-        index = passed[:, None] + self._window  # (N, W)
-        valid = index < self.score_length[:, None]
-        index = index.clamp(max=self.hit_ticks.shape[1] - 1)
-        both = index[:, :, None].expand(-1, -1, 2)
-        drum = self.drum_ids.gather(1, both)  # (N, W, 2)
-        used = valid[:, :, None] & (drum >= 0)
+        open_hits = (self.drum_ids >= 0) & ~resolved  # (N, S, 2)
+        # The hit times ascend: the lowest W of each hand are its next hits, in time.
+        when, index = torch.where(open_hits, self.hit_ticks[:, :, None], NO_TICK).topk(self.goal_drum.shape[1], dim=1, largest=False)
+        used = when != NO_TICK  # (N, W, 2)
+        drum = self.drum_ids.gather(1, index)
 
-        ticks_left = self.hit_ticks.gather(1, index) - tick[:, None]
-        self.time_to_hit.copy_(torch.where(valid, ticks_left * self.physics_dt, 0.0))
+        self.next_drum.copy_(torch.where(used, drum, -1))
+        self.time_to_hit.copy_(torch.where(used, (when - tick[:, None, None]) * self.physics_dt, 0.0))
         self.goal_drum.zero_()
         self.goal_drum.scatter_(3, drum.clamp(min=0)[..., None], used[..., None].float())
-        self.target_intensity.copy_(torch.where(used, self.intensity.gather(1, both), 0.0))
+        self.target_intensity.copy_(torch.where(used, self.intensity.gather(1, index), 0.0))
         return self.goal_drum, self.time_to_hit, self.target_intensity
 
 

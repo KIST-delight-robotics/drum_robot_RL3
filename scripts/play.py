@@ -13,12 +13,14 @@ With a window, the playing surface of a drum changes colour (a thin disc laid ov
 show what the score asks and what happened:
 
     black      a target of this drum comes within LEAD_S
-    sky blue   grows from the centre over the black and fills it at the time of the target
-    green      the target was hit in time
+    sky blue   a target of the right hand: grows from the centre over the black and fills
+               it at the time of the target
+    green      the same for a target of the left hand
+    white      the target was hit in time, by its hand (not yellow or orange: the cymbals have those)
     red        the target was missed: its time, tolerance included, went by without a hit,
                or its drum was hit too early (HitMatcherCfg.early_fail_s)
 
-Every target ends in green or in red, which stay for FLASH_S. A hit that answers no target
+Every target ends in white or in red, which stay for FLASH_S. A hit that answers no target
 (another drum, too early, too late, a second hit) shows nothing here; it is in the printed
 wrong_per_target.
 """
@@ -62,13 +64,14 @@ LEAD_S = 0.3  # a target is shown this long before its time
 FLASH_S = 0.1  # a result is shown this long
 PAD_LIFT = 0.003  # of the disc above the head of a pad, along the drum normal [m]
 CYMBAL_LIFT = 0.016  # above the dome centre of a cymbal: clears the bell, which stands 12 mm high [m]
-TARGET, CORRECT, MISSED, BACK = range(4)  # order of the marker colours below
-MARKER_COLORS = [(0.0, 0.45, 1.0), (0.0, 0.7, 0.1), (1.0, 0.1, 0.1), (0.0, 0.0, 0.0)]
+RIGHT_TARGET, CORRECT, MISSED, BACK, LEFT_TARGET = range(5)  # order of the marker colours below
+MARKER_COLORS = [(0.0, 0.45, 1.0), (1.0, 1.0, 1.0), (1.0, 0.1, 0.1), (0.0, 0.0, 0.0), (0.0, 0.7, 0.1)]
 
 SHOWN = ["recall", "precision", "full_success", "timing_mae_ms", "speed_error", "wrong_per_target", "slow_contact",
          "body_touch", "left_hand", "saturation", "reward/total"]
 
 env_cfg = DrumEnvCfg(num_envs=args.num_envs)
+env_cfg.sim.device = args.device  # --device of the app launcher, e.g. cuda:1 while a training uses the first GPU
 score = {"seed": args.seed}
 if args.kinds:
     score["kind_weights"] = {kind: 1.0 for kind in args.kinds}
@@ -90,7 +93,7 @@ if show_markers:
         # A disc of radius 1 m, scaled to the playing radius of each drum below.
         name: sim_utils.CylinderCfg(radius=1.0, height=0.002, axis="Z",
                                     visual_material=sim_utils.PreviewSurfaceCfg(diffuse_color=color, emissive_color=color))
-        for name, color in zip(("target", "correct", "missed", "back"), MARKER_COLORS)  # in the order of the codes above
+        for name, color in zip(("right_target", "correct", "missed", "back", "left_target"), MARKER_COLORS)  # in the order of the codes above
     }))
     detector, matcher = drum_env.detector, drum_env.matcher
     num_envs, num_drums = detector.drum_pos.shape[:2]
@@ -129,8 +132,11 @@ def update_markers(live: torch.Tensor):
     # Physics ticks until the nearest target of every drum that is not answered yet: (N, M).
     tick = (drum_env.episode_step * drum_env.cfg.decimation)[:, None]
     pending = (score.hit_ticks != NO_TICK)[:, :, None] & (drum >= 0) & ~matcher.target_matched & ~matcher.target_missed
-    wait = torch.where(pending, (score.hit_ticks - tick)[:, :, None], far).view(num_envs, -1)
-    wait = torch.full_like(result, far).scatter_reduce_(1, index, wait, "amin")
+    wait = torch.where(pending, (score.hit_ticks - tick)[:, :, None], far)  # (N, S, 2) per hand
+    left, right = (torch.full_like(result, far).scatter_reduce_(1, drum[:, :, hand].clamp(min=0), wait[:, :, hand], "amin")
+                   for hand in (0, 1))
+    wait = torch.minimum(left, right)
+    by_hand = torch.where(right < left, RIGHT_TARGET, LEFT_TARGET)  # the hand of the nearest target
     target = wait <= lead_ticks
     filled = (1.0 - wait.clamp(min=0).float() / lead_ticks).clamp(0.0, 1.0)  # share of the radius; 1 from the target time on
     flashing = flash > 0
@@ -138,7 +144,7 @@ def update_markers(live: torch.Tensor):
     size = torch.where(flashing, 1.0, filled * target)[:, :, None]
     colour = torch.cat([size * marker_scale[:, :2], (size > 0).float()], dim=-1)  # the disc grows, its thickness stays
     scales = torch.cat([black.view(-1, 3), colour.view(-1, 3)])
-    colours = torch.cat([torch.full_like(result, BACK).view(-1), torch.where(flashing, result, TARGET).view(-1)])
+    colours = torch.cat([torch.full_like(result, BACK).view(-1), torch.where(flashing, result, by_hand).view(-1)])
     # Write to the stage only what changed: every write makes the viewport rebuild the discs.
     global last_scales, last_colours
     if last_scales is None:

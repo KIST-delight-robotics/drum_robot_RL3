@@ -65,6 +65,8 @@ class HitMatcher:
         self.zone = torch.zeros(shape, dtype=torch.int64, device=device)  # zone of the hit detector
         self.hit_speed = torch.zeros(shape, device=device)  # tip speed towards the surface before the hit [m/s]
         self.hit_distance = torch.zeros(shape, device=device)  # distance from the drum axis / playing radius
+        self.hit_swing_speed = torch.zeros(shape, device=device)  # the part of hit_speed that the wrist joint made [m/s]
+        self.hit_angle = torch.zeros(shape, device=device)  # angle of the stick to the surface before the hit [rad]
 
         # What happened since `begin`: new events only, not totals of the episode.
         self.matched_now = torch.zeros(shape, dtype=torch.bool, device=device)
@@ -87,17 +89,22 @@ class HitMatcher:
         self.wrong_count.zero_()
         self.missed_count.zero_()
 
+    def resolved(self) -> torch.Tensor:
+        """(N, S, 2) bool: the targets that are over, answered or missed."""
+        return self.target_matched | self.target_missed
+
     def timing_error(self) -> torch.Tensor:
         """(N, S, 2) physics ticks the hit came after its target (negative: before it); 0
         where the target is not matched. For a reward, take it where `matched_now`: a
         target stays matched for the rest of the episode."""
         return torch.where(self.target_matched, self.actual_tick - self.score.hit_ticks[:, :, None], 0)
 
-    def step(self, tick: torch.Tensor, hit: torch.Tensor, speed: torch.Tensor, distance: torch.Tensor):
+    def step(self, tick: torch.Tensor, hit: torch.Tensor, speed: torch.Tensor, distance: torch.Tensor,
+             swing_speed: torch.Tensor, angle: torch.Tensor):
         """Process one physics step.
 
-        tick: (N,) physics ticks since the reset, this step included. hit, speed, distance:
-        (N, 2, Z) of the hit detector's result for this step.
+        tick: (N,) physics ticks since the reset, this step included. hit, speed, distance,
+        swing_speed, angle: (N, 2, Z) of the hit detector's result for this step.
         """
         num_envs, targets = tick.shape[0], self.num_targets
         hit = hit & (speed >= self.cfg.min_hit_speed)  # speed: towards the surface, as the detector gives it
@@ -108,6 +115,7 @@ class HitMatcher:
         struck = on_drum.any(dim=-1)  # (N, 2, M)
         zone = on_drum.to(torch.uint8).argmax(dim=-1)  # (N, 2, M)
         speed, distance = speed.gather(2, zone), distance.gather(2, zone)  # (N, 2, M)
+        swing_speed, angle = swing_speed.gather(2, zone), angle.gather(2, zone)
 
         # Targets, flat: (N, T).
         drum = self.score.drum_ids.view(num_envs, targets)
@@ -145,7 +153,9 @@ class HitMatcher:
             for buffer, value in ((self.actual_tick, tick[:, None]), (self.stick, stick),
                                   (self.zone, zone[:, stick].gather(1, drum)),
                                   (self.hit_speed, speed[:, stick].gather(1, drum)),
-                                  (self.hit_distance, distance[:, stick].gather(1, drum))):
+                                  (self.hit_distance, distance[:, stick].gather(1, drum)),
+                                  (self.hit_swing_speed, swing_speed[:, stick].gather(1, drum)),
+                                  (self.hit_angle, angle[:, stick].gather(1, drum))):
                 flat = buffer.view(num_envs, targets)
                 flat.copy_(torch.where(chosen, value, flat))
 

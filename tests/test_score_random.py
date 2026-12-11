@@ -105,7 +105,7 @@ def test_double_hits():
     assert not torch.isin(left, torch.tensor([4, 5, 6])).any() and not (right == 7).any()  # each drum with a hand that can play it
     assert len(set(left.flatten().tolist())) > 2 and len(set(right.flatten().tolist())) > 4
     assert (score.intensity == 0.5).all()
-    goal, _, intensity = score.future(torch.zeros(N, dtype=torch.int64))
+    goal, _, intensity = score.future(torch.zeros(N, dtype=torch.int64), torch.zeros_like(score.drum_ids, dtype=torch.bool))
     assert (goal.sum(dim=-1) == 1).all() and (intensity == 0.5).all()
     assert torch.equal(goal[:, 0, RIGHT].argmax(dim=-1), right[:, 0])
 

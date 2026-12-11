@@ -10,8 +10,11 @@ One policy step:
     -> reset of the environments that ended, each with a new score -> observation.
 """
 
+import math
+
 import torch
 
+import isaaclab.utils.math as math_utils
 from isaaclab.scene import InteractiveScene
 from isaaclab.sim import SimulationContext
 
@@ -79,6 +82,8 @@ class DrumEnv:
         self.joint_low, self.joint_high = limits[:, 0], limits[:, 1]
 
         self.tip_ids = torch.tensor(stick_state.tip_body_ids(self.robot), device=self.device)
+        self.wrist_ids, self.elbow_ids = (torch.tensor(ids, device=self.device) for ids in stick_state.wrist_body_ids(self.robot))
+        self.waist_id = self.robot.find_bodies("waist")[0][0]
         self.detector = HitDetector(self.scene.env_origins, self.physics_dt)
         # Zone -> drum, to count a stroke that lands on two zones of a drum once.
         drum_names = list(DRUMS)
@@ -121,6 +126,12 @@ class DrumEnv:
         self.sim.forward()
         origin = self.scene.env_origins[0]
         start_tips = stick_state.tip_position(self.robot, self.tip_ids)[0] - origin  # (2, 3)
+        # The front of the trunk in the frame of the waist link: world +y (the robot frame's
+        # forward) at the start pose, where the waist is not turned.
+        if self.default_joint_pos[0, self.robot.find_joints("waist_joint")[0][0]] != 0:
+            raise ValueError("the start pose has the waist turned: the front of the trunk is read from it")
+        forward = torch.tensor([[0.0, 1.0, 0.0]], device=self.device)
+        self.waist_front = math_utils.quat_apply_inverse(self.robot.data.body_link_quat_w[:1, self.waist_id], forward)  # (1, 3)
         self.score = Score(cfg.score, self.num_envs, drum_names, self.detector.drum_pos[0] - origin, start_tips,
                            self.physics_dt, self.device)
         # Which hits answered which targets of the score; `matcher` holds the events of the
@@ -139,6 +150,7 @@ class DrumEnv:
 
         self.last_actions = torch.zeros_like(self.actions)  # the action before `actions`
         self.reward = Reward(cfg.reward, self.score, self.matcher, self.detector.drum_pos, self.detector.drum_normal,
+                             self.detector.drum_radius, self.num_actions,
                              self.physics_dt, self.policy_dt)
         self.rew = self.reward.total  # (N,) reward of the last policy step, refreshed by step
         # Sums over the running episode of every environment: the reward and its terms, what
@@ -180,17 +192,20 @@ class DrumEnv:
                 stick_state.contact_forces(self.scene),
                 stick_state.tip_position(self.robot, self.tip_ids),
                 stick_state.tip_velocity(self.robot, self.tip_ids),
+                *stick_state.wrist_swing(self.robot, self.tip_ids, self.wrist_ids, self.elbow_ids),
             )
-            self.matcher.step(hits.physics_step, hits.hit, hits.speed, hits.distance)
+            self.matcher.step(hits.physics_step, hits.hit, hits.speed, hits.distance, hits.swing_speed, hits.angle)
             for name, field in EVENT_FIELDS.items():
                 self.events[name][k] = getattr(hits, field)
         if self.sim.has_gui():
             self.sim.render()
 
-        # The reward, from the state before any reset; then end of episode, reset, and the
-        # next observation after the reset.
+        # The next hits of each hand, now that the matcher has seen the step: the reward and
+        # the next observation use the same. Then the reward, from the state before any reset;
+        # then end of episode, reset, and the next observation after the reset.
         events = self.events
-        self.reward.compute(stick_state.tip_position(self.robot, self.tip_ids),
+        self.score.future((self.episode_step + 1) * self.cfg.decimation, self.matcher.resolved())
+        self.reward.compute(stick_state.tip_position(self.robot, self.tip_ids), *self.waist_frame(), self.joint_range_pos(),
                             events["tip_resting"] | events["body_resting"], self.actions, self.last_actions)
         sums = self.episode_sums
         for name, value in self.reward.terms.items():
@@ -217,9 +232,9 @@ class DrumEnv:
             for name, value in sums.items():
                 self.finished[name] += value[ended].sum(dim=0)
             self.finished_episodes += len(ended)
-            self.reset(ended)  # also refreshes the observation
+            self.reset(ended)  # also refreshes the observation, with the new scores
         else:
-            self._observe()
+            self.observation.get(self.score.goal_drum, self.score.time_to_hit, self.score.target_intensity)
         return terminated, truncated
 
     def reset(self, env_ids: torch.Tensor | None = None):
@@ -249,12 +264,25 @@ class DrumEnv:
         self.observation.reset(env_ids)
         self.score.generate(env_ids)
         self.matcher.reset(env_ids)
+        self.reward.reset(env_ids)
         self._observe()
 
+    def joint_range_pos(self) -> torch.Tensor:
+        """(N, A) where the joints of the action are in their range: -1 at the lower limit, +1 at the upper."""
+        measured = self.robot.data.joint_pos[:, self.joint_ids]
+        return (2.0 * measured - self.joint_low - self.joint_high) / (self.joint_high - self.joint_low)
+
+    def waist_frame(self) -> tuple[torch.Tensor, torch.Tensor]:
+        """A point on the waist axis and the front of the trunk as the waist has turned it,
+        both (N, 3) in the world frame."""
+        data = self.robot.data
+        quat = data.body_link_quat_w[:, self.waist_id]
+        return data.body_link_pos_w[:, self.waist_id], math_utils.quat_apply(quat, self.waist_front.expand(self.num_envs, 3))
+
     def _observe(self):
-        """Refresh `obs` with the joint histories and the next hit times of the score."""
+        """Refresh `obs` with the joint histories and the next hits of each hand."""
         physics_tick = self.episode_step * self.cfg.decimation  # (N,) since the reset
-        self.observation.get(*self.score.future(physics_tick))
+        self.observation.get(*self.score.future(physics_tick, self.matcher.resolved()))
 
     # -- reading -------------------------------------------------------------------------------
 
@@ -299,19 +327,45 @@ class DrumEnv:
             "f1": ratio(2 * correct, 2 * correct + wrong + missed),
             "full_success": ratio(total["full_success"], targets),  # right drum, time and speed
             "timing_mae_ms": 1000 * ratio(total["timing_abs"], correct),
+            "timing_error_ms": 1000 * ratio(total["timing_signed"], correct),  # positive: hits late
             "speed_mae": ratio(total["speed_abs"], correct),  # [m/s]
             "speed_error": ratio(total["speed_signed"], correct),  # [m/s], negative: hits too softly
             "timing_quality": ratio(total["timing_quality"], correct),  # mean Qt of the reward, 0 to 1
             "speed_quality": ratio(total["speed_quality"], correct),  # mean Qv of the reward, 0 to 1
             "wrong_per_target": ratio(wrong, targets),
             "left_hand": ratio(total["left_hits"], correct),  # share of the correct hits
+            # Of the policy steps with a drum to face: the mean angle between the trunk and
+            # the drum, and the share within RewardCfg.waist_angle_allow.
+            "waist_angle_deg": math.degrees(ratio(total["waist_angle"], total["waist_steps"])),
+            "waist_inside": ratio(total["waist_inside"], total["waist_steps"]),
+            # Per correct hit: Qratio * Qwrist * Qv of the stroke reward (0 to 1), the share of
+            # the wrist Qratio, the speed towards the surface that the wrist made and the
+            # rest of it (their sum is the hit speed) [m/s], the angle of the stick to the surface.
+            "stroke_quality": ratio(total["stroke_q"], correct),
+            "stroke_rotation_ratio": ratio(total["stroke_ratio"], correct),
+            "stroke_wrist_speed": ratio(total["stroke_wrist_speed"], correct),
+            "stroke_other_speed": ratio(total["stroke_other_speed"], correct),
+            "stroke_normal_speed": ratio(total["stroke_wrist_speed"] + total["stroke_other_speed"], correct),
+            "stroke_angle_deg": math.degrees(ratio(total["stroke_angle"], correct)),
             "resting": ratio(total["resting_time"], 2 * total["steps"] * self.policy_dt),  # share of the time, per stick
+            # Of the policy steps in which the hand was to be ready (its next hit at least
+            # ready_time_full ahead): the share inside the ready cylinder.
+            "ready/left": ratio(total["ready_left"], total["ready_steps_left"]),
+            "ready/right": ratio(total["ready_right"], total["ready_steps_right"]),
+            # Mean of Qs * Qt of the proximity reward over all policy steps, 0 to 1.
+            "proximity/left": ratio(total["proximity_left"], total["steps"]),
+            "proximity/right": ratio(total["proximity_right"], total["steps"]),
+            # Mean distance outside the cylinder in those steps, both hands [m].
+            "ready_height_error": ratio(total["ready_height_error"], total["ready_steps_left"] + total["ready_steps_right"]),
+            "ready_radius_error": ratio(total["ready_radius_error"], total["ready_steps_left"] + total["ready_steps_right"]),
             "saturation": ratio(total["saturation"], total["steps"]),  # share of the joint targets that were cut
             "off_center": ratio(total["off_center"], episodes),  # per episode
             "tip_bad_zone": ratio(total["tip_bad_zone"], episodes),
             "body_touch": ratio(total["body_touch"], episodes),
             "slow_contact": ratio(total["slow_contact"], episodes),
         })
+        for joint, near in zip(self.joint_names, total["joint_near_limit"]):
+            out[f"near_limit/{joint}"] = ratio(near, total["steps"])  # share of the policy steps beyond RewardCfg.joint_limit_ratio
         for drum, hit, asked in zip(DRUMS, total["drum_correct"], total["drum_targets"]):
             out[f"recall/{drum}"] = ratio(hit, asked)
         return out

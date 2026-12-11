@@ -43,7 +43,7 @@ class ScoreCfg:
     double_hit_probability: float = 0.0
     # Time after the last hit that still belongs to the score, of every kind [s]; the episode ends then.
     tail_s: float = 0.5
-    # Hit times given to the policy ahead; has to equal ObservationCfg.future_hits.
+    # Hits of each hand given to the policy ahead; has to equal ObservationCfg.future_hits.
     future_hits: int = 4
 
     # "random": every hit on a drum drawn anew. "repeat": one drum per score, hit every time.

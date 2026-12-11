@@ -64,7 +64,7 @@ def test_what_rsl_rl_reads(vec_env):
     env = vec_env.env
     obs = restart(vec_env)
     assert isinstance(obs, TensorDict) and list(obs.keys()) == ["policy"]
-    assert obs["policy"].shape == (NUM_ENVS, 394) and obs["policy"].dtype == torch.float32
+    assert obs["policy"].shape == (NUM_ENVS, 398) and obs["policy"].dtype == torch.float32
     assert vec_env.num_envs == NUM_ENVS and vec_env.num_actions == env.num_actions == 9
     assert vec_env.max_episode_length == EPISODE_STEPS  # the time limit, shorter than the 10 s score
     assert vec_env.episode_length_buf is env.episode_step
@@ -72,7 +72,7 @@ def test_what_rsl_rl_reads(vec_env):
         vec_env.episode_length_buf = torch.zeros(NUM_ENVS)
     with torch.inference_mode():
         obs, rewards, dones, extras = vec_env.step(torch.zeros(NUM_ENVS, 9, device=vec_env.device))
-    assert obs["policy"].shape == (NUM_ENVS, 394)
+    assert obs["policy"].shape == (NUM_ENVS, 398)
     assert rewards.shape == (NUM_ENVS,) and rewards.dtype == torch.float32 and torch.isfinite(rewards).all()
     assert dones.shape == (NUM_ENVS,) and dones.dtype == torch.long and not dones.any()
     assert extras["time_outs"].shape == (NUM_ENVS,) and extras["time_outs"].dtype == torch.bool

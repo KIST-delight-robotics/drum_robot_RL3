@@ -15,7 +15,9 @@ import torch
 
 from drum_robot.env.drum_env import DrumEnv
 from drum_robot.env.env_cfg import REPEAT_SCORE_CFG, DrumEnvCfg
+from drum_robot.instruments.drum_cfg import DRUMS
 from drum_robot.sensors.contact_cfg import ZONES
+from drum_robot.tasks.hit_detector import HitDetector
 from drum_robot.state import stick_state
 
 NUM_ENVS = 4
@@ -156,7 +158,7 @@ def test_time_limit_truncates_and_resets(env):
 def test_observation_follows_the_robot(env):
     env.reset()
     s = env.observation.slices
-    assert env.obs.shape == (NUM_ENVS, 394) and env.num_obs == 394
+    assert env.obs.shape == (NUM_ENVS, 398) and env.num_obs == 398
     pose = (env.default_joint_pos[:, env.joint_ids] - env.observation.joint_center) / env.observation.joint_half_range
     assert torch.allclose(env.obs[:, s["joint_pos"]], pose.repeat(1, 10), atol=1e-5)  # the start pose in every frame
     assert not env.obs[:, s["joint_vel"]].any() and not env.obs[:, s["action"]].any()
@@ -175,8 +177,8 @@ def test_observation_shows_the_score(env):
     assert int(env.score.score_length.min()) == env.cfg.score.num_hits
     first = env.score.drum_ids[:, 0]  # (N, 2) the drum of each hand at the first hit time, -1 = none
     goal = env.obs[:, s["goal_drum"]].reshape(NUM_ENVS, 4, 2, 8)
-    assert torch.equal(goal[:, 0].sum(dim=-1), (first >= 0).float())
-    assert torch.equal(goal[:, 0].argmax(dim=-1)[first >= 0], first[first >= 0]) and (goal.sum(dim=(2, 3)) >= 1).all()
+    # A hand that plays the first hit time has it as its first hit.
+    assert torch.equal(goal[:, 0].argmax(dim=-1)[first >= 0], first[first >= 0]) and (goal[:, 0].sum(dim=-1)[first >= 0] == 1).all()
     # The score was given the tips of the start pose, for its hand rules.
     tips = stick_state.tip_position(env.robot, env.tip_ids)[0] - env.scene.env_origins[0]
     assert torch.allclose(env.score.hand_pos, tips, atol=1e-3) and tips[0, 0] < tips[1, 0]  # the left tip at the lower x
@@ -185,9 +187,12 @@ def test_observation_shows_the_score(env):
     assert torch.allclose(env.score.hands["start_distance"], torch.cdist(tips, drums), atol=1e-3)
     assert torch.allclose(env.score.hands["distance"], torch.cdist(drums, drums), atol=1e-6)
     assert torch.equal(env.score.hands["x"], drums[:, 0])
-    assert torch.allclose(env.obs[:, s["time_to_hit"]][:, 0], torch.full((NUM_ENVS,), 0.5, device=env.device))
+    # The first hit of the score is the first hit of one hand at least, 0.5 s ahead.
+    time = env.obs[:, s["time_to_hit"]].reshape(NUM_ENVS, 4, 2)
+    assert torch.allclose(time[:, 0][first >= 0], torch.tensor(0.5, device=env.device))
     env.step(zero(env))
-    assert torch.allclose(env.obs[:, s["time_to_hit"]][:, 0], torch.full((NUM_ENVS,), 0.49, device=env.device))
+    time = env.obs[:, s["time_to_hit"]].reshape(NUM_ENVS, 4, 2)
+    assert torch.allclose(time[:, 0][first >= 0], torch.tensor(0.49, device=env.device))
     # A new score for environment 2 only. With hit times at fixed intervals every score has
     # the same times, so the old scores are marked to tell them from a new one.
     env.score.hit_ticks[:, 0] = 7
@@ -283,3 +288,103 @@ def test_score_settings(env):
     assert ((drums >= 0).sum(dim=-1) == 1).all() and (drum == drum[:, :1]).all()  # one drum per score, one hand per hit
     assert ((score.intensity[:, :16] == 0.5) == (drums >= 0)).all()
 
+
+
+def moving(env, joint, action):
+    """Reset, drive one joint (the others at their start) for 5 policy steps; the left stick's state then."""
+    env.reset()
+    actions = torch.zeros(env.num_envs, env.num_actions, device=env.device)
+    index = env.joint_ids.tolist().index(env.robot.find_joints(joint)[0][0])
+    actions[:, index] = action
+    for _ in range(5):
+        env.step(actions)
+    swing, direction = stick_state.wrist_swing(env.robot, env.tip_ids, env.wrist_ids, env.elbow_ids)
+    return swing[:, 0], stick_state.tip_velocity(env.robot, env.tip_ids)[:, 0], direction[:, 0]
+
+
+def test_wrist_swing_is_what_the_wrist_joint_does(env):
+    data = env.robot.data
+    wrist_joint = env.robot.find_joints("left_wrist")[0][0]
+    # The wrist alone: nearly all of the tip velocity is its part.
+    swing, tip_vel, _ = moving(env, "left_wrist", -0.8)
+    print("wrist alone: tip speed", tip_vel.norm(dim=-1)[0].item(), "wrist part", swing.norm(dim=-1)[0].item())
+    assert tip_vel.norm(dim=-1).min() > 0.3 and ((swing - tip_vel).norm(dim=-1) < 0.15 * tip_vel.norm(dim=-1)).all()
+    # Its size is the joint velocity times the distance of the tip from the joint axis, and
+    # the wrist link turns against the elbow link by the joint velocity.
+    arm = data.body_link_pos_w[:, env.tip_ids[0]] - data.body_link_pos_w[:, env.wrist_ids[0]]
+    turning = data.body_link_ang_vel_w[:, env.wrist_ids[0]] - data.body_link_ang_vel_w[:, env.elbow_ids[0]]
+    speed = data.joint_vel[:, wrist_joint].abs()
+    assert torch.allclose(turning.norm(dim=-1), speed, rtol=1e-3, atol=1e-3)
+    assert (swing.norm(dim=-1) <= speed * arm.norm(dim=-1) + 1e-3).all() and (swing.norm(dim=-1) > 0.9 * speed * arm.norm(dim=-1)).all()
+    # The other way round, the tip goes the other way.
+    back, _, _ = moving(env, "left_wrist", 0.8)
+    assert ((swing * back).sum(dim=-1) < 0).all()
+    # The elbow alone, the wrist held by its motor: the tip is fast and the wrist's part is next to nothing.
+    swing, tip_vel, _ = moving(env, "left_elbow", 0.8)
+    print("elbow alone: tip speed", tip_vel.norm(dim=-1)[0].item(), "wrist part", swing.norm(dim=-1)[0].item())
+    assert tip_vel.norm(dim=-1).min() > 0.3 and (swing.norm(dim=-1) < 0.1 * tip_vel.norm(dim=-1)).all()
+    # Always: the wrist's part and the rest (the wrist link carried by the arm) add up to the tip velocity.
+    torch.manual_seed(0)
+    env.reset()
+    for _ in range(12):
+        env.step(0.5 * torch.randn(env.num_envs, env.num_actions, device=env.device))
+    swing, direction = stick_state.wrist_swing(env.robot, env.tip_ids, env.wrist_ids, env.elbow_ids)
+    arm = data.body_link_pos_w[:, env.tip_ids] - data.body_link_pos_w[:, env.wrist_ids]
+    carried = data.body_link_lin_vel_w[:, env.wrist_ids] + torch.linalg.cross(data.body_link_ang_vel_w[:, env.elbow_ids], arm)
+    # To 0.01 m/s at tip speeds of 3 m/s: the simulator's link velocities agree to 0.005 m/s.
+    assert torch.allclose(stick_state.tip_velocity(env.robot, env.tip_ids), carried + swing, atol=1e-2)
+    # The stick points from the wrist joint to the tip.
+    assert torch.allclose(direction * arm.norm(dim=-1, keepdim=True), arm, atol=1e-5)
+    env.reset()
+
+
+def test_stick_angle_at_the_start_pose(env):
+    """The start pose holds the sticks upright: about 90 degrees to a drum that lies flat."""
+    env.reset()
+    _, direction = stick_state.wrist_swing(env.robot, env.tip_ids, env.wrist_ids, env.elbow_ids)
+    snare = env.detector.drum_normal[list(DRUMS).index("snare")]
+    angle = torch.rad2deg(torch.asin((direction * snare).sum(dim=-1).abs().clamp(max=1.0)))
+    print("stick angle to the snare at the start pose [deg]:", angle[0].tolist())
+    assert (angle > 75).all()
+
+
+def test_waist_frame_turns_with_the_waist(env):
+    env.reset()
+    pos, front = env.waist_frame()
+    start = pos.clone()
+    ahead = torch.tensor([0.0, 1.0, 0.0], device=env.device).expand(env.num_envs, 3)
+    assert torch.allclose(front, ahead, atol=1e-4)  # not turned: the robot frame's forward
+    action = torch.zeros(env.num_envs, env.num_actions, device=env.device)
+    action[:, 0] = 0.6  # the waist
+    for _ in range(40):
+        env.step(action)
+    kept = env.episode_step == 40  # the environments whose episode did not end on the way
+    turned = env.robot.data.joint_pos[:, env.robot.find_joints("waist_joint")[0][0]]
+    pos, front = env.waist_frame()
+    assert kept.any() and (turned[kept].abs() > 0.2).all()
+    assert torch.allclose((front * ahead).sum(dim=-1), torch.cos(turned), atol=1e-3) and front[:, 2].abs().max() < 1e-3
+    assert torch.allclose(pos[:, :2], start[:, :2], atol=1e-4)  # a point on the axis: it stays
+    assert torch.isfinite(env.reward.terms["waist"]).all() and (env.reward.terms["waist"] <= 0).all()
+    env.reset()
+
+
+def test_detector_keeps_how_the_stick_moved_before_the_contact(env):
+    detector = HitDetector(env.scene.env_origins, env.physics_dt)  # one of its own: made-up contacts
+    drum, zone = list(DRUMS).index("snare"), ZONES.index(("snare", "center"))
+    normal = detector.drum_normal[drum]
+    along = torch.linalg.cross(normal, torch.tensor([1.0, 0.0, 0.0], device=env.device))
+    along = along / along.norm()
+    shape = (env.num_envs, 2, 3)
+    forces = torch.zeros(env.num_envs, 4, len(ZONES), 3, device=env.device)
+    tip_pos = detector.drum_pos[:, drum, None, :].expand(shape).clone()
+    # The step before the contact: 2 m/s towards the surface, 1.5 of it from the stick turning, the stick at 30 degrees.
+    falling, turning = (-2.0 * normal).expand(shape), (-1.5 * normal).expand(shape)
+    stick = (math.cos(math.radians(30)) * along + math.sin(math.radians(30)) * normal).expand(shape)
+    detector.step(forces, tip_pos, falling, turning, stick)
+    # The step of the contact: the stick has already been turned back.
+    forces[0, detector.tip_parts[0], zone, 2] = 10.0
+    hits = detector.step(forces, tip_pos, -0.6 * falling, -0.6 * turning, normal.expand(shape))
+    assert hits.hit[0, 0, zone] and hits.hit.sum() == 1
+    assert hits.speed[0, 0, zone].item() == pytest.approx(2.0) and hits.swing_speed[0, 0, zone].item() == pytest.approx(1.5)
+    assert math.degrees(hits.angle[0, 0, zone].item()) == pytest.approx(30.0, abs=1e-3)
+    assert hits.swing_speed.sum().item() == pytest.approx(1.5) and hits.angle.count_nonzero() == 1  # nothing where no tip arrived

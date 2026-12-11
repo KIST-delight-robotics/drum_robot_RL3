@@ -43,18 +43,20 @@ class Run:
         self.score.set(torch.tensor([env]), ticks, drum, intensity)
 
     def play(self, hits, until):
-        """hits: {tick: [(env, stick, zone, speed, distance), ...]}. One policy step from the
+        """hits: {tick: [(env, stick, zone, speed, distance, swing speed, angle), ...]}. One policy step from the
         current tick to `until`; the events are added to the totals."""
         self.matcher.begin()
         while self.tick < until:
             self.tick += 1
             hit = torch.zeros(N, 2, len(DRUM_OF_ZONE), dtype=torch.bool)
             speed, distance = torch.zeros(N, 2, len(DRUM_OF_ZONE)), torch.zeros(N, 2, len(DRUM_OF_ZONE))
-            for env, stick, zone, v, d in hits.get(self.tick, []):
+            swing, angle = torch.zeros_like(speed), torch.zeros_like(speed)
+            for env, stick, zone, v, d, w, a in hits.get(self.tick, []):
                 drum_zones = DRUM_OF_ZONE == DRUM_OF_ZONE[zone]
                 hit[env, stick, zone] = True
                 speed[env, stick, drum_zones], distance[env, stick, drum_zones] = v, d  # per drum, as the detector gives them
-            self.matcher.step(torch.full((N,), self.tick), hit, speed, distance)
+                swing[env, stick, drum_zones], angle[env, stick, drum_zones] = w, a
+            self.matcher.step(torch.full((N,), self.tick), hit, speed, distance, swing, angle)
         self.correct += self.matcher.correct_count
         self.wrong += self.matcher.wrong_count
         self.missed += self.matcher.missed_count
@@ -64,8 +66,9 @@ class Run:
         return self.correct[env].item(), self.wrong[env].item(), self.missed[env].item()
 
 
-def hit(stick, drum, env=0, speed=1.0, distance=0.2):
-    return (env, stick, ZONE[drum], speed, distance)
+def hit(stick, drum, env=0, speed=1.0, distance=0.2, swing=0.0, angle=0.0):
+    """swing: the part of the speed that the stick turning made. angle: of the stick to the surface."""
+    return (env, stick, ZONE[drum], speed, distance, swing, angle)
 
 
 def only(target_tick, hit_tick, drum=0, hit_drum=0, stick=LEFT, hand=LEFT):
@@ -122,7 +125,8 @@ def test_early_rule_can_be_turned_off():
     for tick in (900, 1000):
         struck = torch.zeros(N, 2, len(DRUM_OF_ZONE), dtype=torch.bool)
         struck[0, LEFT, ZONE[0]] = True
-        matcher.step(torch.full((N,), tick), struck, torch.ones(N, 2, len(DRUM_OF_ZONE)), torch.zeros(N, 2, len(DRUM_OF_ZONE)))
+        zeros = torch.zeros(N, 2, len(DRUM_OF_ZONE))
+        matcher.step(torch.full((N,), tick), struck, torch.ones(N, 2, len(DRUM_OF_ZONE)), zeros, zeros, zeros)
     assert matcher.target_matched[0, 0, 0] and matcher.wrong_count[0] == 1 and matcher.missed_count[0] == 0
 
 
@@ -182,7 +186,7 @@ def test_two_drums_at_once():
 
 
 def test_zones_of_one_drum_are_one_hit():
-    both_zones = [(0, LEFT, 0, 2.0, 0.1), (0, LEFT, 1, 2.0, 0.1)]  # drum 0 has zones 0 and 1
+    both_zones = [(0, LEFT, 0, 2.0, 0.1, 0.0, 0.0), (0, LEFT, 1, 2.0, 0.1, 0.0, 0.0)]  # drum 0 has zones 0 and 1
     run = Run([(1000, 0)]).play({1000: both_zones}, 1200)
     assert run.totals() == (1, 0, 0) and run.matcher.zone[0, 0, 0] == 0  # the lowest zone stands for it
     run = Run([(1000, 3)]).play({1000: both_zones}, 1200)  # on a drum that was not asked for: one wrong hit
@@ -208,13 +212,21 @@ def test_one_hit_that_fits_two_targets_takes_the_nearest():
     assert run.totals() == (2, 0, 0) and run.matcher.actual_tick[0, :2, 0].tolist() == [1030, 1031]
 
 
-def test_late_hit_on_a_target_that_left_the_observation():
+def test_late_target_stays_in_the_observation_until_it_is_resolved():
     run = Run([(1000, 0), (1300, 1), (1600, 2), (1900, 3), (2200, 4)])
     run.play({}, 1030)
-    goal, _, _ = run.score.future(torch.full((N,), 1030))
-    assert goal[0, 0, 0].argmax() == 1  # the observation has moved on to the second target
+    goal, time, _ = run.score.future(torch.full((N,), 1030), run.matcher.resolved())
+    assert goal[0, 0, 0].argmax() == 0 and time[0, 0, 0].item() == pytest.approx(-0.03)  # late, and still to be hit
     run.play({1040: [hit(LEFT, 0)]}, 1045)
     assert run.totals() == (1, 0, 0) and run.matcher.timing_error()[0, 0, 0] == 40
+    goal, time, _ = run.score.future(torch.full((N,), 1045), run.matcher.resolved())
+    assert goal[0, 0, 0].argmax() == 1 and time[0, 0, 0].item() == pytest.approx(0.255)  # answered: the next one
+    # A target that is missed moves on as well, and so does one answered ahead of its time.
+    run.play({}, 1350)
+    assert run.totals() == (1, 0, 1) and run.matcher.resolved()[0, :3, 0].tolist() == [True, True, False]
+    run.play({1570: [hit(LEFT, 2)]}, 1575)
+    goal, time, _ = run.score.future(torch.full((N,), 1575), run.matcher.resolved())
+    assert goal[0, 0, 0].argmax() == 3 and time[0, 0, 0].item() == pytest.approx(0.325)
 
 
 def test_details_of_a_correct_hit():
@@ -269,7 +281,8 @@ def no_hits(env, stick, drum):
     """Tensors of one tick with a single hit."""
     hit_ = torch.zeros(N, 2, len(DRUM_OF_ZONE), dtype=torch.bool)
     hit_[env, stick, ZONE[drum]] = True
-    return hit_, torch.ones(N, 2, len(DRUM_OF_ZONE)), torch.zeros(N, 2, len(DRUM_OF_ZONE))
+    zeros = torch.zeros(N, 2, len(DRUM_OF_ZONE))
+    return hit_, torch.ones(N, 2, len(DRUM_OF_ZONE)), zeros, zeros, zeros
 
 
 def test_hit_in_the_last_step_of_the_episode():
@@ -321,3 +334,17 @@ def test_slow_contact_is_no_hit():
     assert Run([(1000, 0)]).play({1000: [hit(LEFT, 0, speed=0.5)]}, 1200).totals() == (1, 0, 0)
     assert Run([(1000, 0)]).play({1000: [hit(LEFT, 0, speed=0.49)]}, 1200).totals() == (0, 0, 1)
 
+
+
+def test_how_the_stick_moved_is_kept_per_target():
+    run = Run([(1000, 0), (1300, 0), (1600, None, 3)])
+    run.play({1000: [hit(LEFT, 0, speed=2.0, swing=1.5, angle=0.4)]}, 1005)
+    m = run.matcher
+    assert m.hit_swing_speed[0, 0, LEFT].item() == pytest.approx(1.5) and m.hit_angle[0, 0, LEFT].item() == pytest.approx(0.4)
+    # The next hit, in the same policy step as another: each target has its own numbers,
+    # and nothing of the hit before is left on them.
+    run.play({1300: [hit(LEFT, 0, speed=1.0)], 1302: [hit(RIGHT, 5, speed=3.0, swing=3.0, angle=1.0)]}, 1310)  # the right one is wrong
+    run.play({1600: [hit(RIGHT, 3, speed=3.0, swing=-0.5, angle=0.2)]}, 1605)
+    assert run.totals() == (3, 1, 0)
+    assert torch.allclose(m.hit_swing_speed[0, :3], torch.tensor([[1.5, 0.0], [0.0, 0.0], [0.0, -0.5]]))
+    assert m.hit_angle[0, 1, LEFT] == 0 and m.hit_angle[0, 2, RIGHT].item() == pytest.approx(0.2)

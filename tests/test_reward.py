@@ -18,16 +18,22 @@ D = 10  # physics steps per policy step
 DRUM_POS = torch.zeros(N, 8, 3)
 DRUM_POS[:, :, 0] = torch.arange(8.0)
 DRUM_NORMAL = torch.tensor([0.0, 0.0, 1.0]).repeat(8, 1)
+DRUM_RADIUS = torch.full((8,), 0.2)  # the ready cylinder: 0.15 m around the axis, 0.05 to 0.20 m up
 FAR = [500.0, 0.0, 0.0]
 
 
-def reward_of(run, left=FAR, right=FAR, resting=None, actions=None, last_actions=None, cfg=None):
-    """Reward for the policy step `run` just played; tips of environment 0 at left and right."""
-    reward = Reward(cfg or RewardCfg(), run.score, run.matcher, DRUM_POS, DRUM_NORMAL, DT, POLICY_DT)
+def reward_of(run, left=FAR, right=FAR, resting=None, actions=None, last_actions=None, cfg=None, waist=None, front=None, joints=None):
+    """Reward for the policy step `run` just played; tips of environment 0 at left and right.
+    waist, front: a point on the waist axis and the front of the trunk; without them the
+    trunk has no front and the waist term is 0."""
+    reward = Reward(cfg or RewardCfg(), run.score, run.matcher, DRUM_POS, DRUM_NORMAL, DRUM_RADIUS, 9, DT, POLICY_DT)
+    run.score.future(torch.full((N,), run.tick), run.matcher.resolved())  # the next hits, as the environment does
     tips = torch.tensor(FAR).repeat(N, 2, 1)
     tips[0, 0], tips[0, 1] = torch.tensor(left), torch.tensor(right)
     zero = torch.zeros(N, 9)
-    reward.compute(tips, torch.zeros(D, N, 2, dtype=torch.bool) if resting is None else resting,
+    reward.compute(tips, torch.tensor(waist or [0.0, 0.0, 0.0]).repeat(N, 1), torch.tensor(front or [0.0, 0.0, 0.0]).repeat(N, 1),
+                   zero if joints is None else joints,
+                   torch.zeros(D, N, 2, dtype=torch.bool) if resting is None else resting,
                    zero if actions is None else actions, zero if last_actions is None else last_actions)
     return reward
 
@@ -67,58 +73,112 @@ def test_a_hit_is_paid_once():
 
 def test_wrong_and_missed():
     reward = reward_of(Run([(1000, 0)]).play({500: [hit(LEFT, 3), hit(RIGHT, 5)]}, 505))
-    assert reward.terms["wrong"][0].item() == pytest.approx(-0.5) and reward.terms["missed"][0] == 0
+    assert (RewardCfg().wrong, RewardCfg().missed) == (-0.50, -2.0)
+    assert reward.terms["wrong"][0].item() == pytest.approx(-1.0) and reward.terms["missed"][0] == 0  # two wrong hits
     reward = reward_of(Run([(1000, 0)]).play({}, 1050))
-    assert reward.terms["missed"][0].item() == pytest.approx(-1.0) and reward.total[0].item() == pytest.approx(-1.0)
+    assert reward.terms["missed"][0].item() == pytest.approx(-2.0) and reward.total[0].item() == pytest.approx(-2.0)
 
 
-def test_proximity_to_the_pending_target():
-    run = Run([(1000, 0)]).play({}, 10)
-    full = 0.5 * POLICY_DT  # on the centre
-    assert reward_of(run, left=[0.0, 0.0, 0.0]).terms["proximity"][0].item() == pytest.approx(full)
-    assert reward_of(run, right=[0.0, 0.0, 0.0]).terms["proximity"][0].item() == pytest.approx(full)  # either stick
-    assert reward_of(run, left=[0.3, 0.0, 0.0]).terms["proximity"][0].item() == pytest.approx(full / 2)  # one scale to the side
-    assert reward_of(run, left=[0.3, 0.0, 0.0], right=[0.0, 0.3, 0.0]).terms["proximity"][0].item() == pytest.approx(full / 2)
-    # Height counts little: 0.3 m over the centre.
-    assert reward_of(run, left=[0.0, 0.0, 0.3]).terms["proximity"][0].item() == pytest.approx(full / 1.1)
-    side_only = reward_of(run, left=[0.0, 0.0, 0.3], cfg=RewardCfg(proximity_normal_weight=0.0))
-    assert side_only.terms["proximity"][0].item() == pytest.approx(full)
-    reward = reward_of(run, left=[0.0, 0.0, 0.0])
+HAND = 0.5 * 2.0 * POLICY_DT  # the most one hand can earn in a policy step: 0.01
+
+
+def proximity(run, **tips):
+    return reward_of(run, **tips).terms["proximity"][0].item()
+
+
+def over(drum, x=0.0, y=0.0, z=0.1):
+    """A tip position relative to the centre of a drum's surface."""
+    return [drum + x, y, z]
+
+
+def test_proximity_is_full_anywhere_in_the_ready_cylinder():
+    assert RewardCfg().proximity == 2.0
+    run = Run([(1000, 0)]).play({}, 10)  # the left hand's hit on drum 0, 0.99 s ahead
+    for tip in (over(0), over(0, z=0.05), over(0, z=0.20), over(0, x=0.15), over(0, x=0.09, y=-0.12, z=0.13)):
+        assert proximity(run, left=tip) == pytest.approx(HAND)
+    assert proximity(run, right=over(0)) < HAND / 100  # the right hand has no hit: nothing for it
+    reward = reward_of(run, left=over(0))
     assert reward.terms["proximity"][1:].abs().sum() == 0  # environments without a score
-    assert 0 < reward_of(run).terms["proximity"][0] < 1e-6  # far away: next to nothing
+    stats = {name: value[0].tolist() for name, value in reward.stats.items()}
+    assert (stats["ready_steps_left"], stats["ready_left"], stats["ready_steps_right"], stats["ready_right"]) == (1, 1, 0, 0)
+    assert stats["proximity_left"] == pytest.approx(1.0) and stats["proximity_right"] == 0
+    assert stats["ready_height_error"] == 0 and stats["ready_radius_error"] == 0
 
 
-def test_proximity_follows_the_matcher():
-    on_first, on_second = dict(left=[0.0, 0.0, 0.0]), dict(left=[3.0, 0.0, 0.0])
-    full = 0.5 * POLICY_DT
+def test_proximity_falls_off_outside_the_cylinder():
+    run = Run([(1000, 0)]).play({}, 10)
+    # One sigma out, in height (0.08 m) or in radius (0.10 m): half.
+    assert proximity(run, left=over(0, z=0.28)) == pytest.approx(HAND / 2)
+    assert proximity(run, left=over(0, x=0.25)) == pytest.approx(HAND / 2)
+    assert proximity(run, left=over(0, x=0.25, z=0.28)) == pytest.approx(HAND / 3)
+    # On the surface: 0.05 m below the cylinder.
+    assert proximity(run, left=over(0, z=0.0)) == pytest.approx(HAND / (1 + (0.05 / 0.08) ** 2))
+    stats = {name: value[0].tolist() for name, value in reward_of(run, left=over(0, x=0.25, z=0.0)).stats.items()}
+    assert stats["ready_left"] == 0 and stats["ready_steps_left"] == 1
+    assert stats["ready_height_error"] == pytest.approx(0.05) and stats["ready_radius_error"] == pytest.approx(0.10)
+    # Long tails: as far off as the start pose is from the snare (0.63 m up, 0.21 m aside)
+    # the reward is 3 % of the full one, and it grows all the way in.
+    far = proximity(run, left=over(0, x=0.21, z=0.63))
+    assert far == pytest.approx(HAND / (1 + (0.43 / 0.08) ** 2 + (0.06 / 0.10) ** 2)) and far > 0.03 * HAND
+    way = [proximity(run, left=over(0, x=0.21 * k, z=0.1 + 0.53 * k)) for k in (1.0, 0.75, 0.5, 0.25, 0.0)]
+    assert all(a < b for a, b in zip(way, way[1:])) and way[-1] == pytest.approx(HAND)
+
+
+def test_proximity_fades_before_the_hit():
+    run = Run([(1000, 0)])
+    for tick, weight in ((500, 1.0), (800, 1.0), (850, 0.7407), (900, 0.2593), (950, 0.0), (990, 0.0)):
+        run.play({}, tick)
+        assert proximity(run, left=over(0)) == pytest.approx(HAND * weight, abs=1e-6)
+    # The steps in which the hand is to be ready end 0.2 s before the hit: after that being
+    # outside the cylinder is the stroke, and is not counted.
+    for tick, counted in ((700, 1), (800, 1), (810, 0), (950, 0)):
+        early = Run([(1000, 0)]).play({}, tick)
+        stats = {name: value[0].tolist() for name, value in reward_of(early, left=over(0, z=0.0)).stats.items()}
+        assert stats["ready_steps_left"] == counted and stats["ready_left"] == 0
+        assert stats["ready_height_error"] == pytest.approx(0.05 * counted)
+        assert reward_of(early, left=over(0)).stats["ready_left"][0] == counted
+    # Late, and still to be hit: the observation shows it with a negative time, and it pays nothing.
+    run.play({}, 1030)
+    assert proximity(run, left=over(0)) == 0
+    assert run.score.next_drum[0, 0, LEFT] == 0 and run.score.time_to_hit[0, 0, LEFT].item() == pytest.approx(-0.03)
+
+
+def test_each_hand_has_its_own_next_hit():
+    # The left on drum 0 at 1 s, the right on drum 3 at 2 s: both are to be ready from the start.
+    run = Run([(1000, 0), (2000, None, 3)]).play({}, 10)
+    assert proximity(run, left=over(0), right=over(3)) == pytest.approx(2 * HAND)  # 0.02, the most per policy step
+    assert proximity(run, left=over(0)) == pytest.approx(HAND, rel=1e-3)
+    assert proximity(run, right=over(3)) == pytest.approx(HAND, rel=1e-3)
+    assert proximity(run, left=over(3), right=over(0)) < HAND / 10  # each hand over the other's drum
+    # Two drums at once.
+    run = Run([(1000, 0, 1)]).play({}, 10)
+    assert proximity(run, left=over(0), right=over(1)) == pytest.approx(2 * HAND)
+    assert proximity(run, left=over(1), right=over(0)) < HAND / 2
+
+
+def test_proximity_moves_on_when_the_hit_is_resolved():
     run = Run([(1000, 0), (1500, 3)]).play({}, 900)
-    assert reward_of(run, **on_first).terms["proximity"][0].item() == pytest.approx(full)
-    # Answered early: the next target pulls at once.
+    assert proximity(run, left=over(0)) == pytest.approx(HAND * 0.2593, abs=1e-6)
+    # Answered ahead of its time: the next hit at once.
     run.play({960: [hit(LEFT, 0)]}, 965)
-    assert reward_of(run, **on_second).terms["proximity"][0].item() == pytest.approx(full)
-    assert reward_of(run, **on_first).terms["proximity"][0] < full / 10
-    # Not answered: the first target pulls until it is missed.
+    assert proximity(run, left=over(3)) == pytest.approx(HAND) and proximity(run, left=over(0)) < HAND / 10
+    assert run.score.next_drum[0, 0, LEFT] == 3
+    # Not answered: the first hit stays the next one until it is missed.
     run = Run([(1000, 0), (1500, 3)]).play({}, 1040)
-    assert reward_of(run, **on_first).terms["proximity"][0].item() == pytest.approx(full)
+    assert proximity(run, left=over(3)) == 0 and run.score.next_drum[0, 0, LEFT] == 0  # read after the reward chose the hits
     run.play({}, 1050)
-    assert reward_of(run, **on_second).terms["proximity"][0].item() == pytest.approx(full)
-    # Nothing pending after the score.
+    assert proximity(run, left=over(3)) == pytest.approx(HAND) and run.score.next_drum[0, 0, LEFT] == 3
+    # Nothing open after the score.
     run.play({}, 1550)
-    assert reward_of(run, **on_second).terms["proximity"][0] == 0
+    assert proximity(run, left=over(3)) == 0
 
 
-def test_proximity_to_two_drums_at_once():
-    run = Run([(1000, 0, 1)]).play({}, 10)  # drums 0 and 1, at x = 0 and x = 1
-    full = 0.5 * POLICY_DT
-    assert reward_of(run, left=[0.0, 0.0, 0.0], right=[1.0, 0.0, 0.0]).terms["proximity"][0].item() == pytest.approx(full)
-    assert reward_of(run, left=[1.0, 0.0, 0.0], right=[0.0, 0.0, 0.0]).terms["proximity"][0].item() == pytest.approx(full)
-    # One stick cannot stand for both drums.
-    one = reward_of(run, left=[0.0, 0.0, 0.0]).terms["proximity"][0].item()
-    assert one == pytest.approx(full / 2, rel=1e-3)
-    # One of the two answered: the nearer stick to the other.
-    run.play({990: [hit(RIGHT, 1)]}, 995)  # drum 1 is the right hand's
-    assert reward_of(run, right=[0.0, 0.0, 0.0]).terms["proximity"][0].item() == pytest.approx(full)
-    assert reward_of(run, left=[1.0, 0.0, 0.0]).terms["proximity"][0].item() == pytest.approx(full / (1 + 1 / 0.09))
+def test_reward_and_observation_have_the_same_next_hit():
+    run = Run([(1000, 0), (1200, None, 5), (1500, 3)]).play({960: [hit(LEFT, 0)]}, 965)
+    reward = reward_of(run, left=over(3), right=over(5))
+    goal, time, _ = run.score.goal_drum, run.score.time_to_hit, run.score.target_intensity  # what the observation is given
+    assert goal[0, 0].argmax(dim=-1).tolist() == [3, 5] and time[0, 0].tolist() == pytest.approx([0.535, 0.235])
+    assert reward.terms["proximity"][0].item() == pytest.approx(2 * HAND)  # and those are the drums that pay
 
 
 def test_resting_and_action_rate():
@@ -149,6 +209,7 @@ def test_what_is_counted():
     assert (stats["correct_hits"], stats["wrong_hits"], stats["missed_targets"], stats["full_success"]) == (1, 0, 0, 1)
     assert stats["timing_abs"] == pytest.approx(0.02) and stats["speed_abs"] == pytest.approx(0.25, abs=1e-5)
     assert stats["speed_signed"] == pytest.approx(0.25, abs=1e-5) and (stats["left_hits"], stats["right_hits"]) == (1, 0)
+    assert stats["timing_signed"] == pytest.approx(0.02) and one_hit(985, 1.85).stats["timing_signed"][0].item() == pytest.approx(-0.015)
     assert stats["drum_correct"] == [1, 0, 0, 0, 0, 0, 0, 0] and stats["drum_targets"] == [1, 0, 0, 0, 0, 0, 0, 0]
     assert stats["timing_quality"] == pytest.approx(math.exp(-0.5)) and stats["speed_quality"] == pytest.approx(0.8, abs=1e-5)
     assert one_hit(1021, 1.85).stats["full_success"][0] == 0  # too late
@@ -159,3 +220,173 @@ def test_what_is_counted():
     stats = {name: value[0].tolist() for name, value in reward.stats.items()}
     assert (stats["correct_hits"], stats["wrong_hits"], stats["missed_targets"]) == (0, 1, 1)
     assert stats["drum_targets"] == [0, 0, 0, 1, 0, 0, 0, 0] and sum(stats["drum_correct"]) == 0
+
+
+# Waist. The drums are at x = 0 .. 7, y = 0; the waist axis stands at (3.5, -1), in front of drums 3 and 4.
+AXIS = [3.5, -1.0, 0.7]
+STEP = 0.30 * POLICY_DT  # the most the waist term takes in a policy step
+
+
+def waist(run, degrees, axis=AXIS):
+    """The waist term with the trunk turned `degrees` from straight ahead (+y), to the right (+x)."""
+    front = [math.sin(math.radians(degrees)), math.cos(math.radians(degrees)), 0.0]
+    return reward_of(run, waist=axis, front=front)
+
+
+def angle_to(drum, axis=AXIS):
+    """Degrees to the right of straight ahead at which a drum (or a point on the x axis) is seen."""
+    return math.degrees(math.atan2(drum - axis[0], -axis[1]))
+
+
+def test_waist_faces_the_drum_of_the_next_hit():
+    assert (RewardCfg().waist, RewardCfg().waist_angle_allow, RewardCfg().waist_angle_scale) == (-0.30, math.radians(15), math.radians(45))
+    left, right = Run([(1000, 2)]).play({}, 10), Run([(1000, None, 5)]).play({}, 10)
+    for run, drum in ((left, 2), (right, 5)):
+        towards = angle_to(drum)
+        # Nothing within 15 degrees, then (excess / 45)^2 of the whole, the whole from 60 on.
+        for off, part in ((0, 0.0), (10, 0.0), (-14, 0.0), (30, 1 / 9), (-30, 1 / 9), (45, 4 / 9), (60, 1.0), (120, 1.0), (180, 1.0)):
+            reward = waist(run, towards + off)
+            assert reward.terms["waist"][0].item() == pytest.approx(-STEP * part, abs=1e-7), (drum, off)
+            assert reward.terms["waist"][1:].abs().sum() == 0  # no score: nothing to face
+            stats = {name: value[0].tolist() for name, value in reward.stats.items()}
+            assert stats["waist_steps"] == 1 and stats["waist_inside"] == (abs(off) <= 15)
+            assert stats["waist_angle"] == pytest.approx(math.radians(abs(off)), abs=2e-3)
+            assert torch.allclose(reward.total, sum(reward.terms.values()))
+    # The height of the drum and of the waist does not count: seen from above.
+    assert waist(left, angle_to(2) + 30, axis=[3.5, -1.0, -5.0]).terms["waist"][0].item() == pytest.approx(-STEP / 9, abs=1e-7)
+
+
+def target_x(run):
+    """Where along the drums the trunk is to face, without the filter (a new reward starts at it)."""
+    return waist(run, 0.0).waist_target[0, 0].item()
+
+
+def test_waist_faces_between_the_drums_of_the_two_hands():
+    # The left on drum 1 at 1.0 s, the right on drum 6 at 1.4 s: the earlier counts more.
+    later = math.exp(-0.4 / 0.30)
+    run = Run([(1000, 1), (1400, None, 6)]).play({}, 10)
+    assert target_x(run) == pytest.approx((1 + 6 * later) / (1 + later), abs=1e-4)
+    assert target_x(Run([(1000, None, 6), (1400, 1)]).play({}, 10)) == pytest.approx((6 + 1 * later) / (1 + later), abs=1e-4)
+    # Answered: the right hand's drum and the left's hit after it, 0.4 s later again.
+    run = Run([(1000, 1), (1400, None, 6), (1800, 0)]).play({1000: [hit(LEFT, 1)]}, 1005)
+    assert target_x(run) == pytest.approx(6 / (1 + later), abs=1e-4)
+    # Late and still to be hit: it is the earlier one. Missed: the other hand's drum alone.
+    run = Run([(1000, 1), (1400, None, 6)]).play({}, 1040)
+    assert target_x(run) == pytest.approx((1 + 6 * later) / (1 + later), abs=1e-4)
+    run.play({}, 1050)
+    assert target_x(run) == pytest.approx(6.0) and waist(run, angle_to(6)).terms["waist"][0] == 0
+    # Two drums at once: the middle of them, here straight ahead.
+    run = Run([(1000, 1, 6)]).play({}, 10)
+    assert target_x(run) == pytest.approx(3.5) and waist(run, 0.0).terms["waist"][0] == 0
+    assert waist(run, angle_to(1)).terms["waist"][0].item() < -STEP / 2
+    # Nothing left to play, a trunk without a front, a drum on the waist axis: no term, and not counted.
+    run.play({}, 1100)
+    for reward in (waist(run, 90.0), reward_of(Run([(1000, 1)]).play({}, 10), waist=AXIS),
+                   waist(Run([(1000, 1)]).play({}, 10), 90.0, axis=[1.0, 0.0, 0.7])):
+        assert reward.terms["waist"][0] == 0 and reward.stats["waist_steps"][0] == 0 and reward.stats["waist_angle"][0] == 0
+        assert all(torch.isfinite(value).all() for value in list(reward.terms.values()) + list(reward.stats.values()))
+
+
+def test_waist_target_does_not_jump():
+    """The hands take turns on drums far apart: drum 1 and drum 6, every 0.3 s."""
+    run = Run([(300, 1), (600, None, 6), (900, 1), (1200, None, 6), (1500, 1)])
+    reward = Reward(RewardCfg(), run.score, run.matcher, DRUM_POS, DRUM_NORMAL, DRUM_RADIUS, 9, DT, POLICY_DT)
+    hits = {300: [hit(LEFT, 1)], 600: [hit(RIGHT, 6)], 900: [hit(LEFT, 1)], 1200: [hit(RIGHT, 6)]}
+    tips, zero = torch.tensor(FAR).repeat(N, 2, 1), torch.zeros(N, 9)
+
+    def step():
+        run.play(hits, run.tick + 10)
+        run.score.future(torch.full((N,), run.tick), run.matcher.resolved())
+        reward.compute(tips, torch.tensor(AXIS).repeat(N, 1), torch.tensor([0.0, 1.0, 0.0]).repeat(N, 1), zero,
+                       torch.zeros(D, N, 2, dtype=torch.bool), zero, zero)
+        return reward.waist_target[0, 0].item()
+
+    later = math.exp(-0.3 / 0.30)
+    way = [step() for _ in range(140)]
+    # It starts at the point between the two drums, without the filter.
+    assert way[0] == pytest.approx((1 + 6 * later) / (1 + later), abs=1e-3)
+    # A hit that is answered moves the wanted point by up to 3.6 drums at once; the target
+    # follows at 6.4 % of what is left per policy step (0.15 s), and stays between the drums.
+    gain = 1 - math.exp(-POLICY_DT / 0.15)
+    jumps = [abs(b - a) for a, b in zip(way, way[1:])]
+    assert max(jumps) < gain * 5 and max(jumps) > 0.05 and min(way) > 1 and max(way) < 6
+    assert way[59] > way[30] and way[89] < way[60]  # towards drum 6 after the first hit, back after the second
+    # A new episode for environment 0: the filter starts at the wanted point again.
+    assert way[-1] != pytest.approx(1.0, abs=1e-2)
+    run.give(0, [(run.tick + 500, 4)])
+    run.matcher.reset(torch.tensor([0]))
+    reward.reset(torch.tensor([0]))
+    assert step() == pytest.approx(4.0)
+    # Nothing to play for a while, then a new score without a reset: it starts anew as well.
+    for _ in range(60):
+        step()
+    assert reward.stats["waist_steps"][0] == 0
+    run.give(0, [(run.tick + 500, 2)])
+    run.matcher.reset(torch.tensor([0]))
+    assert step() == pytest.approx(2.0)
+
+
+# Stroke quality. The left hand's target has intensity 0.3: 1.85 m/s; the right hand's 0.7: 3.65 m/s.
+def stroke(speed, swing, tick=1000):
+    reward = reward_of(Run([(1000, 0)]).play({tick: [hit(LEFT, 0, speed=speed, swing=swing, angle=0.4)]}, tick + 5))
+    assert all(torch.isfinite(value).all() for value in list(reward.terms.values()) + list(reward.stats.values()))
+    assert torch.allclose(reward.total, sum(reward.terms.values()))
+    return reward.terms["stroke_quality"][0].item()
+
+
+def test_stroke_quality_asks_for_the_wrist():
+    """`swing` is the part of the speed that the wrist joint made."""
+    assert RewardCfg().stroke_quality == 0.50
+    assert stroke(1.85, 0.0) == 0  # the wrist held: pushed down, or swung from the elbow
+    assert stroke(1.85, 1.85) == pytest.approx(0.50, rel=1e-5)  # all of the speed asked for from the wrist
+    assert stroke(1.85, 0.925) == pytest.approx(0.50 * 0.5, rel=1e-5)  # half of it: half the share, half the size
+    assert stroke(1.85, -0.5) == 0  # the wrist turning the stick away from the drum
+    # The arm going up against the wrist (-2 and +3): the share is 3 of 5, not 3 of 1.
+    assert stroke(1.0, 3.0) == pytest.approx(0.50 * 0.8 / (1 + (0.85 / 0.5) ** 2), rel=1e-5)
+    # All from the turning, and too soft or too hard: little.
+    assert stroke(0.6, 0.6) == pytest.approx(0.50 * 0.5 * (1 + 0.6 / 1.85) / (1 + (1.25 / 0.5) ** 2), rel=1e-5)
+    assert stroke(4.0, 4.0) == pytest.approx(0.50 / (1 + (2.15 / 0.5) ** 2), rel=1e-5)
+    assert stroke(0.6, 0.6) < 0.05 and stroke(4.0, 4.0) < 0.05
+    # The timing does not count here: `hit` pays for it.
+    assert stroke(1.85, 1.85, tick=1030) == pytest.approx(0.50, rel=1e-5)
+
+
+def test_stroke_quality_of_correct_hits_only():
+    # A hit that answers no target: nothing, however it was made.
+    reward = reward_of(Run([(1000, 0)]).play({500: [hit(LEFT, 3, speed=1.85, swing=1.85)]}, 505))
+    assert reward.terms["stroke_quality"][0] == 0 and reward.stats["stroke_q"][0] == 0 and reward.terms["wrong"][0] < 0
+    # Two correct hits and a wrong one in a policy step: each correct one with its own numbers.
+    run = Run([(1000, 0, 3)])
+    run.play({1000: [hit(LEFT, 0, speed=1.85, swing=1.85, angle=0.4)], 1002: [hit(RIGHT, 5, speed=3.65, swing=3.65)],
+              1003: [hit(RIGHT, 3, speed=3.65, swing=1.825, angle=0.6)]}, 1010)
+    reward = reward_of(run)
+    assert reward.terms["stroke_quality"][0].item() == pytest.approx(0.50 + 0.50 * 0.5, rel=1e-5)
+    stats = {name: value[0].tolist() for name, value in reward.stats.items()}
+    assert stats["correct_hits"] == 2 and stats["stroke_q"] == pytest.approx(1.5) and stats["stroke_ratio"] == pytest.approx(1.5, abs=1e-4)
+    assert stats["stroke_wrist_speed"] == pytest.approx(1.85 + 1.825) and stats["stroke_other_speed"] == pytest.approx(1.825, abs=1e-5)
+    assert stats["stroke_angle"] == pytest.approx(1.0)
+    # The policy step after: the hits are not paid again.
+    run.play({}, 1020)
+    reward = reward_of(run)
+    assert reward.terms["stroke_quality"][0] == 0 and reward.stats["stroke_angle"][0] == 0
+    # A new score for the environment (a reset): what the old hits left is not read.
+    run.give(0, [(2000, 0)])
+    run.matcher.reset(torch.tensor([0]))
+    run.play({2000: [hit(LEFT, 0, speed=1.85)]}, 2005)
+    reward = reward_of(run)
+    assert reward.stats["correct_hits"][0] == 1 and reward.terms["stroke_quality"][0] == 0 and reward.stats["stroke_wrist_speed"][0] == 0
+
+
+def test_joint_limit():
+    assert (RewardCfg().joint_limit, RewardCfg().joint_limit_ratio) == (-0.50, 0.95)
+    run = Run([(1000, 0)]).play({}, 10)
+    joints = torch.zeros(N, 9)
+    joints[0] = torch.tensor([0.0, 0.5, -0.95, 0.95, 0.975, -0.975, 1.0, -1.0, 1.001])  # 0.975: half way into the last 5 %
+    reward = reward_of(run, joints=joints)
+    # Nothing up to 95 % of the range; at the limit -0.5 per second and joint.
+    assert reward.terms["joint_limit"][0].item() == pytest.approx(-0.50 * POLICY_DT * (0.25 + 0.25 + 1 + 1 + 1.02 ** 2), rel=1e-3)
+    assert reward.terms["joint_limit"][1:].abs().sum() == 0
+    assert reward.stats["joint_near_limit"][0].tolist() == [0, 0, 0, 0, 1, 1, 1, 1, 1] and not reward.stats["joint_near_limit"][1:].any()
+    assert torch.allclose(reward.total, sum(reward.terms.values()))
+    with pytest.raises(ValueError):
+        RewardCfg(joint_limit_ratio=1.0)
