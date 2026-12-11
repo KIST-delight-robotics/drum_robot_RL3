@@ -11,7 +11,7 @@ class RewardCfg:
     # before the hit, min_speed at intensity 0 and max_speed at 1, linear between [m/s].
     # min_speed is the lowest speed that counts as a hit (HitMatcherCfg.min_hit_speed).
     # max_speed is a chosen goal that assumes a stroke of the whole arm, NOT a measured
-    # limit: the wrist alone reached 2.5 to 2.65 m/s (scripts/measure_hits.py). A target
+    # limit: the wrist alone reached 2.5 to 2.65 m/s (scripts/checks/measure_hits.py). A target
     # above what the robot can do makes the policy hit as fast as it can.
     min_speed: float = 0.5
     max_speed: float = 5.0

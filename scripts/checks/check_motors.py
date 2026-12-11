@@ -1,6 +1,6 @@
 """Check the motors of the drum robot: applied parameters, holding, step response and limits.
 
-    python scripts/check_motors.py --headless
+    python scripts/checks/check_motors.py --headless
 """
 
 import argparse

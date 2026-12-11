@@ -39,6 +39,11 @@ WAIST_JOINT_TO_LINK = 0.0755
 #   2.5 g are estimates; the mass was taken out of the wrist link, so the mass, centre of
 #   mass and inertia of wrist + tip equal the original wrist link. No joint was added to
 #   the 11 movable ones.
+# - The waist collides as ten boxes (waist/*_collider prims) and its mesh collider is off.
+#   The mesh collider, the convex hull of a mesh of 190,000 points, did not stop the sticks:
+#   they stayed inside the waist for seconds (scripts/checks/check_self_collision.py). The
+#   boxes follow the two plates of the waist and close the space between them, where the
+#   shoulder motors sit; sizes read from the mesh, steps of up to 5 mm along the outline.
 # - The sticks have a contact material (/World/physics_materials/stick, bound to the
 #   stick_collider and tip_collider prims): friction 1.0, restitution 0.
 # The friction is high on purpose: the drums combine friction with "min" and restitution
@@ -50,7 +55,7 @@ DRUM_ROBOT_CFG = ArticulationCfg(
         articulation_props=sim_utils.ArticulationRootPropertiesCfg(
             enabled_self_collisions=True,
             # With the RL2 counts (4, 1) a stick rebounds at about half the restitution set
-            # on the drum; with (16, 4) it follows it (scripts/check_drums.py).
+            # on the drum; with (16, 4) it follows it (scripts/checks/check_drums.py).
             solver_position_iteration_count=16,
             solver_velocity_iteration_count=4,
         ),

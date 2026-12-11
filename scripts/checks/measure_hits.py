@@ -6,8 +6,8 @@ wrist lifts the stick by `lift`, then the wrist target is put `depth` below the 
 has the tip 5 cm above the drum, and held. A small depth barely reaches the surface; a
 large one drives the wrist at its torque limit.
 
-    python scripts/measure_hits.py --headless                 # snare
-    python scripts/measure_hits.py --headless --drum crash_l
+    python scripts/checks/measure_hits.py --headless                 # snare
+    python scripts/checks/measure_hits.py --headless --drum crash_l
 """
 
 import argparse

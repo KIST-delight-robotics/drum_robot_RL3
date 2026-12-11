@@ -133,8 +133,11 @@ Joint positions are printed once per simulated second.
 #### Check the model
 
 ```bash
-python scripts/check_motors.py --headless     # motor parameters, holding, step response, limits
-python scripts/check_physics.py --headless    # the mechanism with motors removed: gravity, joint limits, self collision
+python scripts/checks/check_physics.py --headless   # the mechanism with motors removed: gravity, joint limits, self collision
+python scripts/checks/check_motors.py --headless    # motor parameters, holding, step response, limits
+python scripts/checks/check_drums.py --headless     # contact of the sticks with the drums: rebound, sensors
+python scripts/checks/measure_hits.py --headless    # speed, force and duration of hits of different strength
+python scripts/checks/check_env.py --headless --num_envs 1024   # the environment without learning, and its speed
 ```
 
 #### Train
@@ -148,3 +151,10 @@ tensorboard --logdir logs                                # the curves
 ```
 
 A run writes its settings, policies and curves to `logs/<date>_<time>`.
+
+#### Watch a policy
+
+```bash
+python scripts/play.py                                       # the newest policy under logs/, one robot
+python scripts/play.py --checkpoint logs/<run>/model_500.pt --kinds groove
+```

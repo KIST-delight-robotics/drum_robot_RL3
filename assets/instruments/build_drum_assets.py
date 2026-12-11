@@ -1,6 +1,6 @@
 """Generate the drum USD assets in assets/instruments/ from the dimensions in drum_robot/instruments/drum_cfg.py.
 
-    python scripts/build_drum_assets.py
+    python assets/instruments/build_drum_assets.py
 
 Re-run after changing a dimension or a material value; the files are overwritten.
 
@@ -28,7 +28,7 @@ from pxr import Gf, PhysxSchema, Usd, UsdGeom, UsdPhysics, UsdShade
 
 from drum_robot.instruments.drum_cfg import CYMBALS, PADS
 
-ASSET_DIR = Path(__file__).resolve().parents[1] / "assets" / "instruments"
+ASSET_DIR = Path(__file__).resolve().parent
 INCH = 0.0254
 
 # Thickness of the head disc. A modelling choice, not a property of the real pad:

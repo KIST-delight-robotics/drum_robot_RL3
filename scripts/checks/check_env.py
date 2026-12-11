@@ -1,7 +1,7 @@
 """Check the drum environment without learning: zero action, a strike, reset, time limit, speed.
 
-    python scripts/check_env.py --headless                    # 1 environment
-    python scripts/check_env.py --headless --num_envs 1024
+    python scripts/checks/check_env.py --headless                    # 1 environment
+    python scripts/checks/check_env.py --headless --num_envs 1024
 """
 
 import argparse

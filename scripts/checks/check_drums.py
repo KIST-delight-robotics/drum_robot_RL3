@@ -1,6 +1,6 @@
 """Check the contact between a stick and the drums: resting, strikes at several speeds, every zone.
 
-    python scripts/check_drums.py --headless
+    python scripts/checks/check_drums.py --headless
 
 The stick is placed above a point on a drum, then swung down by the wrist. Heights are
 measured from the drum surface (taken from the visual meshes) to the lowest point of the

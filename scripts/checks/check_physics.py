@@ -1,7 +1,7 @@
 """Check the passive physics model of the drum robot (motors removed, no torque commands).
 
-    python scripts/check_physics.py --headless
-    python scripts/check_physics.py --headless --no-self-collision   # for comparison
+    python scripts/checks/check_physics.py --headless
+    python scripts/checks/check_physics.py --headless --no-self-collision   # for comparison
 
 Reads back the parameters PhysX actually uses, then releases the robot from a few
 initial states and reports joint motion, energy, joint limits and stick clearance.

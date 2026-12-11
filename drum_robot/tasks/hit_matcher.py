@@ -7,7 +7,9 @@ It sorts what happened into three kinds of event and gives no reward:
               not answered before
     wrong     a hit that answers no target: another drum, too early, too late, a second hit
               on a target already answered, a hit after the score
-    missed    a target whose time, tolerance included, went by without a hit
+    missed    a target whose time, tolerance included, went by without a hit, or whose drum
+              was hit too early: a wrong hit within HitMatcherCfg.early_fail_s before the
+              target ends it, and a hit in time after that is a wrong hit as well
 
 A hit is what the hit detector calls `hit`, the tip coming down on a played zone, at no
 less than HitMatcherCfg.min_hit_speed. A slower contact is neither correct nor wrong and
@@ -45,6 +47,7 @@ class HitMatcher:
         num_envs, size = score.hit_ticks.shape
         self.num_targets = size * 2
         self.tolerance_ticks = round(cfg.timing_tolerance_s / physics_dt)
+        self.early_ticks = round(cfg.early_fail_s / physics_dt)
         self.zone_in_drum = drum_of_zone[None, :] == torch.arange(num_drums, device=device)[:, None]  # (M, Z)
         self._target_order = torch.arange(self.num_targets, device=device)  # earlier hit time, then lower slot
         self._best = torch.zeros(num_envs, num_drums, dtype=torch.int64, device=device)
@@ -127,7 +130,14 @@ class HitMatcher:
             matched |= chosen
             matched_now |= chosen
             self.correct_count += chosen.sum(dim=1)
-            self.wrong_count += (struck[:, stick] & (best == _NEVER)).sum(dim=1)
+            wrong = struck[:, stick] & (best == _NEVER)  # (N, M) hits that answer no target
+            self.wrong_count += wrong.sum(dim=1)
+            # A wrong hit shortly before a target of its drum was the try at that target.
+            too_early = (exists & ~matched & ~missed & (late < -self.tolerance_ticks) & (late >= -self.early_ticks)
+                         & wrong.gather(1, drum))
+            missed |= too_early
+            missed_now |= too_early
+            self.missed_count += too_early.sum(dim=1)
             for buffer, value in ((self.actual_tick, tick[:, None]), (self.stick, stick),
                                   (self.zone, zone[:, stick].gather(1, drum)),
                                   (self.hit_speed, speed[:, stick].gather(1, drum)),

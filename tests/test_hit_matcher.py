@@ -80,8 +80,45 @@ def test_hit_on_time_early_and_late():
 def test_both_ends_of_the_tolerance_count():
     assert only(1000, 950).totals() == (1, 0, 0)
     assert only(1000, 1050).totals() == (1, 0, 0)
-    assert only(1000, 949).totals() == (0, 1, 1)  # too early: a wrong hit, and the target is missed later
+    assert only(1000, 949).totals() == (0, 1, 1)  # too early: a wrong hit, which ends the target as missed
     assert only(1000, 1051).totals() == (0, 1, 1)  # too late: missed at 1050, then a wrong hit
+
+
+def test_hit_too_early_ends_the_target():
+    run = Run([(1000, 0)]).play({900: [hit(LEFT, 0)]}, 905)  # 100 before: within early_fail_s (150)
+    assert run.totals() == (0, 1, 1) and run.matcher.target_missed[0, 0, 0] and run.matcher.missed_now[0, 0, 0]
+    run.play({1000: [hit(LEFT, 0)]}, 1200)  # in time, but the target has ended
+    assert run.totals() == (0, 2, 1) and not run.matcher.target_matched[0].any()
+
+
+def test_hit_long_before_a_target_leaves_it():
+    run = Run([(1000, 0)]).play({849: [hit(LEFT, 0)]}, 900)  # 151 before: outside early_fail_s
+    assert run.totals() == (0, 1, 0) and not run.matcher.target_missed[0].any()
+    assert run.play({1000: [hit(LEFT, 0)]}, 1200).totals() == (1, 1, 0)
+
+
+def test_early_hit_on_another_drum_leaves_the_target():
+    run = Run([(1000, 0)]).play({900: [hit(LEFT, 3)]}, 905)
+    assert run.totals() == (0, 1, 0)
+    assert run.play({1000: [hit(LEFT, 0)]}, 1200).totals() == (1, 1, 0)
+
+
+def test_correct_hit_does_not_end_the_next_target():
+    run = Run([(1000, 0), (1120, 0)]).play({1010: [hit(LEFT, 0)]}, 1015)  # 110 before the second target
+    assert run.totals() == (1, 0, 0) and not run.matcher.target_missed[0].any()
+    assert run.play({1120: [hit(LEFT, 0)]}, 1300).totals() == (2, 0, 0)
+
+
+def test_early_rule_can_be_turned_off():
+    score = Score(ScoreCfg(), N, NAMES, DT, "cpu")
+    score.set(torch.tensor([0]), torch.tensor([[1000]]), torch.tensor([[[0, -1]]]), torch.tensor([[[0.3, 0.0]]]))
+    matcher = HitMatcher(HitMatcherCfg(early_fail_s=0.0), score, DRUM_OF_ZONE, 8, DT)
+    matcher.begin()
+    for tick in (900, 1000):
+        struck = torch.zeros(N, 2, len(DRUM_OF_ZONE), dtype=torch.bool)
+        struck[0, LEFT, ZONE[0]] = True
+        matcher.step(torch.full((N,), tick), struck, torch.ones(N, 2, len(DRUM_OF_ZONE)), torch.zeros(N, 2, len(DRUM_OF_ZONE)))
+    assert matcher.target_matched[0, 0, 0] and matcher.wrong_count[0] == 1 and matcher.missed_count[0] == 0
 
 
 def test_wrong_drum():
@@ -243,6 +280,8 @@ def test_bad_settings_are_refused():
             HitMatcherCfg(timing_tolerance_s=value)
         with pytest.raises(ValueError):
             HitMatcherCfg(min_hit_speed=value)
+        with pytest.raises(ValueError):
+            HitMatcherCfg(early_fail_s=value)
     score = Score(ScoreCfg(), N, NAMES, DT, "cpu")
     for dt in (0.0, -0.001, float("nan")):
         with pytest.raises(ValueError):

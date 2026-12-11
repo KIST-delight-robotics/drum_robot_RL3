@@ -1,0 +1,172 @@
+"""Watch a trained policy play.
+
+    python scripts/play.py                                      # the newest policy under logs/
+    python scripts/play.py --checkpoint logs/<run>/model_500.pt
+    python scripts/play.py --kinds groove                       # only this kind of score
+    python scripts/play.py --headless --num_envs 256            # no window, only the results
+
+The policy plays its mean action, without the noise of training. After every episode the
+results of the episodes that ended are printed. With a window the simulation runs slower
+than real time.
+
+With a window, the playing surface of a drum changes colour (a thin disc laid over it) to
+show what the score asks and what happened:
+
+    black      a target of this drum comes within LEAD_S
+    sky blue   grows from the centre over the black and fills it at the time of the target
+    green      the target was hit in time
+    red        the target was missed: its time, tolerance included, went by without a hit,
+               or its drum was hit too early (HitMatcherCfg.early_fail_s)
+
+Every target ends in green or in red, which stay for FLASH_S. A hit that answers no target
+(another drum, too early, too late, a second hit) shows nothing here; it is in the printed
+wrong_per_target.
+"""
+
+import argparse
+import dataclasses
+import glob
+import os
+from pathlib import Path
+
+from isaaclab.app import AppLauncher
+
+parser = argparse.ArgumentParser(description="Watch a trained policy play.")
+parser.add_argument("--checkpoint", type=str, default=None, help="A model_<iteration>.pt; default: the newest under logs/.")
+parser.add_argument("--num_envs", type=int, default=1)
+parser.add_argument("--kinds", type=str, nargs="+", default=None,
+                    help="Kinds of score, with the same share: repeat rudiment groove groove_fill syncopation random. "
+                         "Default: as in training.")
+parser.add_argument("--episodes", type=int, default=None, help="Stop after this many episodes; default: until the window is closed.")
+parser.add_argument("--seed", type=int, default=1)
+AppLauncher.add_app_launcher_args(parser)
+args = parser.parse_args()
+if args.checkpoint is None:
+    found = glob.glob(os.path.join("logs", "*", "model_*.pt"))
+    if not found:
+        parser.error("no logs/*/model_*.pt found; give --checkpoint")
+    args.checkpoint = max(found, key=os.path.getmtime)
+simulation_app = AppLauncher(args).app
+
+import torch
+from rsl_rl.runners import OnPolicyRunner
+
+from drum_robot.env.drum_env import DrumEnv
+from drum_robot.env.env_cfg import DrumEnvCfg
+from drum_robot.instruments.drum_cfg import DRUMS, PADS, PLAYING_RADIUS
+from drum_robot.rl.ppo_cfg import ppo_cfg
+from drum_robot.rl.rsl_rl_env import RslRlEnv
+from drum_robot.tasks.score import KINDS, NO_TICK
+
+LEAD_S = 0.3  # a target is shown this long before its time
+FLASH_S = 0.1  # a result is shown this long
+PAD_LIFT = 0.003  # of the disc above the head of a pad, along the drum normal [m]
+CYMBAL_LIFT = 0.016  # above the dome centre of a cymbal: clears the bell, which stands 12 mm high [m]
+TARGET, CORRECT, MISSED, BACK = range(4)  # order of the marker colours below
+MARKER_COLORS = [(0.0, 0.45, 1.0), (0.0, 0.7, 0.1), (1.0, 0.1, 0.1), (0.0, 0.0, 0.0)]
+
+SHOWN = ["recall", "precision", "full_success", "timing_mae_ms", "speed_error", "wrong_per_target", "slow_contact",
+         "body_touch", "left_hand", "saturation", "reward/total"]
+
+env_cfg = DrumEnvCfg(num_envs=args.num_envs)
+score = {"seed": args.seed}
+if args.kinds:
+    score["kind_weights"] = {kind: 1.0 for kind in args.kinds}
+env_cfg.score = dataclasses.replace(env_cfg.score, **score)
+
+env = RslRlEnv(DrumEnv(env_cfg), log_interval=1)
+runner = OnPolicyRunner(env, ppo_cfg(), log_dir=None, device=str(env.device))
+runner.load(args.checkpoint, load_optimizer=False)
+policy = runner.get_inference_policy(device=str(env.device))
+print(f"policy: {args.checkpoint}", flush=True)
+
+drum_env = env.env
+show_markers = not args.headless
+if show_markers:
+    import isaaclab.sim as sim_utils
+    from isaaclab.markers import VisualizationMarkers, VisualizationMarkersCfg
+
+    markers = VisualizationMarkers(VisualizationMarkersCfg(prim_path="/Visuals/score", markers={
+        # A disc of radius 1 m, scaled to the playing radius of each drum below.
+        name: sim_utils.CylinderCfg(radius=1.0, height=0.002, axis="Z",
+                                    visual_material=sim_utils.PreviewSurfaceCfg(diffuse_color=color, emissive_color=color))
+        for name, color in zip(("target", "correct", "missed", "back"), MARKER_COLORS)  # in the order of the codes above
+    }))
+    detector, matcher = drum_env.detector, drum_env.matcher
+    num_envs, num_drums = detector.drum_pos.shape[:2]
+    lift = torch.tensor([PAD_LIFT if Path(drum.spawn.usd_path).stem in PADS else CYMBAL_LIFT for drum in DRUMS.values()],
+                        device=drum_env.device)  # (M,)
+    # Two discs per drum: the black one, and 1 mm above it the coloured one. (2 * N * M, ...), black first.
+    marker_pos = torch.cat([(detector.drum_pos + (lift[:, None] + extra) * detector.drum_normal).reshape(-1, 3) for extra in (0.0, 0.001)])
+    marker_rot = torch.tensor([drum.init_state.rot for drum in DRUMS.values()], device=drum_env.device).repeat(2 * num_envs, 1)  # (2 * N * M, 4)
+    radius = torch.tensor([PLAYING_RADIUS[name] for name in DRUMS], device=drum_env.device)  # (M,)
+    marker_scale = torch.stack([radius, radius, torch.ones_like(radius)], dim=-1)  # (M, 3)
+    lead_ticks = round(LEAD_S / drum_env.physics_dt)
+    flash_steps = round(FLASH_S / drum_env.policy_dt)
+    result = torch.zeros(num_envs, num_drums, dtype=torch.long, device=drum_env.device)  # colour of the flash
+    flash = torch.zeros_like(result)  # policy steps the flash still lasts
+    far = 1_000_000_000  # physics ticks, for a drum with no target to come
+    last_scales = last_colours = None  # what the discs show now
+
+
+def update_markers(live: torch.Tensor):
+    """Show the targets and the results of the last policy step. live: (N,) bool, the
+    environments that were not reset in it; for the others the score is already the new one."""
+    score = drum_env.score
+    drum = score.drum_ids  # (N, S, 2), below 0: no target
+    index = drum.clamp(min=0).view(num_envs, -1)
+
+    def per_drum(targets: torch.Tensor) -> torch.Tensor:
+        """(N, S, 2) bool of targets -> (N, M) number of them by drum."""
+        return torch.zeros_like(result).scatter_add_(1, index, (targets & (drum >= 0)).view(num_envs, -1).long())
+
+    for code, happened in ((CORRECT, per_drum(matcher.matched_now) > 0), (MISSED, per_drum(matcher.missed_now) > 0)):
+        happened = happened & live[:, None]
+        result[happened] = code
+        flash[happened] = flash_steps
+    flash[~live] = 0
+
+    # Physics ticks until the nearest target of every drum that is not answered yet: (N, M).
+    tick = (drum_env.episode_step * drum_env.cfg.decimation)[:, None]
+    pending = (score.hit_ticks != NO_TICK)[:, :, None] & (drum >= 0) & ~matcher.target_matched & ~matcher.target_missed
+    wait = torch.where(pending, (score.hit_ticks - tick)[:, :, None], far).view(num_envs, -1)
+    wait = torch.full_like(result, far).scatter_reduce_(1, index, wait, "amin")
+    target = wait <= lead_ticks
+    filled = (1.0 - wait.clamp(min=0).float() / lead_ticks).clamp(0.0, 1.0)  # share of the radius; 1 from the target time on
+    flashing = flash > 0
+    black = (target & ~flashing).float()[:, :, None] * marker_scale  # (N, M, 3); size 0: not shown
+    size = torch.where(flashing, 1.0, filled * target)[:, :, None]
+    colour = torch.cat([size * marker_scale[:, :2], (size > 0).float()], dim=-1)  # the disc grows, its thickness stays
+    scales = torch.cat([black.view(-1, 3), colour.view(-1, 3)])
+    colours = torch.cat([torch.full_like(result, BACK).view(-1), torch.where(flashing, result, TARGET).view(-1)])
+    # Write to the stage only what changed: every write makes the viewport rebuild the discs.
+    global last_scales, last_colours
+    if last_scales is None:
+        markers.visualize(translations=marker_pos, orientations=marker_rot, scales=scales, marker_indices=colours)
+    elif not torch.equal(colours, last_colours):
+        markers.visualize(scales=scales, marker_indices=colours)
+    elif not torch.equal(scales, last_scales):
+        markers.visualize(scales=scales)
+    last_scales, last_colours = scales, colours
+    flash.sub_(1).clamp_(min=0)
+
+
+episodes = 0
+kinds = drum_env.score.kind.clone()  # of the episodes being played
+obs = env.get_observations()
+with torch.inference_mode():
+    while simulation_app.is_running() and (args.episodes is None or episodes < args.episodes):
+        obs, _, dones, extras = env.step(policy(obs))
+        if show_markers:
+            update_markers(dones == 0)
+        if dones.any():
+            ended = dones.nonzero().squeeze(-1)
+            episodes += len(ended)
+            played = ", ".join(sorted({KINDS[k] for k in kinds[ended].tolist()}))
+            log = extras.get("log", {})
+            text = "  ".join(f"{name} {log[name]:.2f}" for name in SHOWN if name in log)
+            print(f"[{episodes} episodes] {played}: {text}", flush=True)
+            kinds[ended] = drum_env.score.kind[ended]
+
+env.close()
+simulation_app.close()
