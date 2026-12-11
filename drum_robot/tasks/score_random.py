@@ -7,19 +7,21 @@ tensors.
 
 import torch
 
+from drum_robot.tasks import score_hands
 from drum_robot.tasks.score_cfg import ScoreCfg
 
 
 def generate(cfg: ScoreCfg, n: int, generator: torch.Generator, allowed: torch.Tensor, pair_allowed: torch.Tensor,
-             lead_ticks: int, interval_ticks: tuple[int, int]) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+             hands: dict, lead_ticks: int, interval_ticks: tuple[int, int]) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """n random scores of cfg.num_hits hit times each.
 
     allowed: (A,) drums to draw from. pair_allowed: (D, D), 1 where two drums may be asked
-    for at once. lead_ticks: physics ticks before the first hit. interval_ticks: (lowest,
+    for at once. hands: score_hands.tables; the hits are given to the hands one after the
+    other (score_hands.sequential). lead_ticks: physics ticks before the first hit. interval_ticks: (lowest,
     highest) ticks between two hit times.
 
-    Returns hit_ticks (n, K) int64, drum_ids (n, K, 2) int64 with -1 for an empty slot,
-    intensity (n, K, 2) with 0 in an empty slot, and lengths (n,) int64, the hit times each
+    Returns hit_ticks (n, K) int64, drum_ids (n, K, 2) int64 per hand (0 left, 1 right) with -1 for a hand that does not play,
+    intensity (n, K, 2) with 0 for such a hand, and lengths (n,) int64, the hit times each
     score uses (here always all K).
     """
     size, g, device = cfg.num_hits, generator, allowed.device
@@ -42,7 +44,7 @@ def generate(cfg: ScoreCfg, n: int, generator: torch.Generator, allowed: torch.T
         partner = torch.multinomial(weights, 1, generator=g).reshape(n, size)
         double = torch.rand(n, size, generator=g, device=device) < cfg.double_hit_probability
         second = torch.where(double & has_partner.reshape(n, size), partner, second)
-    drum = torch.stack([first, second], dim=-1)
+    drum = torch.stack(score_hands.sequential(ticks, first, second, hands), dim=-1)
     low, high = cfg.intensity_range
     intensity = low + (high - low) * torch.rand(n, size, 2, generator=g, device=device)
     lengths = torch.full((n,), size, dtype=torch.int64, device=device)

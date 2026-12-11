@@ -115,7 +115,14 @@ class DrumEnv:
         # observation gets the next hit times from it as tensors.
         if cfg.score.future_hits != cfg.observation.future_hits:
             raise ValueError("ScoreCfg.future_hits and ObservationCfg.future_hits differ")
-        self.score = Score(cfg.score, self.num_envs, drum_names, self.physics_dt, self.device)
+        # The score gives every hit to a hand, by where the drums are and where the sticks
+        # start: put the robot at its start pose to read the tips.
+        self.robot.write_joint_state_to_sim(self.default_joint_pos, torch.zeros_like(self.default_joint_pos))
+        self.sim.forward()
+        origin = self.scene.env_origins[0]
+        start_tips = stick_state.tip_position(self.robot, self.tip_ids)[0] - origin  # (2, 3)
+        self.score = Score(cfg.score, self.num_envs, drum_names, self.detector.drum_pos[0] - origin, start_tips,
+                           self.physics_dt, self.device)
         # Which hits answered which targets of the score; `matcher` holds the events of the
         # last policy step (correct, wrong, missed).
         self.matcher = HitMatcher(cfg.matcher, self.score, self.detector.drum_of_zone, len(drum_names), self.physics_dt)

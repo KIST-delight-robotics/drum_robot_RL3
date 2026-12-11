@@ -13,12 +13,17 @@ N = 6
 NAMES = ["snare", "floor", "mid", "high", "hihat", "ride", "crash_r", "crash_l"]
 DT = 0.001
 ALL = torch.arange(N)
+# Centres of the drums, as in drum_cfg.py, and where the left and right stick tips start
+# (made up, in front of the shoulders). For the hand rules of the generators.
+POS = torch.tensor([[-0.125, 0.361, -0.480], [0.257, 0.359, -0.485], [0.216, 0.597, -0.348], [-0.069, 0.607, -0.321],
+                    [-0.380, 0.430, -0.224], [0.400, 0.680, -0.146], [0.550, 0.400, -0.249], [-0.260, 0.700, -0.147]])
+HAND_POS = torch.tensor([[-0.26, 0.35, -0.10], [0.26, 0.35, -0.10]])
 
 
 def make(**settings):
     """Random scores. The buffers hold just the 16 hit times of one, unless max_hits is given;
     the padding of larger buffers has its own tests."""
-    score = Score(ScoreCfg(**{"max_hits": 16, **settings}), N, NAMES, DT, "cpu")
+    score = Score(ScoreCfg(**{"max_hits": 16, **settings}), N, NAMES, POS, HAND_POS, DT, "cpu")
     score.generate(ALL)
     return score
 
@@ -112,9 +117,15 @@ def test_settings_that_do_not_fit_the_drums_or_the_time_step_are_refused():
     for settings, dt in (({"drums": ["snare", "gong"]}, DT), ({"excluded_pairs": [("snare", "gong")]}, DT),
                          ({"interval_s": (0.0001, 0.5)}, DT), ({}, 0.0), ({}, float("nan"))):
         with pytest.raises(ValueError):
-            Score(ScoreCfg(**settings), N, NAMES, dt, "cpu")
+            Score(ScoreCfg(**settings), N, NAMES, POS, HAND_POS, dt, "cpu")
     with pytest.raises(ValueError):
-        Score(ScoreCfg(), N, ["snare", "snare"], DT, "cpu")
+        Score(ScoreCfg(), N, ["snare", "snare"], POS[:2], HAND_POS, DT, "cpu")
+    with pytest.raises(ValueError):  # every drum needs its hands
+        Score(ScoreCfg(drum_hands={"snare": "both"}), N, NAMES, POS, HAND_POS, DT, "cpu")
+    with pytest.raises(ValueError):
+        Score(ScoreCfg(), N, NAMES, POS[:5], HAND_POS, DT, "cpu")
+    with pytest.raises(ValueError):
+        ScoreCfg(drum_hands={"snare": "feet"})
 
 
 def test_bad_score_from_outside_is_refused():
@@ -176,7 +187,7 @@ def test_scores_of_different_lengths():
     assert score.score_length.tolist() == [16, 8, 3, 16, 1, 16]
     assert score.end_tick[envs].tolist() == [2500, 1250, 750]  # each from its own last hit time
     assert score.hit_ticks[2, :3].tolist() == [250, 500, 750] and (score.hit_ticks[2, 3:] == NO_TICK).all()
-    assert score.drum_ids[2, :3].tolist() == [[2, 5]] * 3 and (score.drum_ids[2, 3:] == -1).all()
+    assert score.drum_ids[2, :3].tolist() == [[5, 2]] * 3 and (score.drum_ids[2, 3:] == -1).all()  # the hands as given
     assert (score.intensity[2, :3] == 0.5).all() and not score.intensity[2, 3:].any()
     assert (score.hit_ticks[4, 1:] == NO_TICK).all() and (score.drum_ids[4, 1:] == -1).all()
     assert torch.equal(score.hit_ticks[[0, 3, 5]], before[[0, 3, 5]])  # the others are untouched
@@ -197,10 +208,62 @@ def test_kind_and_shortest_interval():
     assert score.min_interval_ticks == 300 and make(interval_s=(0.25, 0.4)).min_interval_ticks == 250
 
 
-def test_slots_are_sorted_by_drum():
+LEFT, RIGHT = 0, 1  # last axis of drum_ids, intensity, goal_drum
+
+
+def by_hand():
+    """Environment 0, hands given: left on drum 3; right on drum 3; left on 1 with right on 6;
+    left on 6 with right on 1. The other environments keep their generated scores."""
     score = make()
-    # Given in the other order, the slots are sorted, the intensities with them.
-    score.set(torch.tensor([0]), torch.tensor([[100]]), torch.tensor([[[5, 2]]]), torch.tensor([[[0.9, 0.1]]]))
-    assert score.drum_ids[0, 0].tolist() == [2, 5] and torch.allclose(score.intensity[0, 0], torch.tensor([0.1, 0.9]))
-    score.set(torch.tensor([0]), torch.tensor([[100]]), torch.tensor([[[-1, 4]]]), torch.tensor([[[0.0, 0.7]]]))
-    assert score.drum_ids[0, 0].tolist() == [4, -1] and torch.allclose(score.intensity[0, 0], torch.tensor([0.7, 0.0]))
+    ticks = torch.tensor([[100, 400, 700, 1000]])
+    drum = torch.tensor([[[3, -1], [-1, 3], [1, 6], [6, 1]]])
+    intensity = torch.tensor([[[0.4, 0.0], [0.0, 0.5], [0.2, 0.9], [0.7, 0.3]]])
+    score.set(torch.tensor([0]), ticks, drum, intensity)
+    return score, drum[0], intensity[0]
+
+
+def test_hands_are_stored_as_given():
+    score, drum, intensity = by_hand()
+    assert score.drum_ids[0, :4].tolist() == drum.tolist()  # not sorted by drum, the right hand alone stays right
+    assert torch.equal(score.intensity[0, :4], intensity)
+    assert score.score_length[0] == 4 and score.end_tick[0] == 1000 + score.tail_ticks
+    # Beyond the score: padding.
+    assert (score.drum_ids[0, 4:] == -1).all() and (score.hit_ticks[0, 4:] == NO_TICK).all() and not score.intensity[0, 4:].any()
+
+
+def test_future_gives_each_hand_its_drum():
+    score, drum, intensity = by_hand()
+    goal, time, hard = at(score, 0)  # (4, 2, 8), (4,), (4, 2)
+    assert torch.allclose(time, torch.tensor([0.1, 0.4, 0.7, 1.0]))
+    for index in range(4):
+        for hand in (LEFT, RIGHT):
+            if drum[index, hand] < 0:
+                assert not goal[index, hand].any() and hard[index, hand] == 0
+            else:
+                assert goal[index, hand].argmax() == drum[index, hand] and goal[index, hand].sum() == 1
+                assert hard[index, hand] == intensity[index, hand]
+    goal, time, hard = at(score, 701)  # one hit time left: left on 6, right on 1
+    assert goal[0, LEFT].argmax() == 6 and goal[0, RIGHT].argmax() == 1 and torch.allclose(hard[0], torch.tensor([0.7, 0.3]))
+    assert not goal[1:].any() and not time[1:].any() and not hard[1:].any()
+
+
+def test_hit_time_of_the_right_hand_only_is_a_hit_time():
+    score = make()
+    ticks, drum = torch.tensor([[100, 400]]), torch.tensor([[[-1, 2], [-1, 5]]])
+    score.set(torch.tensor([0]), ticks, drum, (drum >= 0).float() * 0.6)
+    assert score.score_length[0] == 2 and score.end_tick[0] == 400 + score.tail_ticks
+    goal, time, _ = at(score, 0)
+    assert goal[:2, RIGHT].argmax(dim=-1).tolist() == [2, 5] and not goal[:, LEFT].any()
+    assert torch.allclose(time[:2], torch.tensor([0.1, 0.4]))
+
+
+def test_new_score_keeps_the_hands_of_the_other_environments():
+    score, drum, intensity = by_hand()
+    other = torch.tensor([1, 2])
+    score.generate(other)  # a reset of some environments
+    assert score.drum_ids[0, :4].tolist() == drum.tolist() and torch.equal(score.intensity[0, :4], intensity)
+    ticks, right = torch.tensor([[50], [60]]), torch.tensor([[[-1, 7]], [[4, -1]]])
+    score.set(other, ticks, right, (right >= 0).float())  # shorter than the scores they had
+    assert score.drum_ids[1, 0].tolist() == [-1, 7] and score.drum_ids[2, 0].tolist() == [4, -1]
+    assert (score.drum_ids[other, 1:] == -1).all() and not score.intensity[other, 1:].any()
+    assert score.drum_ids[0, :4].tolist() == drum.tolist()

@@ -116,7 +116,7 @@ def test_proximity_to_two_drums_at_once():
     one = reward_of(run, left=[0.0, 0.0, 0.0]).terms["proximity"][0].item()
     assert one == pytest.approx(full / 2, rel=1e-3)
     # One of the two answered: the nearer stick to the other.
-    run.play({990: [hit(LEFT, 1)]}, 995)
+    run.play({990: [hit(RIGHT, 1)]}, 995)  # drum 1 is the right hand's
     assert reward_of(run, right=[0.0, 0.0, 0.0]).terms["proximity"][0].item() == pytest.approx(full)
     assert reward_of(run, left=[1.0, 0.0, 0.0]).terms["proximity"][0].item() == pytest.approx(full / (1 + 1 / 0.09))
 

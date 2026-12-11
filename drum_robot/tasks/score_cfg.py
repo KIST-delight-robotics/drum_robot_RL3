@@ -53,6 +53,14 @@ class ScoreCfg:
     drums: list[str] | None = None
     # Pairs of drums never asked for at the same time.
     excluded_pairs: list[tuple[str, str]] = field(default_factory=list)
+    # The hands that can play each drum: "left", "right" or "both". Every drum has to be
+    # listed. From the reach inside the joint limits, one arm at a time (docs, 2026-12-10):
+    # the left arm reaches the hi-hat only at the end of its elbow and wrist range, and the
+    # mid tom, the ride and the right crash only with the waist turned; the right arm does
+    # not reach the left crash. Ride and right crash as "right" are a choice, not a limit.
+    drum_hands: dict[str, str] = field(default_factory=lambda: {
+        "snare": "both", "floor": "both", "mid": "both", "high": "both",
+        "hihat": "right", "ride": "right", "crash_r": "right", "crash_l": "left"})
 
     seed: int = 0
 
@@ -98,6 +106,9 @@ class ScoreCfg:
         for pair in self.excluded_pairs:
             if len(pair) != 2 or pair[0] == pair[1]:
                 raise ValueError(f"ScoreCfg.excluded_pairs: {pair!r} is not a pair of two different drums")
+
+        if not isinstance(self.drum_hands, dict) or any(hands not in ("left", "right", "both") for hands in self.drum_hands.values()):
+            raise ValueError(f"ScoreCfg.drum_hands = {self.drum_hands!r}: expected 'left', 'right' or 'both' for every drum")
 
     def kinds_in_use(self) -> list[str]:
         return [kind for kind in KINDS if self.kind_weights.get(kind, 0) > 0]

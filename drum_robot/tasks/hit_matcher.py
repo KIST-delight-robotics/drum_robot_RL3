@@ -3,26 +3,28 @@
 Call `step` once per physics step, after the hit detector, with its result of that step.
 It sorts what happened into three kinds of event and gives no reward:
 
-    correct   a hit on the drum of a target, within the timing tolerance of it, the target
-              not answered before
-    wrong     a hit that answers no target: another drum, too early, too late, a second hit
-              on a target already answered, a hit after the score
+    correct   a hit on the drum of a target by the hand the score gives the target to,
+              within the timing tolerance of it, the target not answered before
+    wrong     a hit that answers no target: another drum, the other hand, too early, too
+              late, a second hit on a target already answered, a hit after the score
     missed    a target whose time, tolerance included, went by without a hit, or whose drum
-              was hit too early: a wrong hit within HitMatcherCfg.early_fail_s before the
-              target ends it, and a hit in time after that is a wrong hit as well
+              was hit too early by its hand: such a wrong hit within
+              HitMatcherCfg.early_fail_s before the target ends it, and a hit in time after
+              that is a wrong hit as well
 
 A hit is what the hit detector calls `hit`, the tip coming down on a played zone, at no
 less than HitMatcherCfg.min_hit_speed. A slower contact is neither correct nor wrong and
 leaves its target pending: laying the stick on the drum does not answer a target. The
 detector's other events (off_center, tip_bad_zone, body_touch) are neither correct nor
-wrong either. Which stick hit does not matter, and beyond the lowest speed neither does
-how hard: the stick, the speed and the place of a correct hit are kept for the reward.
+wrong either. Beyond the lowest speed it does not matter how hard the hit was: the speed
+and the place of a correct hit are kept for the reward. The stick is kept as well; for a
+correct hit it is the hand of the target.
 
 A stick that hits several zones of one drum in the same physics step hits once. Two sticks
 on one drum in the same step are two hits.
 
-A target is a slot of a hit time of the score: (hit time index, slot), S x 2 per
-environment. Everything kept per target has the shape (N, S, 2) and reads together with the
+A target is the hit of one hand at a hit time of the score: (hit time index, hand), S x 2
+per environment, hand 0 the left stick and 1 the right. Everything kept per target has the shape (N, S, 2) and reads together with the
 score, which is not copied: `score.hit_ticks`, `score.drum_ids`, `score.intensity`. Read
 it before the environment is reset; the reset replaces the score.
 """
@@ -49,7 +51,8 @@ class HitMatcher:
         self.tolerance_ticks = round(cfg.timing_tolerance_s / physics_dt)
         self.early_ticks = round(cfg.early_fail_s / physics_dt)
         self.zone_in_drum = drum_of_zone[None, :] == torch.arange(num_drums, device=device)[:, None]  # (M, Z)
-        self._target_order = torch.arange(self.num_targets, device=device)  # earlier hit time, then lower slot
+        self._target_order = torch.arange(self.num_targets, device=device)  # earlier hit time, then the left hand
+        self._hand = self._target_order % 2  # (T,) hand of every target: 0 left, 1 right
         self._best = torch.zeros(num_envs, num_drums, dtype=torch.int64, device=device)
 
         shape = (num_envs, size, 2)
@@ -118,12 +121,13 @@ class HitMatcher:
         matched, missed = self.target_matched.view(num_envs, targets), self.target_missed.view(num_envs, targets)
         matched_now, missed_now = self.matched_now.view(num_envs, targets), self.missed_now.view(num_envs, targets)
         # Among the targets a hit could answer, the nearest in time wins; then the earlier
-        # hit time, then the lower slot.
+        # hit time. A stick answers the targets of its own hand only.
         rank = late.abs() * targets + self._target_order
 
-        # One stick after the other, so that two sticks on one drum cannot take the same target.
+        # One stick after the other.
         for stick in range(2):
-            open_targets = exists & in_time & ~matched & ~missed & struck[:, stick].gather(1, drum)
+            own = self._hand == stick  # (T,) the targets of this hand
+            open_targets = exists & own & in_time & ~matched & ~missed & struck[:, stick].gather(1, drum)
             key = torch.where(open_targets, rank, _NEVER)
             best = self._best.fill_(_NEVER).scatter_reduce_(1, drum, key, "amin")  # (N, M) per drum
             chosen = open_targets & (key == best.gather(1, drum))  # at most one target per drum
@@ -132,8 +136,8 @@ class HitMatcher:
             self.correct_count += chosen.sum(dim=1)
             wrong = struck[:, stick] & (best == _NEVER)  # (N, M) hits that answer no target
             self.wrong_count += wrong.sum(dim=1)
-            # A wrong hit shortly before a target of its drum was the try at that target.
-            too_early = (exists & ~matched & ~missed & (late < -self.tolerance_ticks) & (late >= -self.early_ticks)
+            # A wrong hit of a hand shortly before a target of that hand on the drum was the try at it.
+            too_early = (exists & own & ~matched & ~missed & (late < -self.tolerance_ticks) & (late >= -self.early_ticks)
                          & wrong.gather(1, drum))
             missed |= too_early
             missed_now |= too_early

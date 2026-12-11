@@ -11,6 +11,8 @@ from drum_robot.tasks.hit_matcher_cfg import HitMatcherCfg
 from drum_robot.tasks.score import Score
 from drum_robot.tasks.score_cfg import ScoreCfg
 
+from test_score import HAND_POS, POS
+
 N = 3
 NAMES = ["snare", "floor", "mid", "high", "hihat", "ride", "crash_r", "crash_l"]
 # Zones of the made-up detector: drums 0 and 1 have two zones each, the others one.
@@ -24,8 +26,9 @@ class Run:
     """A score for environment 0 (the others have none) and a matcher, stepped tick by tick."""
 
     def __init__(self, targets, tolerance_s=0.05):
-        """targets: list of (tick, drum) or (tick, drum, second drum), ascending."""
-        self.score = Score(ScoreCfg(), N, NAMES, DT, "cpu")
+        """targets: list of (tick, left drum) or (tick, left drum, right drum), ascending;
+        None for a hand that does not play."""
+        self.score = Score(ScoreCfg(), N, NAMES, POS, HAND_POS, DT, "cpu")
         self.all = torch.arange(N)
         self.matcher = HitMatcher(HitMatcherCfg(timing_tolerance_s=tolerance_s), self.score, DRUM_OF_ZONE, 8, DT)
         self.give(0, targets)
@@ -35,7 +38,7 @@ class Run:
 
     def give(self, env, targets):
         ticks = torch.tensor([[t[0] for t in targets]])
-        drum = torch.tensor([[[t[1], t[2] if len(t) > 2 else -1] for t in targets]])
+        drum = torch.tensor([[[-1 if d is None else d for d in (t[1], t[2] if len(t) > 2 else None)] for t in targets]])
         intensity = (drum >= 0).float() * torch.tensor([0.3, 0.7])
         self.score.set(torch.tensor([env]), ticks, drum, intensity)
 
@@ -65,8 +68,10 @@ def hit(stick, drum, env=0, speed=1.0, distance=0.2):
     return (env, stick, ZONE[drum], speed, distance)
 
 
-def only(target_tick, hit_tick, drum=0, hit_drum=0, stick=LEFT):
-    return Run([(target_tick, drum)]).play({hit_tick: [hit(stick, hit_drum)]}, target_tick + 200)
+def only(target_tick, hit_tick, drum=0, hit_drum=0, stick=LEFT, hand=LEFT):
+    """One target, given to `hand`, and one hit by `stick`."""
+    target = (target_tick, drum) if hand == LEFT else (target_tick, None, drum)
+    return Run([target]).play({hit_tick: [hit(stick, hit_drum)]}, target_tick + 200)
 
 
 def test_hit_on_time_early_and_late():
@@ -110,7 +115,7 @@ def test_correct_hit_does_not_end_the_next_target():
 
 
 def test_early_rule_can_be_turned_off():
-    score = Score(ScoreCfg(), N, NAMES, DT, "cpu")
+    score = Score(ScoreCfg(), N, NAMES, POS, HAND_POS, DT, "cpu")
     score.set(torch.tensor([0]), torch.tensor([[1000]]), torch.tensor([[[0, -1]]]), torch.tensor([[[0.3, 0.0]]]))
     matcher = HitMatcher(HitMatcherCfg(early_fail_s=0.0), score, DRUM_OF_ZONE, 8, DT)
     matcher.begin()
@@ -143,23 +148,36 @@ def test_missed_once():
     assert not (run.matcher.target_matched & run.matcher.target_missed).any()
 
 
-def test_either_hand_counts_the_same():
-    left, right = only(1000, 1010, stick=LEFT), only(1000, 1010, stick=RIGHT)
-    assert left.totals() == right.totals() == (1, 0, 0)
-    assert left.matcher.stick[0, 0, 0] == LEFT and right.matcher.stick[0, 0, 0] == RIGHT
+def test_only_the_hand_of_the_target_counts():
+    for hand in (LEFT, RIGHT):
+        run = only(1000, 1010, stick=hand, hand=hand)
+        assert run.totals() == (1, 0, 0) and run.matcher.stick[0, 0, hand] == hand
+        assert run.matcher.target_matched[0, 0].tolist() == [hand == LEFT, hand == RIGHT]
+        other = only(1000, 1010, stick=1 - hand, hand=hand)  # the right drum at the right time, the other hand
+        assert other.totals() == (0, 1, 1) and not other.matcher.target_matched[0].any()
+
+
+def test_other_hand_does_not_end_the_target():
+    # The right stick hits the snare shortly before the left hand's target: a wrong hit, and
+    # the left hand can still answer. early_fail_s is about the hand of the target.
+    run = Run([(1000, 0)]).play({900: [hit(RIGHT, 0)]}, 905)
+    assert run.totals() == (0, 1, 0) and not run.matcher.target_missed[0].any()
+    assert run.play({1000: [hit(LEFT, 0)]}, 1200).totals() == (1, 1, 0)
 
 
 def test_two_drums_at_once():
-    for first, second in ((LEFT, RIGHT), (RIGHT, LEFT)):  # snare and hi-hat, hands either way
-        run = Run([(1000, 0, 4)]).play({1000: [hit(first, 0), hit(second, 4)]}, 1200)
-        assert run.totals() == (2, 0, 0)
-        assert run.matcher.stick[0, 0].tolist() == [first, second]
+    run = Run([(1000, 0, 4)]).play({1000: [hit(LEFT, 0), hit(RIGHT, 4)]}, 1200)  # snare left, hi-hat right
+    assert run.totals() == (2, 0, 0) and run.matcher.stick[0, 0].tolist() == [LEFT, RIGHT]
+    run = Run([(1000, 0, 4)]).play({1000: [hit(RIGHT, 0), hit(LEFT, 4)]}, 1200)  # the hands crossed
+    assert run.totals() == (0, 2, 2)
+    run = Run([(1000, 4, 0)]).play({1000: [hit(RIGHT, 0), hit(LEFT, 4)]}, 1200)  # the left hand has the higher drum
+    assert run.totals() == (2, 0, 0) and run.matcher.stick[0, 0].tolist() == [LEFT, RIGHT]
     run = Run([(1000, 0, 4)]).play({1000: [hit(LEFT, 0)]}, 1200)  # only one of the two
     assert run.totals() == (1, 0, 1)
     assert run.matcher.target_matched[0, 0].tolist() == [True, False] and run.matcher.target_missed[0, 0].tolist() == [False, True]
     run = Run([(1000, 0, 4)]).play({1000: [hit(LEFT, 0), hit(RIGHT, 0)]}, 1200)  # both hands on the snare
     assert run.totals() == (1, 1, 1)
-    run = Run([(1000, 0, 0)]).play({1000: [hit(LEFT, 0), hit(RIGHT, 0)]}, 1200)  # the snare asked for twice
+    run = Run([(1000, 0, 0)]).play({1000: [hit(LEFT, 0), hit(RIGHT, 0)]}, 1200)  # the snare asked of both hands
     assert run.totals() == (2, 0, 0)
 
 
@@ -186,8 +204,8 @@ def test_one_hit_that_fits_two_targets_takes_the_nearest():
     assert run.matcher.target_matched[0, :2, 0].tolist() == [False, True]
     run = Run(targets).play({1030: [hit(LEFT, 0)]}, 1040)  # as far from both: the earlier one
     assert run.matcher.target_matched[0, :2, 0].tolist() == [True, False]
-    run = Run(targets).play({1030: [hit(LEFT, 0), hit(RIGHT, 0)]}, 1200)  # two hits take one target each
-    assert run.totals() == (2, 0, 0) and run.matcher.stick[0, :2, 0].tolist() == [LEFT, RIGHT]
+    run = Run(targets).play({1030: [hit(LEFT, 0)], 1031: [hit(LEFT, 0)]}, 1200)  # two hits take one target each
+    assert run.totals() == (2, 0, 0) and run.matcher.actual_tick[0, :2, 0].tolist() == [1030, 1031]
 
 
 def test_late_hit_on_a_target_that_left_the_observation():
@@ -195,7 +213,7 @@ def test_late_hit_on_a_target_that_left_the_observation():
     run.play({}, 1030)
     goal, _, _ = run.score.future(torch.full((N,), 1030))
     assert goal[0, 0, 0].argmax() == 1  # the observation has moved on to the second target
-    run.play({1040: [hit(RIGHT, 0)]}, 1045)
+    run.play({1040: [hit(LEFT, 0)]}, 1045)
     assert run.totals() == (1, 0, 0) and run.matcher.timing_error()[0, 0, 0] == 40
 
 
@@ -241,10 +259,10 @@ def test_reset_of_one_environment():
     run.matcher.reset(torch.tensor([1]))
     assert run.matcher.target_matched[0, 0, 0] and not run.matcher.target_matched[1].any()
     assert run.matcher.correct_count.tolist() == [1, 1, 0]  # the events of the step are kept until the next one
-    run.give(1, [(100, 5)])  # the new episode of environment 1 starts its ticks again
+    run.give(1, [(100, None, 5)])  # the new episode of environment 1 starts its ticks again; a target of the right hand
     run.matcher.begin()
     run.matcher.step(torch.tensor([1011, 100, 1011]), *no_hits(env=1, stick=RIGHT, drum=5))
-    assert run.matcher.correct_count.tolist() == [0, 1, 0] and run.matcher.stick[1, 0, 0] == RIGHT
+    assert run.matcher.correct_count.tolist() == [0, 1, 0] and run.matcher.stick[1, 0, RIGHT] == RIGHT
 
 
 def no_hits(env, stick, drum):
@@ -263,7 +281,7 @@ def test_hit_in_the_last_step_of_the_episode():
     assert (run.matcher.correct_count[0], run.matcher.wrong_count[0], run.matcher.missed_count[0]) == (0, 1, 0)
     short_tail = Run([(1000, 0)])
     short_tail.play({}, 1040)
-    short_tail.play({1050: [hit(RIGHT, 0)]}, 1050)  # answered at the very last tick of its window
+    short_tail.play({1050: [hit(LEFT, 0)]}, 1050)  # answered at the very last tick of its window
     assert (short_tail.matcher.correct_count[0], short_tail.matcher.missed_count[0]) == (1, 0)
 
 
@@ -282,7 +300,7 @@ def test_bad_settings_are_refused():
             HitMatcherCfg(min_hit_speed=value)
         with pytest.raises(ValueError):
             HitMatcherCfg(early_fail_s=value)
-    score = Score(ScoreCfg(), N, NAMES, DT, "cpu")
+    score = Score(ScoreCfg(), N, NAMES, POS, HAND_POS, DT, "cpu")
     for dt in (0.0, -0.001, float("nan")):
         with pytest.raises(ValueError):
             HitMatcher(HitMatcherCfg(), score, DRUM_OF_ZONE, 8, dt)
@@ -297,8 +315,8 @@ def test_slow_contact_is_no_hit():
     run = Run([(1000, 0)]).play({1000: [hit(LEFT, 3, speed=0.2)]}, 1040)
     assert run.totals() == (0, 0, 0)
     # The target stays pending: a real hit after the slow contact still answers it.
-    run = Run([(1000, 0)]).play({990: [hit(LEFT, 0, speed=0.3)], 1020: [hit(RIGHT, 0, speed=1.5)]}, 1200)
-    assert run.totals() == (1, 0, 0) and run.matcher.actual_tick[0, 0, 0] == 1020 and run.matcher.stick[0, 0, 0] == RIGHT
+    run = Run([(1000, 0)]).play({990: [hit(LEFT, 0, speed=0.3)], 1020: [hit(LEFT, 0, speed=1.5)]}, 1200)
+    assert run.totals() == (1, 0, 0) and run.matcher.actual_tick[0, 0, 0] == 1020 and run.matcher.stick[0, 0, 0] == LEFT
     # Exactly the lowest speed counts.
     assert Run([(1000, 0)]).play({1000: [hit(LEFT, 0, speed=0.5)]}, 1200).totals() == (1, 0, 0)
     assert Run([(1000, 0)]).play({1000: [hit(LEFT, 0, speed=0.49)]}, 1200).totals() == (0, 0, 1)

@@ -1,13 +1,20 @@
 """The score: which drum to hit, when, and how hard.
 
-It does not say which hand plays; that is left to the policy. It does not judge hits
-either: the whole score stays in place for the episode, so that what was played can be
-compared with it later.
+It says which hand plays each hit: the last axis of `drum_ids` and of `intensity` is the
+hand, 0 the left and 1 the right. It does not judge hits: the whole score stays in place
+for the episode, so that what was played can be compared with it later.
 
 Per environment a score is a list of hit times in physics ticks since the reset, in
-ascending order. A hit time asks for one drum (slot 0) or two at once (slots 0 and 1, the
-lower drum index first). Drums are indices into the drum names given at construction;
--1 = empty slot.
+ascending order. At a hit time one hand plays or both do:
+
+    left hand only    drum_ids [drum, -1]
+    right hand only   drum_ids [-1, drum]
+    both hands        drum_ids [left drum, right drum], whatever their indices
+    unused entry      drum_ids [-1, -1], no time (NO_TICK)
+
+Drums are indices into the drum names given at construction. The intensity of a hand that
+does not play is 0. The hands are chosen by whoever makes the score (the generators, or
+the caller of `set`); they are stored and handed on as given.
 
 For now scores are random sequences (ScoreCfg).
 """
@@ -16,7 +23,7 @@ import math
 
 import torch
 
-from drum_robot.tasks import score_patterns, score_random
+from drum_robot.tasks import score_hands, score_patterns, score_random
 from drum_robot.tasks.score_cfg import GRID_STEPS, KINDS, ScoreCfg
 
 NO_TICK = torch.iinfo(torch.int64).max  # hit time of an unused entry
@@ -24,7 +31,11 @@ NO_TICK = torch.iinfo(torch.int64).max  # hit time of an unused entry
 
 
 class Score:
-    def __init__(self, cfg: ScoreCfg, num_envs: int, drum_names: list[str], physics_dt: float, device):
+    def __init__(self, cfg: ScoreCfg, num_envs: int, drum_names: list[str], drum_pos: torch.Tensor, hand_pos: torch.Tensor,
+                 physics_dt: float, device):
+        """drum_pos: (D, 3) centres of the drums. hand_pos: (2, 3) the stick tips, left and
+        right, at the start of an episode, in the same frame. The generators use them to
+        give the hits to the hands."""
         if not math.isfinite(physics_dt) or physics_dt <= 0:
             raise ValueError(f"physics_dt = {physics_dt!r}: expected a time step above 0")
         if num_envs < 1:
@@ -58,6 +69,10 @@ class Score:
         for a, b in cfg.excluded_pairs:
             i, j = drum_names.index(a), drum_names.index(b)
             self.pair_allowed[i, j] = self.pair_allowed[j, i] = 0.0
+        # Which hands can play which drum; two drums at once need a hand each.
+        self.hand_pos = hand_pos.to(device)
+        self.hands = score_hands.tables(drum_names, cfg.drum_hands, drum_pos.to(device), self.hand_pos)
+        self.pair_allowed *= self.hands["pair"]
 
         self.lead_ticks = round(cfg.lead_in_s / physics_dt)
         self.interval_ticks = (round(cfg.interval_s[0] / physics_dt), round(cfg.interval_s[1] / physics_dt))
@@ -72,7 +87,7 @@ class Score:
                 raise ValueError(f"ScoreCfg.max_hits = {cfg.max_hits}: the patterns need {GRID_STEPS} hit times")
             if step_ticks < 1:
                 raise ValueError(f"ScoreCfg.bpm_range = {cfg.bpm_range!r}: a step of the grid is shorter than a physics step")
-            self.pattern_tables = score_patterns.tables(cfg, drum_names, self.allowed, self.pair_allowed)
+            self.pattern_tables = score_patterns.tables(cfg, drum_names, self.allowed, self.pair_allowed, self.hands)
         # Shortest time between two hit times of any score `generate` can make.
         self.min_interval_ticks = min(([self.interval_ticks[0]] if self.random_in_use else [])
                                       + ([step_ticks] if self.patterns_in_use else []))
@@ -91,13 +106,14 @@ class Score:
         """Give the given environments a new score, each of a kind drawn by ScoreCfg.kind_weights."""
         n, g = len(env_ids), self.generator
         if self.random_in_use:
-            random = score_random.generate(self.cfg, n, g, self.allowed, self.pair_allowed, self.lead_ticks, self.interval_ticks)
+            random = score_random.generate(self.cfg, n, g, self.allowed, self.pair_allowed, self.hands,
+                                           self.lead_ticks, self.interval_ticks)
         if not self.patterns_in_use:
             self._store(env_ids, *random[:3], KINDS.index("random"), random[3])
             return
         kind = torch.multinomial(self.kind_weights, n, replacement=True, generator=g)  # (n,)
         ticks, drum, intensity, lengths = score_patterns.generate(
-            self.cfg, kind, g, self.pattern_tables, self.allowed, self.lead_ticks, self.physics_dt)
+            self.cfg, kind, g, self.pattern_tables, self.allowed, self.hands, self.lead_ticks, self.physics_dt)
         if self.random_in_use:
             # Both were made for every environment; each takes the one of its kind.
             is_random = kind == KINDS.index("random")
@@ -111,9 +127,10 @@ class Score:
     def set(self, env_ids: torch.Tensor, hit_ticks: torch.Tensor, drum_ids: torch.Tensor, intensity: torch.Tensor):
         """Give the given environments this score.
 
-        hit_ticks: (n, K) at least 0 and strictly ascending. drum_ids: (n, K, 2), -1 = empty
-        slot; at least one drum per hit time. intensity: (n, K, 2) from 0 to 1, 0 in an empty
-        slot. 1 <= K <= ScoreCfg.max_hits. Checked here, as the score comes from outside;
+        hit_ticks: (n, K) at least 0 and strictly ascending. drum_ids: (n, K, 2), the drum of
+        the left and of the right hand, -1 = the hand does not play; at least one hand per
+        hit time. intensity: (n, K, 2) from 0 to 1, 0 for a hand that does not play.
+        1 <= K <= ScoreCfg.max_hits. Checked here, as the score comes from outside;
         `generate` builds its own and does not check.
         """
         n = len(env_ids)
@@ -136,12 +153,12 @@ class Score:
         if not intensity.isfinite().all() or (intensity < 0).any() or (intensity > 1).any():
             raise ValueError("intensity has to be from 0 to 1")
         if (intensity[drum_ids < 0] != 0).any():
-            raise ValueError("the intensity of an empty slot has to be 0")
+            raise ValueError("the intensity of a hand that does not play has to be 0")
         self._store(env_ids, hit_ticks, drum_ids, intensity, KINDS.index("given"))
 
     def _store(self, env_ids, ticks, drum, intensity, kind, lengths=None):
-        """Write scores into the buffers. ticks: (n, K), drum and intensity: (n, K, 2),
-        K <= max_hits. kind: an index of KINDS, or (n,) of them. lengths: (n,) hit times each environment uses, counted from the
+        """Write scores into the buffers. ticks: (n, K), drum and intensity: (n, K, 2) per
+        hand, kept in that order, K <= max_hits. kind: an index of KINDS, or (n,) of them. lengths: (n,) hit times each environment uses, counted from the
         first, at least 1; None = all K. What lies beyond is ignored and becomes padding:
         no time (NO_TICK), no drum (-1), intensity 0."""
         n, hits = ticks.shape
@@ -149,14 +166,12 @@ class Score:
             lengths = torch.full((n,), hits, dtype=torch.int64, device=ticks.device)
         used = torch.arange(hits, device=ticks.device) < lengths[:, None]  # (n, K)
         drum = torch.where(used[:, :, None], drum, -1)
-        # Slot order: lower drum index first, empty slots last; the intensities follow.
-        order = torch.where(drum < 0, NO_TICK, drum).argsort(dim=-1)
         self.hit_ticks[env_ids] = NO_TICK
         self.drum_ids[env_ids] = -1
         self.intensity[env_ids] = 0.0
         self.hit_ticks[env_ids, :hits] = torch.where(used, ticks, NO_TICK)
-        self.drum_ids[env_ids, :hits] = drum.gather(-1, order)
-        self.intensity[env_ids, :hits] = (intensity * (drum >= 0)).gather(-1, order)
+        self.drum_ids[env_ids, :hits] = drum
+        self.intensity[env_ids, :hits] = intensity * (drum >= 0)
         self.score_length[env_ids] = lengths
         self.end_tick[env_ids] = ticks.gather(1, lengths[:, None] - 1).squeeze(1) + self.tail_ticks
         self.kind[env_ids] = kind
@@ -166,8 +181,10 @@ class Score:
     def future(self, tick: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """The next hit times at or after `tick` (N,), physics ticks since the reset.
 
-        Returns goal_drum (N, W, 2, D) one-hot, time_to_hit (N, W) [s] and target_intensity
-        (N, W, 2), nearest hit time first; all zero where the score has no hit time left.
+        Returns goal_drum (N, W, 2, D), per hit time and hand (0 left, 1 right) the one-hot
+        of the hand's drum, zeros if the hand does not play; time_to_hit (N, W) [s]; and
+        target_intensity (N, W, 2) per hit time and hand. Nearest hit time first; all zero
+        where the score has no hit time left.
         The window moves with time, whether or not the hits were played. The tensors are
         reused: the next call overwrites them.
         """

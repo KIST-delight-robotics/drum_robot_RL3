@@ -48,6 +48,9 @@ def test_size_and_layout():
     assert obs.shape == (N, 394)
     assert obs[0, observation.slices["drum_pos"]].tolist() == list(range(24))
     assert obs[0, observation.slices["drum_normal"]].tolist() == [-float(i) for i in range(24)]
+    starts = {name: s.start for name, s in observation.slices.items()}
+    assert starts == {"joint_pos": 0, "joint_vel": 90, "action": 180, "drum_pos": 270, "drum_normal": 294,
+                      "goal_drum": 318, "time_to_hit": 382, "intensity": 386}
 
 
 def test_joint_state_is_normalized_and_ordered():
@@ -96,3 +99,51 @@ def test_goal_is_passed_through():
     assert torch.equal(obs[0, s["time_to_hit"]], time[0])  # seconds, not cut
     assert torch.equal(obs[0, s["intensity"]], intensity[0].reshape(-1))
     assert not obs[1, s["goal_drum"]].any() and not obs[1, s["time_to_hit"]].any() and not obs[1, s["intensity"]].any()
+
+
+LEFT, RIGHT = 0, 1  # slot of goal_drum and of intensity
+
+
+def hands(goal, intensity):
+    """What the observation of environment 0 says for the next hit time: per hand the drum
+    (None: no hit) and the intensity."""
+    observation, _ = make()
+    obs = observation.get(goal, torch.zeros(N, 4), intensity)
+    assert obs.shape == (N, 394)
+    drums = obs[0, observation.slices["goal_drum"]].reshape(4, 2, DRUMS)[0]
+    hard = obs[0, observation.slices["intensity"]].reshape(4, 2)[0]
+    return [(int(drums[h].argmax()) if drums[h].any() else None, round(hard[h].item(), 3)) for h in (LEFT, RIGHT)]
+
+
+def test_hit_of_the_left_hand_only():
+    goal, _, intensity = no_goal()
+    goal[0, 0, LEFT, 3], intensity[0, 0, LEFT] = 1.0, 0.4
+    assert hands(goal, intensity) == [(3, 0.4), (None, 0.0)]
+
+
+def test_hit_of_the_right_hand_only():
+    goal, _, intensity = no_goal()
+    goal[0, 0, RIGHT, 3], intensity[0, 0, RIGHT] = 1.0, 0.4
+    assert hands(goal, intensity) == [(None, 0.0), (3, 0.4)]  # slot 0 stays empty
+
+
+def test_both_hands_at_once_keep_their_slots():
+    goal, _, intensity = no_goal()
+    goal[0, 0, LEFT, 1] = goal[0, 0, RIGHT, 6] = 1.0
+    intensity[0, 0] = torch.tensor([0.3, 0.9])
+    assert hands(goal, intensity) == [(1, 0.3), (6, 0.9)]
+    goal, _, intensity = no_goal()  # the left hand has the higher drum index: not reordered
+    goal[0, 0, LEFT, 6] = goal[0, 0, RIGHT, 1] = 1.0
+    intensity[0, 0] = torch.tensor([0.3, 0.9])
+    assert hands(goal, intensity) == [(6, 0.3), (1, 0.9)]
+
+
+def test_hit_times_that_do_not_exist_are_zero():
+    observation, _ = make()
+    s = observation.slices
+    goal, time, intensity = no_goal()
+    goal[0, 0, RIGHT, 2], time[0, 0], intensity[0, 0, RIGHT] = 1.0, 0.25, 0.5  # one hit left in the score
+    obs = observation.get(goal, time, intensity)
+    assert not obs[0, s["goal_drum"]].reshape(4, 2, DRUMS)[1:].any()
+    assert not obs[0, s["time_to_hit"]][1:].any() and not obs[0, s["intensity"]].reshape(4, 2)[1:].any()
+    assert obs[0, s["time_to_hit"]][0] == 0.25

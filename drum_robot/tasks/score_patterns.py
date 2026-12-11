@@ -7,18 +7,22 @@ add a line to a table; it is then drawn like the others.
 tensors as `score_random.generate`; it does not touch the buffers of `Score`.
 
 Kinds of score (ScoreCfg.kind_weights):
-    repeat        one drum on every step, or on every other one (quarter notes)
-    rudiment      two drums in the order of a rudiment, on every step or every other one
-    groove        hi-hat or ride keeping time, with the snare
-    groove_fill   three bars of a groove, then one bar of a fill
+    repeat        one drum on every step, or on every other one (quarter notes); the hands
+                  take turns
+    rudiment      one drum that both hands can play, the hands in the order of a rudiment,
+                  on every step or every other one
+    groove        hi-hat or ride keeping time with the right hand, the snare with the left
+    groove_fill   three bars of a groove, then one bar of a fill, the hands taking turns
     syncopation   one bar of hits and rests off the beat, drawn anew for every score, on
-                  one drum or two
+                  one drum or two; the hands by score_hands.sequential
 
-A and B below are drums, not hands: which hand plays is left to the policy.
+Every hit is given to a hand here. A drum that one hand only can play (ScoreCfg.drum_hands)
+goes to that hand, whatever the pattern says.
 """
 
 import torch
 
+from drum_robot.tasks import score_hands
 from drum_robot.tasks.score_cfg import GRID_STEPS, KINDS, STEPS_PER_BAR, ScoreCfg
 
 # One bar each: x = hit, - = rest. T: the drum that keeps time. S: the snare.
@@ -30,11 +34,12 @@ GROOVES = {
 TIMEKEEPERS = ["hihat", "ride"]
 BACKBEAT = "snare"
 
-# The order of two drums, drawn for every score. Repeated to fill the score.
+# The order of the hands, drawn for every score and mirrored for half of them. Repeated to
+# fill the score. A repeat takes "single".
 RUDIMENTS = {
-    "single": "ABABABAB",
-    "double": "AABBAABB",
-    "paradiddle": "ABAABABB",
+    "single": "LRLRLRLR",
+    "double": "LLRRLLRR",
+    "paradiddle": "LRLLRLRR",
 }
 
 # One bar that replaces the last bar of a groove. None = rest.
@@ -45,12 +50,12 @@ FILLS = {
 }
 
 
-def tables(cfg: ScoreCfg, drum_names: list[str], allowed: torch.Tensor, pair_allowed: torch.Tensor) -> dict:
+def tables(cfg: ScoreCfg, drum_names: list[str], allowed: torch.Tensor, pair_allowed: torch.Tensor, hands: dict) -> dict:
     """The patterns above as tensors, built once. Checks them against the drums that exist
     and may be used, for the kinds that are switched on.
 
     allowed: (A,) drums to draw from. pair_allowed: (D, D), 1 where two drums may be asked
-    for at once.
+    for at once. hands: score_hands.tables.
     """
     device = allowed.device
     in_use = {kind for kind, weight in cfg.kind_weights.items() if weight > 0}
@@ -77,30 +82,39 @@ def tables(cfg: ScoreCfg, drum_names: list[str], allowed: torch.Tensor, pair_all
         for name, index in zip(TIMEKEEPERS, timekeepers):
             if pair_allowed[index, snare] == 0:
                 raise ValueError(f"The grooves ask for {name!r} and {BACKBEAT!r} at once, which is excluded")
-    if "rudiment" in in_use and len(allowed) < 2:
-        raise ValueError("The score kind 'rudiment' needs at least two drums to use")
+    if in_use & set(grooves):
+        for name, index in zip(TIMEKEEPERS, timekeepers):
+            if not hands["ok"][index, 1]:
+                raise ValueError(f"The grooves play {name!r} with the right hand, which ScoreCfg.drum_hands does not allow")
+        if not hands["ok"][snare, 0]:
+            raise ValueError(f"The grooves play {BACKBEAT!r} with the left hand, which ScoreCfg.drum_hands does not allow")
+    two_handed = allowed[hands["ok"][allowed].all(dim=1)]
+    if len(two_handed) == 0:
+        if "rudiment" in in_use:
+            raise ValueError("The score kind 'rudiment' needs a drum to use that both hands can play")
+        two_handed = allowed[:1]  # never read
     return {
         "groove_keeper": keeper,  # (grooves, 8) bool
         "groove_backbeat": backbeat,  # (grooves, 8) bool
         "timekeeper": torch.tensor(timekeepers, device=device),  # (timekeepers,) drum
         "backbeat": snare,
-        # Row 0: one drum throughout (repeat). Then the rudiments: True = drum B.
-        "rudiment": torch.tensor([[False] * STEPS_PER_BAR] + [[c == "B" for c in order] for order in RUDIMENTS.values()], device=device),
+        "rudiment": torch.tensor([[c == "R" for c in order] for order in RUDIMENTS.values()], device=device),  # True = right hand
+        "two_handed": two_handed,  # (B,) drums to use that both hands can play
         "fill": torch.tensor([[-1 if name is None else drum(name, ("groove_fill",)) for name in bar] for bar in FILLS.values()],
                              device=device),  # (fills, 8) drum, -1 = rest
     }
 
 
 def generate(cfg: ScoreCfg, kind: torch.Tensor, generator: torch.Generator, tables: dict, allowed: torch.Tensor,
-             lead_ticks: int, physics_dt: float) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+             hands: dict, lead_ticks: int, physics_dt: float) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """One score per entry of kind (n,), an index of KINDS. An entry that is not one of the
     kinds of this file gets some score, for the caller to replace.
 
     Step k of the grid is at lead_ticks + round(k * 30 / BPM / physics_dt): every step is
     rounded by itself, so the beat does not drift.
 
-    Returns hit_ticks (n, K) int64, drum_ids (n, K, 2) int64 with -1 for an empty slot,
-    intensity (n, K, 2) with 0 in an empty slot, and lengths (n,) int64: the hit times each
+    Returns hit_ticks (n, K) int64, drum_ids (n, K, 2) int64 per hand (0 left, 1 right) with -1 for a hand that does not play,
+    intensity (n, K, 2) with 0 for such a hand, and lengths (n,) int64: the hit times each
     score uses, counted from the first. K = GRID_STEPS; what lies beyond the length of a
     score is to be ignored.
     """
@@ -125,22 +139,28 @@ def generate(cfg: ScoreCfg, kind: torch.Tensor, generator: torch.Generator, tabl
     a = allowed[first][:, None]  # (n, 1)
     b = allowed[(first + 1 + draw(max(len(allowed) - 1, 1))) % len(allowed)][:, None]
 
-    # Repeat and rudiment: on every step, or on every other one.
+    # Repeat and rudiment: on every step, or on every other one. A repeat is on any drum,
+    # the hands taking turns; a rudiment on a drum that both hands can play.
     stride = torch.where(chance() < cfg.quarter_note_probability, 2, 1)[:, None]  # (n, 1)
-    order = torch.where(is_kind("rudiment")[:, 0], 1 + draw(len(RUDIMENTS)), 0)  # row of tables["rudiment"]
-    plays_b = tables["rudiment"][order].gather(1, (steps // stride) % STEPS_PER_BAR)  # (n, G)
-    drum1 = torch.where(steps % stride == 0, torch.where(plays_b, b, a), -1)
-    drum2 = torch.full_like(drum1, -1)
+    rudiment = is_kind("rudiment")
+    order = torch.where(rudiment[:, 0], draw(len(RUDIMENTS)), list(RUDIMENTS).index("single"))  # row of tables["rudiment"]
+    mirrored = chance()[:, None] < 0.5  # the other hand starts
+    sticking = tables["rudiment"][order].gather(1, (steps // stride) % STEPS_PER_BAR) ^ mirrored  # (n, G) True = right
+    one = torch.where(rudiment, tables["two_handed"][draw(len(tables["two_handed"]))][:, None], a)
+    left, right = score_hands.one_hand(torch.where(steps % stride == 0, one, -1), sticking, hands)
 
-    # Groove: a bar repeated. The last bar of a groove_fill is a fill.
+    # Groove: a bar repeated, the time keeper with the right hand and the snare with the
+    # left. The last bar of a groove_fill is a fill, the hands taking turns.
     variant = draw(len(GROOVES))
     keeper = tables["timekeeper"][draw(len(TIMEKEEPERS))][:, None]
     groove = is_kind("groove", "groove_fill")
-    drum1 = torch.where(groove, torch.where(tables["groove_keeper"][variant][:, place], keeper, -1), drum1)
-    drum2 = torch.where(groove, torch.where(tables["groove_backbeat"][variant][:, place], tables["backbeat"], -1), drum2)
+    left = torch.where(groove, torch.where(tables["groove_backbeat"][variant][:, place], tables["backbeat"], -1), left)
+    right = torch.where(groove, torch.where(tables["groove_keeper"][variant][:, place], keeper, -1), right)
     fill = is_kind("groove_fill") & (steps >= GRID_STEPS - STEPS_PER_BAR)  # (n, G)
-    drum1 = torch.where(fill, tables["fill"][draw(len(FILLS))][:, place], drum1)
-    drum2 = torch.where(fill, -1, drum2)
+    fill_drum = tables["fill"][draw(len(FILLS))][:, place]  # (n, G)
+    turn = (fill_drum >= 0).cumsum(dim=1) + draw(2)[:, None]  # counts the hits; the first hand is drawn
+    fill_left, fill_right = score_hands.one_hand(fill_drum, turn % 2 == 1, hands)
+    left, right = torch.where(fill, fill_left, left), torch.where(fill, fill_right, right)
 
     # Syncopation: a bar of hits and rests with at least one hit off the beat and at least
     # one rest on it, repeated. With two drums, one takes the beats and the other the rest.
@@ -149,13 +169,15 @@ def generate(cfg: ScoreCfg, kind: torch.Tensor, generator: torch.Generator, tabl
     bar[rows, 2 * draw(STEPS_PER_BAR // 2)] = False
     two_drums = chance()[:, None] < 0.5
     syncopation = is_kind("syncopation")
-    drum1 = torch.where(syncopation, torch.where(bar[:, place], torch.where(two_drums & (place % 2 == 1), b, a), -1), drum1)
-    drum2 = torch.where(syncopation, -1, drum2)
+    if syncopation.any():
+        drum = torch.where(bar[:, place], torch.where(two_drums & (place % 2 == 1), b, a), -1)  # (n, G)
+        sync_left, sync_right = score_hands.sequential(ticks, drum, torch.full_like(drum, -1), hands)
+        left, right = torch.where(syncopation, sync_left, left), torch.where(syncopation, sync_right, right)
 
     # Leave out the steps without a hit: the hit times of a score follow each other.
-    occupied = (drum1 >= 0) | (drum2 >= 0)
+    occupied = (left >= 0) | (right >= 0)
     order = torch.argsort((~occupied).to(torch.uint8), dim=1, stable=True)  # the steps with a hit first, in time
-    drum = torch.stack([drum1, drum2], dim=-1).gather(1, order[:, :, None].expand(-1, -1, 2))
+    drum = torch.stack([left, right], dim=-1).gather(1, order[:, :, None].expand(-1, -1, 2))
     low, high = cfg.intensity_range
     intensity = (low + (high - low) * chance(GRID_STEPS, 2)) * (drum >= 0)
     return ticks.gather(1, order), drum, intensity, occupied.sum(dim=1)

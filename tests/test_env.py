@@ -173,9 +173,18 @@ def test_observation_shows_the_score(env):
     env.reset()
     s = env.observation.slices
     assert int(env.score.score_length.min()) == env.cfg.score.num_hits
-    first = env.score.drum_ids[:, 0, 0]  # first drum of every environment
+    first = env.score.drum_ids[:, 0]  # (N, 2) the drum of each hand at the first hit time, -1 = none
     goal = env.obs[:, s["goal_drum"]].reshape(NUM_ENVS, 4, 2, 8)
-    assert torch.equal(goal[:, 0, 0].argmax(dim=-1), first) and (goal.sum(dim=-1)[:, :, 0] == 1).all()
+    assert torch.equal(goal[:, 0].sum(dim=-1), (first >= 0).float())
+    assert torch.equal(goal[:, 0].argmax(dim=-1)[first >= 0], first[first >= 0]) and (goal.sum(dim=(2, 3)) >= 1).all()
+    # The score was given the tips of the start pose, for its hand rules.
+    tips = stick_state.tip_position(env.robot, env.tip_ids)[0] - env.scene.env_origins[0]
+    assert torch.allclose(env.score.hand_pos, tips, atol=1e-3) and tips[0, 0] < tips[1, 0]  # the left tip at the lower x
+    # The drums in the same frame as the tips: the distances of the hand rules are the real ones.
+    drums = env.detector.drum_pos[0] - env.scene.env_origins[0]
+    assert torch.allclose(env.score.hands["start_distance"], torch.cdist(tips, drums), atol=1e-3)
+    assert torch.allclose(env.score.hands["distance"], torch.cdist(drums, drums), atol=1e-6)
+    assert torch.equal(env.score.hands["x"], drums[:, 0])
     assert torch.allclose(env.obs[:, s["time_to_hit"]][:, 0], torch.full((NUM_ENVS,), 0.5, device=env.device))
     env.step(zero(env))
     assert torch.allclose(env.obs[:, s["time_to_hit"]][:, 0], torch.full((NUM_ENVS,), 0.49, device=env.device))
@@ -269,6 +278,8 @@ def test_score_settings(env):
     assert env.cfg.score.kind_weights == {"repeat": 1.0}
     expected = 500 + 600 * torch.arange(16, device=env.device)  # 16 hits 0.6 s apart from 0.5 s on
     assert (score.hit_ticks[:, :16] == expected).all() and (score.score_length == 16).all() and (score.end_tick == 10000).all()
-    assert (score.drum_ids[:, :16, 0] == score.drum_ids[:, :1, 0]).all() and (score.drum_ids[..., 1] == -1).all()
-    assert (score.intensity[:, :16, 0] == 0.5).all()
+    drums = score.drum_ids[:, :16]  # (N, 16, 2) per hand
+    drum = drums.amax(dim=-1)
+    assert ((drums >= 0).sum(dim=-1) == 1).all() and (drum == drum[:, :1]).all()  # one drum per score, one hand per hit
+    assert ((score.intensity[:, :16] == 0.5) == (drums >= 0)).all()
 

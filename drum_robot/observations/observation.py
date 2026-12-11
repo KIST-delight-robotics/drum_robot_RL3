@@ -5,15 +5,20 @@
     action        10 x 9   action, as the policy gave it
     drum_pos       8 x 3   centre of each playing surface in the robot frame [m]
     drum_normal    8 x 3   normal of each playing surface in the robot frame
-    goal_drum  4 x 2 x 8   for each of the next hit times and each of its two target slots:
-                           one-hot of the drum to hit, all zeros if the slot is empty. One
-                           drum uses slot 0; two drums at once use both, the lower drum
-                           index first. A slot is not a hand.
-    time_to_hit        4   time to each of the next hit times [s]
-    intensity      4 x 2   how hard to hit, per slot
+    goal_drum  4 x 2 x 8   for each of the next hit times and each hand: one-hot of the
+                           drum that hand is to hit, all zeros if it has no hit then
+    time_to_hit        4   time to each of the next hit times [s], the same for both hands
+    intensity      4 x 2   how hard that hand is to hit, 0 if it has no hit then
 
-The last three are given by the caller, which knows the score; this file does not. A hit
-time that does not exist (the score has ended) is all zeros in the three of them.
+A slot of goal_drum and of intensity is a hand: slot 0 the left hand, slot 1 the right.
+One hit by the right hand fills slot 1 only; two drums at once fill the slot of the hand
+each drum is given to, whatever their drum indices. The next hit times are those of the
+whole score, not of each hand: at a hit time one of the two slots can be empty. There is no
+separate hand index or mask.
+
+The last three are given by the caller, which knows the score and gives each hit to a hand;
+this file does neither. A hit time that does not exist (the score has ended) is all zeros
+in the three of them.
 
 The three histories hold the last 10 policy steps, oldest first. A frame is the joint state
 at the end of a policy step with the action of that step, which is the previous action when
@@ -87,9 +92,11 @@ class Observation:
         self.action.push(actions)
 
     def get(self, goal_drum: torch.Tensor, time_to_hit: torch.Tensor, intensity: torch.Tensor) -> torch.Tensor:
-        """Observation (N, size). goal_drum: (N, hits, 2, M) one-hot. time_to_hit: (N, hits)
-        [s]. intensity: (N, hits, 2). The returned tensor is reused: the next call
-        overwrites it."""
+        """Observation (N, size). goal_drum: (N, hits, 2, M), per hit time and hand (0 left,
+        1 right) the one-hot of the hand's drum, zeros if the hand has no hit. time_to_hit:
+        (N, hits) [s]. intensity: (N, hits, 2), per hit time and hand, 0 if the hand has no
+        hit. They are written as given: the hands are assigned by the caller. The returned
+        tensor is reused: the next call overwrites it."""
         obs, s = self.obs, self.slices
         obs[:, s["joint_pos"]] = self.joint_pos.flat()
         obs[:, s["joint_vel"]] = self.joint_vel.flat()
