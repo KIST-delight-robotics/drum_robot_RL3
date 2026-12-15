@@ -20,7 +20,7 @@ from drum_robot.tasks.score.score_cfg import ScoreCfg
 
 # A repeat of 16 hits at intensity 0.5, at every tempo and note value, with the rests.
 # What drummers do not play is left out (common/natural.py).
-_REPEAT = dict(kind_weights={"repeat": 1.0}, bpm_values=TEMPI, note_values=NOTES, num_hits=16, intensity_range=(0.5, 0.5),
+_REPEAT = dict(kind_weights={"repeat": 1.0}, bpm_values=TEMPI, note_values=NOTES, num_hits=16, intensity_range=(0.5, 1.0),
                lead_in_s=LEAD_IN_S, reveal_s=REVEAL_S, tail_s=TAIL_S, natural=True)
 
 STAGES = {
