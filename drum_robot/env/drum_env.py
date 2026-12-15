@@ -10,6 +10,7 @@ One policy step:
     -> reset of the environments that ended, each with a new score -> observation.
 """
 
+import functools
 import math
 
 import torch
@@ -19,6 +20,7 @@ from isaaclab.sim import SimulationContext
 
 from drum_robot.env.env_cfg import DrumEnvCfg
 from drum_robot.instruments.drum_cfg import DRUMS
+from drum_robot.env.step_graph import StepGraph
 from drum_robot.observations.observation import Observation
 from drum_robot.rewards.reward import Reward
 from drum_robot.rewards.waist import waist_modes
@@ -50,8 +52,9 @@ class DrumEnv:
     def __init__(self, cfg: DrumEnvCfg):
         self.cfg = cfg
         decimation = cfg.decimation
-        # The contact sensors keep the forces of every physics step of a policy step.
-        sensors = {f"{part}_contact": getattr(cfg.scene, f"{part}_contact").replace(history_length=decimation)
+        # The contact sensors are read through `StickReader`, at every physics step: without a
+        # history Isaac Lab's own update of them does nothing, and reads only when asked for `data`.
+        sensors = {f"{part}_contact": getattr(cfg.scene, f"{part}_contact").replace(history_length=0)
                    for part in STICK_PARTS}
         self.sim = SimulationContext(cfg.sim)
         self.scene = InteractiveScene(cfg.scene.replace(num_envs=cfg.num_envs, **sensors))
@@ -111,6 +114,10 @@ class DrumEnv:
         self.events["tip_resting"] = torch.zeros(decimation, self.num_envs, 2, dtype=torch.bool, device=self.device)
         self.events["body_resting"] = torch.zeros_like(self.events["tip_resting"])
         self.all_envs = torch.arange(self.num_envs, device=self.device)
+        # The sticks as the simulator has them, and the forces of every physics step of the
+        # last policy step (`contact_force_history`).
+        self.sticks = stick_state.StickReader(self.robot, self.scene, self.tip_ids, self.wrist_ids, self.elbow_ids, self.physics_dt)
+        self.force_history = torch.zeros(decimation, *self.sticks.forces.shape, device=self.device)
 
         # What the policy sees. The drums in the robot frame: origin at the waist joint of
         # the environment.
@@ -143,6 +150,11 @@ class DrumEnv:
                              "the time windows of two targets would overlap")
         self.num_obs = self.observation.size
         self.obs = self.observation.obs  # (N, num_obs), refreshed by step and reset
+
+        # One recording per physics step of the policy step: each writes its own row of `events`.
+        state = {"detector": self.detector, "matcher": self.matcher, "score": self.score, "sticks": self.sticks, "events": self.events}
+        self._after_physics = [StepGraph(functools.partial(self._detect, k), state, torch.device(self.device), cfg.cuda_graph)
+                               for k in range(decimation)]
 
         self.last_actions = torch.zeros_like(self.actions)  # the action before `actions`
         self.reward = Reward(cfg.reward, self.score, self.matcher, self.detector.drum_pos, self.detector.drum_normal,
@@ -188,15 +200,9 @@ class DrumEnv:
             self.scene.write_data_to_sim()
             self.sim.step(render=False)
             self.scene.update(self.physics_dt)
-            hits = self.detector.step(
-                stick_state.contact_forces(self.scene),
-                stick_state.tip_position(self.robot, self.tip_ids),
-                stick_state.tip_velocity(self.robot, self.tip_ids),
-                *stick_state.wrist_swing(self.robot, self.tip_ids, self.wrist_ids, self.elbow_ids),
-            )
-            self.matcher.step(hits.physics_step, hits.hit, hits.speed, hits.distance, hits.swing_speed, hits.angle)
-            for name, field in EVENT_FIELDS.items():
-                self.events[name][k] = getattr(hits, field)
+            self.sticks.read()
+            self.force_history[k] = self.sticks.forces
+            self._after_physics[k]()
         if self.sim.has_gui():
             self.sim.render()
 
@@ -238,6 +244,15 @@ class DrumEnv:
             self.observation.get(self.score.goal_drum, self.score.time_to_hit, self.score.target_intensity)
         return terminated, truncated
 
+    def _detect(self, k: int):
+        """What the sticks did in physics step k of the policy step, from what `sticks` read:
+        the hit detector, the hit matcher, and `events`. Recorded as a CUDA graph (step_graph.py)."""
+        sticks = self.sticks
+        hits = self.detector.step(sticks.contact_forces(), sticks.tip_position(), sticks.tip_velocity(), *sticks.wrist_swing())
+        self.matcher.step(hits.physics_step, hits.hit, hits.speed, hits.distance, hits.swing_speed, hits.angle)
+        for name, field in EVENT_FIELDS.items():
+            self.events[name][k] = getattr(hits, field)
+
     def reset(self, env_ids: torch.Tensor | None = None):
         """Put the given environments (all if None) back at the start pose, at rest.
 
@@ -253,6 +268,7 @@ class DrumEnv:
         self.robot.set_joint_position_target(position, env_ids=env_ids)
         self.scene.reset(env_ids)  # motors and contact sensors
         self.detector.reset(env_ids)
+        self.force_history[:, env_ids] = 0.0
         self.actions[env_ids] = 0.0
         self.last_actions[env_ids] = 0.0
         self.waist_command[env_ids] = 0.0
@@ -288,11 +304,10 @@ class DrumEnv:
 
     def contact_force_history(self) -> torch.Tensor:
         """Forces of every physics step of the last policy step, oldest first:
-        (D, N, stick parts, sensor colliders, 3). The sensors keep the history; this call
-        builds a new tensor from it. Zero for environments reset since: read it before the reset.
+        (D, N, stick parts, sensor colliders, 3); the next step overwrites it. Zero for
+        environments reset since: read it before the reset.
         `stick_state.contact_forces` turns one step of it into zones."""
-        history = torch.stack([self.scene[f"{part}_contact"].data.force_matrix_w_history[:, :, 0] for part in STICK_PARTS], dim=2)
-        return history.flip(1).transpose(0, 1)
+        return self.force_history
 
     def metrics(self, clear: bool = True) -> dict[str, float]:
         """Results of the episodes that ended since the last call that cleared them. Ratios

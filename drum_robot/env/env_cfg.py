@@ -52,6 +52,10 @@ class DrumEnvCfg:
     # waist entry is not used. A first value, not tuned.
     waist_follow: bool = False
     waist_follow_rate: float = 3.0  # [rad/s]
+    # What follows each physics step (stick state, hit detector, hit matcher) is recorded as
+    # a CUDA graph and replayed (step_graph.py). Same results; off on the CPU. Turn it off to
+    # step through that code or to change it while it runs.
+    cuda_graph: bool = True
 
     observation: ObservationCfg = ObservationCfg()
     # What to play. Set for the first training: every kind of score with the same share, the

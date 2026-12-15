@@ -5,6 +5,7 @@ All functions work on every environment at once.
 
 import torch
 
+import isaaclab.utils.math as math_utils
 from isaaclab.assets import Articulation
 from isaaclab.scene import InteractiveScene
 
@@ -73,3 +74,62 @@ def contact_forces(scene: InteractiveScene) -> torch.Tensor:
 
 _SENSOR_NAMES = [f"{part}_contact" for part in STICK_PARTS]
 _zone_of_filter = {}
+
+
+class StickReader:
+    """The same values as the functions above, for an environment that steps.
+
+    `read` copies what the simulator gives into tensors that stay where they are, and the
+    methods compute from those only: they can be recorded as a CUDA graph. Nothing here
+    waits for the GPU. The contact forces come straight from the PhysX views of the sensors
+    (Isaac Lab's update of a contact sensor reads back from the GPU for every sensor), and
+    the centres of mass of the tip links, which do not change, are read once (Isaac Lab
+    copies them from the CPU at every step).
+    """
+
+    def __init__(self, robot: Articulation, scene: InteractiveScene, tip_ids: torch.Tensor, wrist_ids: torch.Tensor,
+                 elbow_ids: torch.Tensor, physics_dt: float):
+        """tip_ids, wrist_ids, elbow_ids: (2,) long, `tip_body_ids` and `wrist_body_ids`."""
+        self.robot, self.physics_dt = robot, physics_dt
+        self.views = [scene[name].contact_physx_view for name in _SENSOR_NAMES]
+        device, num_envs = tip_ids.device, scene.num_envs
+        self.links = torch.cat([tip_ids, wrist_ids, elbow_ids])  # rows of the tensors below: tips, wrists, elbows
+        self.tip_ids = tip_ids
+        self.zone_of_filter = torch.tensor(ZONE_OF_FILTER, device=device)
+        self.neg_tip_com = -robot.data.body_com_pos_b[:, tip_ids]  # (N, 2, 3) in the link frame
+        self.num_zones = len(ZONES)
+        # What `read` fills.
+        self.forces = torch.zeros(num_envs, len(self.views), len(ZONE_OF_FILTER), 3, device=device)  # per sensor collider
+        self.link_pos = torch.zeros(num_envs, 6, 3, device=device)
+        self.com_vel = torch.zeros(num_envs, 6, 6, device=device)  # of the centres of mass: linear, angular
+        self.tip_quat = torch.zeros(num_envs, 2, 4, device=device)
+
+    def read(self):
+        """Take the state of the latest physics step from the simulator. After `scene.update`."""
+        for k, view in enumerate(self.views):
+            self.forces[:, k] = view.get_contact_force_matrix(dt=self.physics_dt).view(self.forces.shape[0], -1, 3)
+        data = self.robot.data
+        torch.index_select(data.body_link_pos_w, 1, self.links, out=self.link_pos)
+        torch.index_select(data.body_com_vel_w, 1, self.links, out=self.com_vel)
+        torch.index_select(data.body_link_quat_w, 1, self.tip_ids, out=self.tip_quat)
+
+    def contact_forces(self) -> torch.Tensor:
+        """As `contact_forces`: (num_envs, len(STICK_PARTS), len(ZONES), 3)."""
+        per_zone = torch.zeros(*self.forces.shape[:2], self.num_zones, 3, device=self.forces.device)
+        return per_zone.index_add_(2, self.zone_of_filter, self.forces)
+
+    def tip_position(self) -> torch.Tensor:
+        """As `tip_position`: (num_envs, 2, 3)."""
+        return self.link_pos[:, :2]
+
+    def tip_velocity(self) -> torch.Tensor:
+        """As `tip_velocity`: (num_envs, 2, 3). Isaac Lab's formula for the velocity of a link
+        frame from that of the centre of mass, for the tip links only."""
+        velocity = self.com_vel[:, :2]
+        return velocity[..., :3] + torch.linalg.cross(velocity[..., 3:], math_utils.quat_apply(self.tip_quat, self.neg_tip_com), dim=-1)
+
+    def wrist_swing(self) -> tuple[torch.Tensor, torch.Tensor]:
+        """As `wrist_swing`."""
+        arm = self.link_pos[:, :2] - self.link_pos[:, 2:4]
+        turning = self.com_vel[:, 2:4, 3:] - self.com_vel[:, 4:6, 3:]  # a link turns as its centre of mass does
+        return torch.cross(turning, arm, dim=-1), arm / arm.norm(dim=-1, keepdim=True).clamp(min=1e-6)

@@ -153,12 +153,17 @@ class HitDetector:
         tip_bad_zone = tip_onset & ~self.played
 
         # Time on the drums, kept running when the part slides from one zone to another.
-        self.tip_contact_time = torch.where(tip_touch.any(dim=-1), self.tip_contact_time + self.dt, 0.0)
-        self.body_contact_time = torch.where(body_touch.any(dim=-1), self.body_contact_time + self.dt, 0.0)
+        # The state is written into the tensors it is in (copy_), never put in new ones: the
+        # environment records this step as a CUDA graph, which keeps reading the old ones.
+        self.tip_contact_time.copy_(torch.where(tip_touch.any(dim=-1), self.tip_contact_time + self.dt, 0.0))
+        self.body_contact_time.copy_(torch.where(body_touch.any(dim=-1), self.body_contact_time + self.dt, 0.0))
 
-        self.tip_touched, self.body_touched, self.tip_on_drum = tip_touch, body_touch, tip_on_drum
-        self.tip_vel = tip_vel.clone()
-        self.swing_vel, self.stick_dir = swing_vel.clone(), stick_dir.clone()
+        self.tip_touched.copy_(tip_touch)
+        self.body_touched.copy_(body_touch)
+        self.tip_on_drum.copy_(tip_on_drum)
+        self.tip_vel.copy_(tip_vel)
+        self.swing_vel.copy_(swing_vel)
+        self.stick_dir.copy_(stick_dir)
         self.fresh[:] = False
         self.physics_step += 1
         self.hit_count += hit
