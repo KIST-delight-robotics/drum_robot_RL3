@@ -348,22 +348,23 @@ def test_stick_angle_at_the_start_pose(env):
     assert (angle > 75).all()
 
 
-def test_waist_frame_turns_with_the_waist(env):
+def test_waist_joint_turns_the_trunk_to_the_left(env):
+    """A positive angle of the waist joint is a turn to the left (about +z): the reward's waist modes rely on it."""
     env.reset()
-    pos, front = env.waist_frame()
-    start = pos.clone()
-    ahead = torch.tensor([0.0, 1.0, 0.0], device=env.device).expand(env.num_envs, 3)
-    assert torch.allclose(front, ahead, atol=1e-4)  # not turned: the robot frame's forward
+    waist_body = env.robot.find_bodies("waist")[0][0]
+
+    def yaw():
+        w, x, y, z = env.robot.data.body_link_quat_w[:, waist_body].unbind(dim=-1)
+        return torch.atan2(2 * (w * z + x * y), 1 - 2 * (y * y + z * z))
+
+    start = yaw()
     action = torch.zeros(env.num_envs, env.num_actions, device=env.device)
-    action[:, 0] = 0.6  # the waist
+    action[:, env.waist_action] = 0.6
     for _ in range(40):
         env.step(action)
-    kept = env.episode_step == 40  # the environments whose episode did not end on the way
-    turned = env.robot.data.joint_pos[:, env.robot.find_joints("waist_joint")[0][0]]
-    pos, front = env.waist_frame()
-    assert kept.any() and (turned[kept].abs() > 0.2).all()
-    assert torch.allclose((front * ahead).sum(dim=-1), torch.cos(turned), atol=1e-3) and front[:, 2].abs().max() < 1e-3
-    assert torch.allclose(pos[:, :2], start[:, :2], atol=1e-4)  # a point on the axis: it stays
+    turned = env.robot.data.joint_pos[:, env.waist_joint]
+    assert (turned > 0.2).all()
+    assert torch.allclose(yaw() - start, turned, atol=1e-3)
     assert torch.isfinite(env.reward.terms["waist"]).all() and (env.reward.terms["waist"] <= 0).all()
     env.reset()
 
@@ -388,3 +389,23 @@ def test_detector_keeps_how_the_stick_moved_before_the_contact(env):
     assert hits.speed[0, 0, zone].item() == pytest.approx(2.0) and hits.swing_speed[0, 0, zone].item() == pytest.approx(1.5)
     assert math.degrees(hits.angle[0, 0, zone].item()) == pytest.approx(30.0, abs=1e-3)
     assert hits.swing_speed.sum().item() == pytest.approx(1.5) and hits.angle.count_nonzero() == 1  # nothing where no tip arrived
+
+
+def test_waist_follows_its_mode_by_a_rule(env):
+    """With cfg.waist_follow the waist goes to the angle of the reward's mode, whatever the action asks."""
+    env.cfg.waist_follow = True
+    try:
+        env.reset()
+        action = torch.zeros(env.num_envs, env.num_actions, device=env.device)
+        action[:, env.waist_action] = -1.0  # not used
+        for _ in range(45):  # 0.45 s: before the first hit at 0.5 s, so no episode ends
+            env.step(action)
+        turned = env.robot.data.joint_pos[:, env.waist_joint]
+        assert torch.allclose(env.waist_command, env.reward.waist_goal, atol=1e-4)
+        assert torch.allclose(turned, env.waist_command, atol=0.1)
+        assert set(env.reward.waist_goal.tolist()) <= set(env.reward.waist_angles.tolist())
+        # The angles of the modes, from the drums of the scene [deg]: snare, towards the floor tom, towards the right crash.
+        assert [math.degrees(a) for a in env.reward.waist_angles.tolist()] == pytest.approx([19.10, -8.25, -17.44], abs=0.02)
+    finally:
+        env.cfg.waist_follow = False
+        env.reset()

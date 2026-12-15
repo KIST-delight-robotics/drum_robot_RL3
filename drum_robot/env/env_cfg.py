@@ -47,6 +47,12 @@ class DrumEnvCfg:
     # joint limits. The action itself is not clipped: the joint limits set the range.
     action_scale: float = 1.0  # [rad] per unit of action, every joint
 
+    # True: the waist is not the policy's. It turns to the angle of the reward's waist mode
+    # (Reward.waist_goal), at no more than waist_follow_rate. The action keeps its size; its
+    # waist entry is not used. A first value, not tuned.
+    waist_follow: bool = False
+    waist_follow_rate: float = 3.0  # [rad/s]
+
     observation: ObservationCfg = ObservationCfg()
     # What to play. Set for the first training: every kind of score with the same share, the
     # patterns at 100 BPM (an eighth note 0.3 s), the random scores 0.3 to 0.6 s apart,

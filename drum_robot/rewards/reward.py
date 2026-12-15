@@ -28,7 +28,7 @@ from drum_robot.rewards.reward_cfg import RewardCfg
 from drum_robot.tasks.hit_matcher import HitMatcher
 from drum_robot.tasks.score import Score
 
-TERMS = ["hit", "stroke_quality", "wrong", "missed", "proximity", "waist", "joint_limit", "resting", "action_rate"]
+TERMS = ["hit", "stroke_quality", "wrong", "missed", "proximity", "waist", "waist_motion", "joint_limit", "resting", "action_rate"]
 # Counted per policy step, (N,): numbers of events, and sums over the correct hits.
 STATS = ["correct_hits", "wrong_hits", "missed_targets", "full_success", "timing_abs", "timing_signed", "speed_abs", "speed_signed",
          "timing_quality", "speed_quality", "left_hits", "right_hits", "resting_time",
@@ -38,9 +38,9 @@ STATS = ["correct_hits", "wrong_hits", "missed_targets", "full_success", "timing
          # together, over the steps in which they are to be ready: how far outside the cylinder [m].
          "ready_steps_left", "ready_steps_right", "ready_left", "ready_right", "proximity_left", "proximity_right",
          "ready_height_error", "ready_radius_error",
-         # Policy steps with a drum to face, the sum of the angle to it [rad] and those within
-         # waist_angle_allow.
-         "waist_steps", "waist_angle", "waist_inside",
+         # Sums over the policy steps: how far the waist joint is from the angle of its mode
+         # [rad], its speed [rad/s], and the changes of the mode.
+         "waist_error", "waist_speed", "waist_switches",
          # Sums over the correct hits: (Qratio + Qwrist) / 2 * Qv, Qratio, the speed towards the
          # surface that the wrist made and the rest of it [m/s], the angle of the stick to it [rad].
          "stroke_q", "stroke_ratio", "stroke_wrist_speed", "stroke_other_speed", "stroke_angle"]
@@ -48,41 +48,71 @@ STATS = ["correct_hits", "wrong_hits", "missed_targets", "full_success", "timing
 DRUM_STATS = ["drum_targets", "drum_correct"]
 # Per joint of the action, (N, A): whether it is beyond joint_limit_ratio of its range.
 JOINT_STATS = ["joint_near_limit"]
+# Per waist mode, (N, 3): policy steps in it and the sum of the waist error in them [rad];
+# targets whose own drum and hand ask for it that were answered or missed, and those answered.
+MODE_STATS = ["mode_steps", "mode_error", "mode_targets", "mode_correct"]
+
+# Waist modes other than 0, by (hand, drum). Left mid tom: played across the trunk; left
+# floor tom: not reached in mode 0 (docs, 2026-12-15).
+WAIST_MODE = {("right", "floor"): 1, ("right", "ride"): 1, ("left", "floor"): 1, ("right", "crash_r"): 2, ("left", "mid"): 2}
+
+
+def waist_modes(drum_names: list[str], drum_xy: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """The angle of the waist joint for the modes 0, 1, 2, (3,) [rad], and the mode each
+    hand's drum asks for, (2, M) long: left, right.
+
+    drum_xy: (M, 2) the drums seen from above, from the waist axis, x to the robot's right
+    and y to its front. Mode 0 faces the snare, mode 1 halfway to the floor tom, mode 2
+    halfway to the right crash. The waist joint turns the trunk to the left for a positive
+    angle (tests/test_env.py), so a drum on the right has a negative one.
+    """
+    to_right = {name: math.atan2(drum_xy[drum_names.index(name), 0].item(), drum_xy[drum_names.index(name), 1].item())
+                for name in ("snare", "floor", "crash_r")}
+    snare = to_right["snare"]
+    angles = [snare, snare + 0.5 * (to_right["floor"] - snare), snare + 0.5 * (to_right["crash_r"] - snare)]
+    if not angles[0] < angles[1] < angles[2]:
+        raise ValueError(f"waist modes: the angles {angles} do not go from the snare to the right")
+    table = torch.zeros(2, len(drum_names), dtype=torch.long, device=drum_xy.device)
+    for (hand, drum), mode in WAIST_MODE.items():
+        table[("left", "right").index(hand), drum_names.index(drum)] = mode
+    return -torch.tensor(angles, device=drum_xy.device), table
 
 
 class Reward:
     def __init__(self, cfg: RewardCfg, score: Score, matcher: HitMatcher, drum_pos: torch.Tensor,
-                 drum_normal: torch.Tensor, drum_radius: torch.Tensor, num_joints: int, physics_dt: float, policy_dt: float):
+                 drum_normal: torch.Tensor, drum_radius: torch.Tensor, waist_angles: torch.Tensor, waist_mode: torch.Tensor,
+                 num_joints: int, physics_dt: float, policy_dt: float):
         """drum_pos: (N, M, 3) centre of every playing surface in the world frame.
         drum_normal: (M, 3). drum_radius: (M,) radius of the playing surface [m].
-        num_joints: joints of the action."""
+        waist_angles, waist_mode: `waist_modes`. num_joints: joints of the action."""
         self.cfg, self.score, self.matcher = cfg, score, matcher
         self.drum_pos, self.drum_normal, self.drum_radius = drum_pos, drum_normal, drum_radius
         self.physics_dt, self.policy_dt = physics_dt, policy_dt
         self.success_ticks = round(cfg.success_timing_s / physics_dt)
         num_envs, num_drums, device = drum_pos.shape[0], drum_pos.shape[1], drum_pos.device
         self._rows = torch.arange(num_envs, device=device)
-        # The point the trunk is to face, filtered, and whether the filter has to start anew.
-        self.waist_target = torch.zeros(num_envs, 3, device=device)
-        self._waist_new = torch.ones(num_envs, dtype=torch.bool, device=device)
-        self._waist_gain = 1.0 - math.exp(-policy_dt / cfg.waist_filter_s)
+        self.waist_angles, self.waist_mode = waist_angles, waist_mode
+        # The mode of the last policy step (-1: none yet) and its angle for the waist joint.
+        self.mode = torch.full((num_envs,), -1, dtype=torch.long, device=device)
+        self.waist_goal = waist_angles[0].repeat(num_envs)
         self.total = torch.zeros(num_envs, device=device)
         self.terms = {name: torch.zeros(num_envs, device=device) for name in TERMS}
         self.stats = {name: torch.zeros(num_envs, device=device) for name in STATS}
         self.stats.update({name: torch.zeros(num_envs, num_drums, device=device) for name in DRUM_STATS})
         self.stats.update({name: torch.zeros(num_envs, num_joints, device=device) for name in JOINT_STATS})
+        self.stats.update({name: torch.zeros(num_envs, 3, device=device) for name in MODE_STATS})
 
     def reset(self, env_ids: torch.Tensor):
-        """Start the filter of the waist target anew for the given environments."""
-        self._waist_new[env_ids] = True
+        """A new episode for the given environments: no waist mode yet, so the first is not a change."""
+        self.mode[env_ids] = -1
+        self.waist_goal[env_ids] = self.waist_angles[0]
 
-    def compute(self, tip_pos: torch.Tensor, waist_pos: torch.Tensor, waist_forward: torch.Tensor,
+    def compute(self, tip_pos: torch.Tensor, waist_joint_pos: torch.Tensor, waist_joint_vel: torch.Tensor,
                 joint_pos: torch.Tensor, resting: torch.Tensor, actions: torch.Tensor, last_actions: torch.Tensor) -> torch.Tensor:
         """Reward of the policy step that just ended, (N,).
 
-        tip_pos: (N, 2, 3) tip centres in the world frame, now. waist_pos, waist_forward:
-        (N, 3) a point on the waist axis and the front of the trunk as the waist has turned
-        it, in the world frame, now. joint_pos: (N, A) the joints of the action, -1 at the
+        tip_pos: (N, 2, 3) tip centres in the world frame, now. waist_joint_pos,
+        waist_joint_vel: (N,) [rad], [rad/s] of the waist joint, now. joint_pos: (N, A) the joints of the action, -1 at the
         lower limit and +1 at the upper one. resting: (D, N, 2) bool,
         whether each stick rested on the drums at each physics step of the policy step.
         actions, last_actions: (N, A) the action of this policy step and of the one before.
@@ -127,24 +157,20 @@ class Reward:
         # Halved whether or not the other hand has a hit: a hand's reward does not depend on the other.
         terms["proximity"] = 0.5 * cfg.proximity * self.policy_dt * q_ready.sum(dim=1)
 
-        # Waist: the trunk towards a point between the drums of the two hands' next hits (the
-        # same as above), the earlier one counting more; seen from above.
+        # Waist: at the angle of the mode that the earlier of the two hands' next hits asks
+        # for (the same hits as above); the larger mode if they are at the same time.
         time = score.time_to_hit[:, 0]  # (N, 2)
         earliest = torch.where(has_hit, time, torch.inf).min(dim=1, keepdim=True).values
-        weight = torch.where(has_hit, torch.exp(-(time - earliest) / cfg.waist_time_scale), 0.0)
-        wanted = (weight[..., None] * self.drum_pos[self._rows[:, None], drum]).sum(dim=1) / weight.sum(dim=1, keepdim=True).clamp(min=1e-6)
-        playing = has_hit.any(dim=1)
-        # Follow it through the filter; start at it after a reset or a time without a hit.
-        start = self._waist_new[:, None]
-        self.waist_target = torch.where(playing[:, None], torch.where(start, wanted, self.waist_target + self._waist_gain * (wanted - self.waist_target)),
-                                        self.waist_target)
-        self._waist_new = ~playing
-        to_drum, forward = (self.waist_target - waist_pos)[:, :2], waist_forward[:, :2]
-        lengths = to_drum.norm(dim=-1) * forward.norm(dim=-1)
-        facing = playing & (lengths > 1e-6)  # a point on the waist axis has no direction
-        waist_angle = torch.acos(((to_drum * forward).sum(dim=-1) / lengths.clamp(min=1e-6)).clamp(-1.0, 1.0)) * facing
-        excess = ((waist_angle - cfg.waist_angle_allow) / cfg.waist_angle_scale).clamp(0.0, 1.0)
-        terms["waist"] = cfg.waist * self.policy_dt * facing * excess.square()
+        first = has_hit & (time <= earliest + 0.5 * self.physics_dt)
+        asked = torch.stack([self.waist_mode[0][drum[:, 0]], self.waist_mode[1][drum[:, 1]]], dim=1)  # (N, 2)
+        mode = (asked * first).max(dim=1).values
+        switched = (mode != self.mode) & (self.mode >= 0)
+        self.mode = mode
+        self.waist_goal = self.waist_angles[mode]
+        waist_error = (waist_joint_pos - self.waist_goal).abs()
+        excess = ((waist_error - cfg.waist_angle_allow) / cfg.waist_angle_scale).clamp(0.0, 1.0)
+        terms["waist"] = cfg.waist * self.policy_dt * excess.square()
+        terms["waist_motion"] = cfg.waist_motion * self.policy_dt * waist_joint_vel.square()
 
         beyond = (joint_pos.abs() - cfg.joint_limit_ratio).clamp(min=0.0) / (1.0 - cfg.joint_limit_ratio)
         terms["joint_limit"] = cfg.joint_limit * self.policy_dt * beyond.square().sum(dim=1)
@@ -181,9 +207,12 @@ class Reward:
         stats["ready_height_error"] = (error_h * to_be_ready).sum(dim=1)
         stats["ready_radius_error"] = (error_r * to_be_ready).sum(dim=1)
         stats["joint_near_limit"] = (beyond > 0).float()
-        stats["waist_steps"] = facing.float()
-        stats["waist_angle"] = waist_angle
-        stats["waist_inside"] = (facing & (waist_angle <= cfg.waist_angle_allow)).float()
+        stats["waist_error"] = waist_error
+        stats["waist_speed"] = waist_joint_vel.abs()
+        stats["waist_switches"] = switched.float()
+        in_mode = torch.nn.functional.one_hot(mode, 3).float()
+        stats["mode_steps"] = in_mode
+        stats["mode_error"] = in_mode * waist_error[:, None]
         for name, value in (("stroke_q", q_stroke), ("stroke_ratio", q_ratio), ("stroke_wrist_speed", wrist_speed),
                             ("stroke_other_speed", other_speed), ("stroke_angle", m.hit_angle)):
             stats[name] = (value * hit).sum(dim=(1, 2))
@@ -191,4 +220,9 @@ class Reward:
         stats["drum_correct"] = torch.zeros_like(stats["drum_correct"]).scatter_add_(1, drums, hit.view(num_envs, -1).float())
         stats["drum_targets"] = torch.zeros_like(stats["drum_targets"]).scatter_add_(
             1, drums, (hit | m.missed_now).view(num_envs, -1).float())
+        own = torch.stack([self.waist_mode[0][score.drum_ids[..., 0].clamp(min=0)],
+                           self.waist_mode[1][score.drum_ids[..., 1].clamp(min=0)]], dim=-1).view(num_envs, -1)  # mode of each target
+        stats["mode_correct"] = torch.zeros_like(stats["mode_correct"]).scatter_add_(1, own, hit.view(num_envs, -1).float())
+        stats["mode_targets"] = torch.zeros_like(stats["mode_targets"]).scatter_add_(
+            1, own, (hit | m.missed_now).view(num_envs, -1).float())
         return self.total

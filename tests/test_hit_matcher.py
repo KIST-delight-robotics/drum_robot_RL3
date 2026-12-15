@@ -20,6 +20,7 @@ DRUM_OF_ZONE = torch.tensor([0, 0, 1, 1, 2, 3, 4, 5, 6, 7])
 ZONE = {0: 0, 1: 2, 2: 4, 3: 5, 4: 6, 5: 7, 6: 8, 7: 9}  # first zone of every drum
 DT = 0.001
 LEFT, RIGHT = 0, 1
+PLAY_EVERY_TICK = False
 
 
 class Run:
@@ -46,8 +47,13 @@ class Run:
         """hits: {tick: [(env, stick, zone, speed, distance, swing speed, angle), ...]}. One policy step from the
         current tick to `until`; the events are added to the totals."""
         self.matcher.begin()
+        # Only the ticks at which something can happen are stepped: those with a hit, those
+        # around the end of a target's time window, and the last one. PLAY_EVERY_TICK = True
+        # steps them all, as the environment does; the results are the same (checked 2026-12-15).
+        edge = self.matcher.tolerance_ticks
+        busy = set(hits) | {until} | {t + k for t in self.score.hit_ticks.flatten().tolist() for k in (edge, edge + 1)}
         while self.tick < until:
-            self.tick += 1
+            self.tick = self.tick + 1 if PLAY_EVERY_TICK else min(t for t in busy if t > self.tick)
             hit = torch.zeros(N, 2, len(DRUM_OF_ZONE), dtype=torch.bool)
             speed, distance = torch.zeros(N, 2, len(DRUM_OF_ZONE)), torch.zeros(N, 2, len(DRUM_OF_ZONE))
             swing, angle = torch.zeros_like(speed), torch.zeros_like(speed)

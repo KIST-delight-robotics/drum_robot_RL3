@@ -39,8 +39,13 @@ parser.add_argument("--num_envs", type=int, default=1)
 parser.add_argument("--kinds", type=str, nargs="+", default=None,
                     help="Kinds of score, with the same share: repeat rudiment groove groove_fill syncopation random. "
                          "Default: as in training.")
+parser.add_argument("--drums", type=str, nargs="+", default=None,
+                    help="Play these drums only: snare floor mid high hihat ride crash_r crash_l. Default: all.")
+parser.add_argument("--quarter_notes", type=float, default=None,
+                    help="Share of the repeat and rudiment scores in quarter notes (0.6 s) and not eighths (0.3 s); default: as in env_cfg.py (0.5).")
 parser.add_argument("--episodes", type=int, default=None, help="Stop after this many episodes; default: until the window is closed.")
 parser.add_argument("--seed", type=int, default=1)
+parser.add_argument("--waist_follow", action="store_true", help="The waist follows the drums by a rule and is not the policy's (DrumEnvCfg.waist_follow).")
 AppLauncher.add_app_launcher_args(parser)
 args = parser.parse_args()
 if args.checkpoint is None:
@@ -72,9 +77,14 @@ SHOWN = ["recall", "precision", "full_success", "timing_mae_ms", "speed_error", 
 
 env_cfg = DrumEnvCfg(num_envs=args.num_envs)
 env_cfg.sim.device = args.device  # --device of the app launcher, e.g. cuda:1 while a training uses the first GPU
+env_cfg.waist_follow = args.waist_follow
 score = {"seed": args.seed}
 if args.kinds:
     score["kind_weights"] = {kind: 1.0 for kind in args.kinds}
+if args.drums:
+    score["drums"] = args.drums
+if args.quarter_notes is not None:
+    score["quarter_note_probability"] = args.quarter_notes
 env_cfg.score = dataclasses.replace(env_cfg.score, **score)
 
 env = RslRlEnv(DrumEnv(env_cfg), log_interval=1)

@@ -67,22 +67,22 @@ class RewardCfg:
     success_timing_s: float = 0.02
     success_speed: float = 0.3  # [m/s]
 
-    # For the trunk not facing where the hands play next, per second:
-    #   waist * min(1, max(0, angle - waist_angle_allow) / waist_angle_scale)^2
-    # angle: between the front of the trunk, as the waist has turned it, and the direction
-    # from the waist axis to a point between the drums of the two hands' next open hits,
-    # both seen from above. The point is their mean with the weights
-    #   exp(-(time to the hit - that of the earlier one) / waist_time_scale)
-    # so the earlier drum counts more and two at once count the same; it then follows
-    # through a first-order filter with the time constant waist_filter_s, so that it does
-    # not jump when a hit is answered. Nothing within waist_angle_allow, the whole from
-    # waist_angle_allow + waist_angle_scale on. Small next to a hit: it is to turn the
-    # trunk, not to be played for.
-    waist: float = -0.30
-    waist_angle_allow: float = math.radians(15.0)  # [rad]
-    waist_angle_scale: float = math.radians(45.0)  # [rad]
-    waist_time_scale: float = 0.30  # [s]
-    waist_filter_s: float = 0.15  # [s]
+    # For the waist joint not at the angle of its mode, per second:
+    #   waist * min(1, max(0, |angle - angle of the mode| - waist_angle_allow) / waist_angle_scale)^2
+    # Three modes with a fixed angle each (reward.py: waist_modes), to give the arms room:
+    # 0 towards the snare, 1 and 2 turned to the right. A hand's next open hit asks for the
+    # mode of its drum; the earlier of the two hands' hits decides, the larger mode if they
+    # are at the same time, mode 0 with nothing left to play. Nothing within
+    # waist_angle_allow, the whole from waist_angle_allow + waist_angle_scale on.
+    # -2.0, 3 deg, 15 deg since 2026-12-15 (before: -0.30, 15 deg, 45 deg towards the drums,
+    # which the policy did not follow); modes 1 and 2 are 9 deg apart.
+    waist: float = -2.0
+    waist_angle_allow: float = math.radians(3.0)  # [rad]
+    waist_angle_scale: float = math.radians(15.0)  # [rad]
+    # For turning the waist, per second: waist_motion * (speed of the waist joint [rad/s])^2,
+    # at any time, also while it turns to another mode. `waist` asks for the angle, this for
+    # a quiet waist.
+    waist_motion: float = -0.2
 
     # For a correct hit whose speed the wrist made, on top of `hit`:
     #   stroke_quality * (Qratio + Qwrist) / 2 * Qv
@@ -112,7 +112,7 @@ class RewardCfg:
             if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
                 raise ValueError(f"RewardCfg.{name} = {value!r}: expected a number")
         for name in ("timing_sigma_s", "speed_scale", "ready_sigma_height", "ready_sigma_radius", "ready_radius_ratio",
-                     "waist_angle_scale", "waist_time_scale", "waist_filter_s"):
+                     "waist_angle_scale"):
             if getattr(self, name) <= 0:
                 raise ValueError(f"RewardCfg.{name} = {getattr(self, name)!r}: expected a value above 0")
         for name in ("min_speed", "ready_height_min", "ready_time_free", "success_timing_s", "success_speed",

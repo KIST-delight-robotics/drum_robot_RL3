@@ -14,14 +14,13 @@ import math
 
 import torch
 
-import isaaclab.utils.math as math_utils
 from isaaclab.scene import InteractiveScene
 from isaaclab.sim import SimulationContext
 
 from drum_robot.env.env_cfg import DrumEnvCfg
 from drum_robot.instruments.drum_cfg import DRUMS
 from drum_robot.observations.observation import Observation
-from drum_robot.rewards.reward import Reward
+from drum_robot.rewards.reward import Reward, waist_modes
 from drum_robot.robots.robot_cfg import WAIST_JOINT_HEIGHT
 from drum_robot.sensors.contact_cfg import STICK_PARTS, ZONES
 from drum_robot.state import stick_state
@@ -83,7 +82,9 @@ class DrumEnv:
 
         self.tip_ids = torch.tensor(stick_state.tip_body_ids(self.robot), device=self.device)
         self.wrist_ids, self.elbow_ids = (torch.tensor(ids, device=self.device) for ids in stick_state.wrist_body_ids(self.robot))
-        self.waist_id = self.robot.find_bodies("waist")[0][0]
+        self.waist_joint = self.robot.find_joints("waist_joint")[0][0]
+        self.waist_action = self.joint_names.index("waist_joint")
+        self.waist_command = torch.zeros(self.num_envs, device=self.device)  # [rad], used with cfg.waist_follow
         self.detector = HitDetector(self.scene.env_origins, self.physics_dt)
         # Zone -> drum, to count a stroke that lands on two zones of a drum once.
         drum_names = list(DRUMS)
@@ -126,12 +127,6 @@ class DrumEnv:
         self.sim.forward()
         origin = self.scene.env_origins[0]
         start_tips = stick_state.tip_position(self.robot, self.tip_ids)[0] - origin  # (2, 3)
-        # The front of the trunk in the frame of the waist link: world +y (the robot frame's
-        # forward) at the start pose, where the waist is not turned.
-        if self.default_joint_pos[0, self.robot.find_joints("waist_joint")[0][0]] != 0:
-            raise ValueError("the start pose has the waist turned: the front of the trunk is read from it")
-        forward = torch.tensor([[0.0, 1.0, 0.0]], device=self.device)
-        self.waist_front = math_utils.quat_apply_inverse(self.robot.data.body_link_quat_w[:1, self.waist_id], forward)  # (1, 3)
         self.score = Score(cfg.score, self.num_envs, drum_names, self.detector.drum_pos[0] - origin, start_tips,
                            self.physics_dt, self.device)
         # Which hits answered which targets of the score; `matcher` holds the events of the
@@ -150,7 +145,7 @@ class DrumEnv:
 
         self.last_actions = torch.zeros_like(self.actions)  # the action before `actions`
         self.reward = Reward(cfg.reward, self.score, self.matcher, self.detector.drum_pos, self.detector.drum_normal,
-                             self.detector.drum_radius, self.num_actions,
+                             self.detector.drum_radius, *waist_modes(drum_names, drum_pos[:, :2]), self.num_actions,
                              self.physics_dt, self.policy_dt)
         self.rew = self.reward.total  # (N,) reward of the last policy step, refreshed by step
         # Sums over the running episode of every environment: the reward and its terms, what
@@ -177,6 +172,10 @@ class DrumEnv:
         self.last_actions.copy_(self.actions)
         self.actions.copy_(actions)
         asked = self.default_joint_pos[:, self.joint_ids] + self.action_scale * self.actions
+        if self.cfg.waist_follow:
+            most = self.cfg.waist_follow_rate * self.policy_dt
+            self.waist_command += (self.reward.waist_goal - self.waist_command).clamp(-most, most)
+            asked[:, self.waist_action] = self.waist_command
         measured = self.robot.data.joint_pos[:, self.joint_ids]
         target = torch.clamp(asked, measured - self.max_lead, measured + self.max_lead)
         target = torch.clamp(target, self.joint_low, self.joint_high)
@@ -205,7 +204,8 @@ class DrumEnv:
         # then end of episode, reset, and the next observation after the reset.
         events = self.events
         self.score.future((self.episode_step + 1) * self.cfg.decimation, self.matcher.resolved())
-        self.reward.compute(stick_state.tip_position(self.robot, self.tip_ids), *self.waist_frame(), self.joint_range_pos(),
+        self.reward.compute(stick_state.tip_position(self.robot, self.tip_ids), self.robot.data.joint_pos[:, self.waist_joint],
+                            self.robot.data.joint_vel[:, self.waist_joint], self.joint_range_pos(),
                             events["tip_resting"] | events["body_resting"], self.actions, self.last_actions)
         sums = self.episode_sums
         for name, value in self.reward.terms.items():
@@ -254,6 +254,7 @@ class DrumEnv:
         self.detector.reset(env_ids)
         self.actions[env_ids] = 0.0
         self.last_actions[env_ids] = 0.0
+        self.waist_command[env_ids] = 0.0
         self.episode_step[env_ids] = 0
         for value in self.episode_sums.values():
             value[env_ids] = 0.0
@@ -271,13 +272,6 @@ class DrumEnv:
         """(N, A) where the joints of the action are in their range: -1 at the lower limit, +1 at the upper."""
         measured = self.robot.data.joint_pos[:, self.joint_ids]
         return (2.0 * measured - self.joint_low - self.joint_high) / (self.joint_high - self.joint_low)
-
-    def waist_frame(self) -> tuple[torch.Tensor, torch.Tensor]:
-        """A point on the waist axis and the front of the trunk as the waist has turned it,
-        both (N, 3) in the world frame."""
-        data = self.robot.data
-        quat = data.body_link_quat_w[:, self.waist_id]
-        return data.body_link_pos_w[:, self.waist_id], math_utils.quat_apply(quat, self.waist_front.expand(self.num_envs, 3))
 
     def _observe(self):
         """Refresh `obs` with the joint histories and the next hits of each hand."""
@@ -334,10 +328,11 @@ class DrumEnv:
             "speed_quality": ratio(total["speed_quality"], correct),  # mean Qv of the reward, 0 to 1
             "wrong_per_target": ratio(wrong, targets),
             "left_hand": ratio(total["left_hits"], correct),  # share of the correct hits
-            # Of the policy steps with a drum to face: the mean angle between the trunk and
-            # the drum, and the share within RewardCfg.waist_angle_allow.
-            "waist_angle_deg": math.degrees(ratio(total["waist_angle"], total["waist_steps"])),
-            "waist_inside": ratio(total["waist_inside"], total["waist_steps"]),
+            # The waist joint: mean distance from the angle of its mode, mean speed [rad/s],
+            # changes of the mode per episode.
+            "waist_error_deg": math.degrees(ratio(total["waist_error"], total["steps"])),
+            "waist_speed": ratio(total["waist_speed"], total["steps"]),
+            "waist_switches": ratio(total["waist_switches"], episodes),
             # Per correct hit: Qratio * Qwrist * Qv of the stroke reward (0 to 1), the share of
             # the wrist Qratio, the speed towards the surface that the wrist made and the
             # rest of it (their sum is the hit speed) [m/s], the angle of the stick to the surface.
@@ -364,6 +359,10 @@ class DrumEnv:
             "body_touch": ratio(total["body_touch"], episodes),
             "slow_contact": ratio(total["slow_contact"], episodes),
         })
+        for mode in range(3):  # share of the time in the mode; waist error in it; recall of the targets that ask for it
+            out[f"waist_mode/share_{mode}"] = ratio(total["mode_steps"][mode], total["steps"])
+            out[f"waist_mode/error_deg_{mode}"] = math.degrees(ratio(total["mode_error"][mode], total["mode_steps"][mode]))
+            out[f"waist_mode/recall_{mode}"] = ratio(total["mode_correct"][mode], total["mode_targets"][mode])
         for joint, near in zip(self.joint_names, total["joint_near_limit"]):
             out[f"near_limit/{joint}"] = ratio(near, total["steps"])  # share of the policy steps beyond RewardCfg.joint_limit_ratio
         for drum, hit, asked in zip(DRUMS, total["drum_correct"], total["drum_targets"]):

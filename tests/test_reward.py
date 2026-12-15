@@ -8,7 +8,7 @@ import math
 import pytest
 import torch
 
-from drum_robot.rewards.reward import Reward
+from drum_robot.rewards.reward import Reward, waist_modes
 from drum_robot.rewards.reward_cfg import RewardCfg
 from test_hit_matcher import DT, LEFT, N, RIGHT, Run, hit
 
@@ -20,19 +20,21 @@ DRUM_POS[:, :, 0] = torch.arange(8.0)
 DRUM_NORMAL = torch.tensor([0.0, 0.0, 1.0]).repeat(8, 1)
 DRUM_RADIUS = torch.full((8,), 0.2)  # the ready cylinder: 0.15 m around the axis, 0.05 to 0.20 m up
 FAR = [500.0, 0.0, 0.0]
+# Made-up waist modes: angle of the waist joint per mode, and the drums that ask for 1 and 2.
+ANGLES = torch.tensor([0.3, -0.1, -0.3])
+MODES = torch.zeros(2, 8, dtype=torch.long)
+MODES[0, 3], MODES[0, 4], MODES[1, 5], MODES[1, 6] = 1, 2, 1, 2
 
 
-def reward_of(run, left=FAR, right=FAR, resting=None, actions=None, last_actions=None, cfg=None, waist=None, front=None, joints=None):
+def reward_of(run, left=FAR, right=FAR, resting=None, actions=None, last_actions=None, cfg=None, waist=0.3, joints=None, waist_vel=0.0):
     """Reward for the policy step `run` just played; tips of environment 0 at left and right.
-    waist, front: a point on the waist axis and the front of the trunk; without them the
-    trunk has no front and the waist term is 0."""
-    reward = Reward(cfg or RewardCfg(), run.score, run.matcher, DRUM_POS, DRUM_NORMAL, DRUM_RADIUS, 9, DT, POLICY_DT)
+    waist: angle of the waist joint [rad]; 0.3 is the angle of mode 0."""
+    reward = Reward(cfg or RewardCfg(), run.score, run.matcher, DRUM_POS, DRUM_NORMAL, DRUM_RADIUS, ANGLES, MODES, 9, DT, POLICY_DT)
     run.score.future(torch.full((N,), run.tick), run.matcher.resolved())  # the next hits, as the environment does
     tips = torch.tensor(FAR).repeat(N, 2, 1)
     tips[0, 0], tips[0, 1] = torch.tensor(left), torch.tensor(right)
     zero = torch.zeros(N, 9)
-    reward.compute(tips, torch.tensor(waist or [0.0, 0.0, 0.0]).repeat(N, 1), torch.tensor(front or [0.0, 0.0, 0.0]).repeat(N, 1),
-                   zero if joints is None else joints,
+    reward.compute(tips, torch.full((N,), waist), torch.full((N,), waist_vel), zero if joints is None else joints,
                    torch.zeros(D, N, 2, dtype=torch.bool) if resting is None else resting,
                    zero if actions is None else actions, zero if last_actions is None else last_actions)
     return reward
@@ -222,108 +224,114 @@ def test_what_is_counted():
     assert stats["drum_targets"] == [0, 0, 0, 1, 0, 0, 0, 0] and sum(stats["drum_correct"]) == 0
 
 
-# Waist. The drums are at x = 0 .. 7, y = 0; the waist axis stands at (3.5, -1), in front of drums 3 and 4.
-AXIS = [3.5, -1.0, 0.7]
-STEP = 0.30 * POLICY_DT  # the most the waist term takes in a policy step
+# Waist: three modes with a fixed angle of the waist joint each (ANGLES, MODES above).
 
 
-def waist(run, degrees, axis=AXIS):
-    """The waist term with the trunk turned `degrees` from straight ahead (+y), to the right (+x)."""
-    front = [math.sin(math.radians(degrees)), math.cos(math.radians(degrees)), 0.0]
-    return reward_of(run, waist=axis, front=front)
+def waist_at(run, mode, off_deg=0.0):
+    """The reward with the waist joint `off_deg` from the angle of `mode`."""
+    return reward_of(run, waist=ANGLES[mode].item() + math.radians(off_deg))
 
 
-def angle_to(drum, axis=AXIS):
-    """Degrees to the right of straight ahead at which a drum (or a point on the x axis) is seen."""
-    return math.degrees(math.atan2(drum - axis[0], -axis[1]))
+def test_waist_modes_come_from_the_drums():
+    # The drums of drum_cfg.py, seen from above (tests/test_env.py checks the environment's own).
+    drums = {"snare": (-0.125, 0.361), "floor": (0.257, 0.359), "mid": (0.216, 0.597), "high": (-0.069, 0.607),
+             "hihat": (-0.380, 0.430), "ride": (0.400, 0.680), "crash_r": (0.550, 0.400), "crash_l": (-0.260, 0.700)}
+    names, xy = list(drums), torch.tensor(list(drums.values()))
+    angles, table = waist_modes(names, xy)
+    # Towards the snare, halfway to the floor tom, halfway to the right crash; left is positive.
+    assert [math.degrees(a) for a in angles.tolist()] == pytest.approx([19.10, -8.25, -17.44], abs=0.02)
+    asked = {(hand, name): table[h, d].item() for h, hand in enumerate(("left", "right")) for d, name in enumerate(names)}
+    others = {key: mode for key, mode in asked.items() if mode != 0}
+    assert others == {("right", "floor"): 1, ("right", "ride"): 1, ("left", "floor"): 1, ("right", "crash_r"): 2, ("left", "mid"): 2}
+    mirrored = xy.clone()
+    mirrored[:, 0] = -mirrored[:, 0]
+    with pytest.raises(ValueError):
+        waist_modes(names, mirrored)
 
 
-def test_waist_faces_the_drum_of_the_next_hit():
-    assert (RewardCfg().waist, RewardCfg().waist_angle_allow, RewardCfg().waist_angle_scale) == (-0.30, math.radians(15), math.radians(45))
-    left, right = Run([(1000, 2)]).play({}, 10), Run([(1000, None, 5)]).play({}, 10)
-    for run, drum in ((left, 2), (right, 5)):
-        towards = angle_to(drum)
-        # Nothing within 15 degrees, then (excess / 45)^2 of the whole, the whole from 60 on.
-        for off, part in ((0, 0.0), (10, 0.0), (-14, 0.0), (30, 1 / 9), (-30, 1 / 9), (45, 4 / 9), (60, 1.0), (120, 1.0), (180, 1.0)):
-            reward = waist(run, towards + off)
-            assert reward.terms["waist"][0].item() == pytest.approx(-STEP * part, abs=1e-7), (drum, off)
-            assert reward.terms["waist"][1:].abs().sum() == 0  # no score: nothing to face
-            stats = {name: value[0].tolist() for name, value in reward.stats.items()}
-            assert stats["waist_steps"] == 1 and stats["waist_inside"] == (abs(off) <= 15)
-            assert stats["waist_angle"] == pytest.approx(math.radians(abs(off)), abs=2e-3)
+def test_waist_holds_the_angle_of_its_mode():
+    cfg = RewardCfg()
+    assert (cfg.waist, cfg.waist_angle_allow, cfg.waist_angle_scale, cfg.waist_motion) == (-2.0, math.radians(3), math.radians(15), -0.2)
+    step = 2.0 * POLICY_DT
+    # Left on drum 2: mode 0. Right on drum 5: mode 1. Left on drum 4: mode 2.
+    for run, mode in ((Run([(1000, 2)]).play({}, 10), 0), (Run([(1000, None, 5)]).play({}, 10), 1), (Run([(1000, 4)]).play({}, 10), 2)):
+        # Nothing within 3 degrees, then (excess / 15)^2 of the whole, the whole from 18 on.
+        for off, part in ((0, 0.0), (2, 0.0), (-2.9, 0.0), (9, 0.16), (-9, 0.16), (18, 1.0), (-40, 1.0)):
+            reward = waist_at(run, mode, off)
+            assert reward.mode[0] == mode and reward.waist_goal[0] == ANGLES[mode]
+            assert reward.terms["waist"][0].item() == pytest.approx(-step * part, abs=1e-6), (mode, off)
+            assert reward.stats["waist_error"][0].item() == pytest.approx(math.radians(abs(off)), abs=1e-5)
+            assert reward.stats["mode_steps"][0].tolist() == [float(k == mode) for k in range(3)]
+            assert reward.stats["mode_error"][0, mode].item() == pytest.approx(math.radians(abs(off)), abs=1e-5)
             assert torch.allclose(reward.total, sum(reward.terms.values()))
-    # The height of the drum and of the waist does not count: seen from above.
-    assert waist(left, angle_to(2) + 30, axis=[3.5, -1.0, -5.0]).terms["waist"][0].item() == pytest.approx(-STEP / 9, abs=1e-7)
+    # No score: mode 0 as well, and the waist is asked to be there.
+    reward = waist_at(Run([(1000, 4)]).play({}, 10), 2)
+    assert (reward.mode[1:] == 0).all() and (reward.terms["waist"][1:] == -step).all()
 
 
-def target_x(run):
-    """Where along the drums the trunk is to face, without the filter (a new reward starts at it)."""
-    return waist(run, 0.0).waist_target[0, 0].item()
+def mode_of(run):
+    return reward_of(run).mode[0].item()
 
 
-def test_waist_faces_between_the_drums_of_the_two_hands():
-    # The left on drum 1 at 1.0 s, the right on drum 6 at 1.4 s: the earlier counts more.
-    later = math.exp(-0.4 / 0.30)
-    run = Run([(1000, 1), (1400, None, 6)]).play({}, 10)
-    assert target_x(run) == pytest.approx((1 + 6 * later) / (1 + later), abs=1e-4)
-    assert target_x(Run([(1000, None, 6), (1400, 1)]).play({}, 10)) == pytest.approx((6 + 1 * later) / (1 + later), abs=1e-4)
-    # Answered: the right hand's drum and the left's hit after it, 0.4 s later again.
-    run = Run([(1000, 1), (1400, None, 6), (1800, 0)]).play({1000: [hit(LEFT, 1)]}, 1005)
-    assert target_x(run) == pytest.approx(6 / (1 + later), abs=1e-4)
-    # Late and still to be hit: it is the earlier one. Missed: the other hand's drum alone.
-    run = Run([(1000, 1), (1400, None, 6)]).play({}, 1040)
-    assert target_x(run) == pytest.approx((1 + 6 * later) / (1 + later), abs=1e-4)
-    run.play({}, 1050)
-    assert target_x(run) == pytest.approx(6.0) and waist(run, angle_to(6)).terms["waist"][0] == 0
-    # Two drums at once: the middle of them, here straight ahead.
-    run = Run([(1000, 1, 6)]).play({}, 10)
-    assert target_x(run) == pytest.approx(3.5) and waist(run, 0.0).terms["waist"][0] == 0
-    assert waist(run, angle_to(1)).terms["waist"][0].item() < -STEP / 2
-    # Nothing left to play, a trunk without a front, a drum on the waist axis: no term, and not counted.
-    run.play({}, 1100)
-    for reward in (waist(run, 90.0), reward_of(Run([(1000, 1)]).play({}, 10), waist=AXIS),
-                   waist(Run([(1000, 1)]).play({}, 10), 90.0, axis=[1.0, 0.0, 0.7])):
-        assert reward.terms["waist"][0] == 0 and reward.stats["waist_steps"][0] == 0 and reward.stats["waist_angle"][0] == 0
-        assert all(torch.isfinite(value).all() for value in list(reward.terms.values()) + list(reward.stats.values()))
+def test_waist_mode_is_that_of_the_earlier_hit():
+    # The left on drum 4 (mode 2), the right on drum 5 (mode 1), 0.4 s apart: the earlier decides.
+    assert mode_of(Run([(1000, 4), (1400, None, 5)]).play({}, 10)) == 2
+    assert mode_of(Run([(1000, None, 5), (1400, 4)]).play({}, 10)) == 1
+    assert mode_of(Run([(1000, 2), (1400, None, 6)]).play({}, 10)) == 0  # not the larger one
+    # At the same time: the larger.
+    assert mode_of(Run([(1000, 4, 5)]).play({}, 10)) == 2
+    assert mode_of(Run([(1000, 2, 5)]).play({}, 10)) == 1
+    assert mode_of(Run([(1000, 2, 0)]).play({}, 10)) == 0
+    # The drum asks for a mode from one hand only: drum 5 from the right, not from the left.
+    assert mode_of(Run([(1000, 5)]).play({}, 10)) == 0
+    # Answered: the other hand's hit is next. Late and still to be hit: it still decides.
+    run = Run([(1000, 2), (1400, None, 6)]).play({1000: [hit(LEFT, 2)]}, 1005)
+    assert mode_of(run) == 2
+    run = Run([(1000, 4), (1400, None, 5)]).play({}, 1040)
+    assert mode_of(run) == 2
+    run.play({}, 1050)  # missed
+    assert mode_of(run) == 1
+    run.play({}, 1500)  # nothing left to play
+    assert mode_of(run) == 0
 
 
-def test_waist_target_does_not_jump():
-    """The hands take turns on drums far apart: drum 1 and drum 6, every 0.3 s."""
-    run = Run([(300, 1), (600, None, 6), (900, 1), (1200, None, 6), (1500, 1)])
-    reward = Reward(RewardCfg(), run.score, run.matcher, DRUM_POS, DRUM_NORMAL, DRUM_RADIUS, 9, DT, POLICY_DT)
-    hits = {300: [hit(LEFT, 1)], 600: [hit(RIGHT, 6)], 900: [hit(LEFT, 1)], 1200: [hit(RIGHT, 6)]}
+def test_waist_mode_changes_are_counted():
+    run = Run([(300, 2), (600, None, 6), (900, 2)])
+    reward = Reward(RewardCfg(), run.score, run.matcher, DRUM_POS, DRUM_NORMAL, DRUM_RADIUS, ANGLES, MODES, 9, DT, POLICY_DT)
+    hits = {300: [hit(LEFT, 2)], 600: [hit(RIGHT, 6)], 900: [hit(LEFT, 2)]}
     tips, zero = torch.tensor(FAR).repeat(N, 2, 1), torch.zeros(N, 9)
+    changes, modes = 0.0, []
 
     def step():
+        nonlocal changes
         run.play(hits, run.tick + 10)
         run.score.future(torch.full((N,), run.tick), run.matcher.resolved())
-        reward.compute(tips, torch.tensor(AXIS).repeat(N, 1), torch.tensor([0.0, 1.0, 0.0]).repeat(N, 1), zero,
-                       torch.zeros(D, N, 2, dtype=torch.bool), zero, zero)
-        return reward.waist_target[0, 0].item()
+        reward.compute(tips, torch.zeros(N), torch.full((N,), -1.5), zero, torch.zeros(D, N, 2, dtype=torch.bool), zero, zero)
+        changes += reward.stats["waist_switches"][0].item()
+        modes.append(reward.mode[0].item())
 
-    later = math.exp(-0.3 / 0.30)
-    way = [step() for _ in range(140)]
-    # It starts at the point between the two drums, without the filter.
-    assert way[0] == pytest.approx((1 + 6 * later) / (1 + later), abs=1e-3)
-    # A hit that is answered moves the wanted point by up to 3.6 drums at once; the target
-    # follows at 6.4 % of what is left per policy step (0.15 s), and stays between the drums.
-    gain = 1 - math.exp(-POLICY_DT / 0.15)
-    jumps = [abs(b - a) for a, b in zip(way, way[1:])]
-    assert max(jumps) < gain * 5 and max(jumps) > 0.05 and min(way) > 1 and max(way) < 6
-    assert way[59] > way[30] and way[89] < way[60]  # towards drum 6 after the first hit, back after the second
-    # A new episode for environment 0: the filter starts at the wanted point again.
-    assert way[-1] != pytest.approx(1.0, abs=1e-2)
+    for _ in range(100):
+        step()
+    # Mode 0 for drum 2, mode 2 once it is answered, back to 0 after the right hand's hit:
+    # two changes; the first mode of the episode is not one.
+    assert modes[0] == 0 and modes[40] == 2 and modes[70] == 0 and changes == 2
+    assert reward.stats["waist_speed"][0].item() == pytest.approx(1.5)
     run.give(0, [(run.tick + 500, 4)])
     run.matcher.reset(torch.tensor([0]))
     reward.reset(torch.tensor([0]))
-    assert step() == pytest.approx(4.0)
-    # Nothing to play for a while, then a new score without a reset: it starts anew as well.
-    for _ in range(60):
-        step()
-    assert reward.stats["waist_steps"][0] == 0
-    run.give(0, [(run.tick + 500, 2)])
-    run.matcher.reset(torch.tensor([0]))
-    assert step() == pytest.approx(2.0)
+    assert reward.mode[0] == -1 and reward.waist_goal[0] == ANGLES[0]
+    step()
+    assert modes[-1] == 2 and changes == 2  # a new episode: not a change
+
+
+def test_targets_are_counted_by_the_mode_they_ask_for():
+    # The left hits drum 3 (mode 1); the right's drum 6 (mode 2) is missed.
+    run = Run([(1000, 3, 6)]).play({1000: [hit(LEFT, 3)]}, 1005)
+    reward = reward_of(run)
+    assert reward.stats["mode_correct"][0].tolist() == [0, 1, 0] and reward.stats["mode_targets"][0].tolist() == [0, 1, 0]
+    run.play({}, 1055)
+    reward = reward_of(run)
+    assert reward.stats["mode_correct"][0].tolist() == [0, 0, 0] and reward.stats["mode_targets"][0].tolist() == [0, 0, 1]
 
 
 # Stroke quality. The left hand's target has intensity 0.3: 1.85 m/s; the right hand's 0.7: 3.65 m/s.
@@ -390,3 +398,13 @@ def test_joint_limit():
     assert torch.allclose(reward.total, sum(reward.terms.values()))
     with pytest.raises(ValueError):
         RewardCfg(joint_limit_ratio=1.0)
+
+
+def test_waist_motion():
+    run = Run([(1000, 0)]).play({}, 10)
+    assert reward_of(run, cfg=RewardCfg(waist_motion=0.0), waist_vel=2.0).terms["waist_motion"].abs().max() == 0
+    cfg = RewardCfg(waist_motion=-0.2)
+    still, slow, fast = (reward_of(run, cfg=cfg, waist_vel=v).terms["waist_motion"][0].item() for v in (0.0, 1.0, -2.0))
+    assert still == 0
+    assert slow == pytest.approx(-0.2 * POLICY_DT * 1.0)
+    assert fast == pytest.approx(-0.2 * POLICY_DT * 4.0)  # squared, either direction

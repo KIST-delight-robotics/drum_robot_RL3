@@ -211,7 +211,7 @@ def main():
     resting = env.events["tip_resting"] | env.events["body_resting"]
     sync(); t = time.perf_counter()
     for _ in range(rounds):
-        env.reward.compute(tips, *env.waist_frame(), env.joint_range_pos(), resting, env.actions, env.last_actions)
+        env.reward.compute(tips, env.robot.data.joint_pos[:, env.waist_joint], env.robot.data.joint_vel[:, env.waist_joint], env.joint_range_pos(), resting, env.actions, env.last_actions)
     sync(); reward_time = (time.perf_counter() - t) / rounds
     few = env.all_envs[:max(1, n // 100)]
     resets = {}
