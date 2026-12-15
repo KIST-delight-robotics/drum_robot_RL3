@@ -20,7 +20,8 @@ from isaaclab.sim import SimulationContext
 from drum_robot.env.env_cfg import DrumEnvCfg
 from drum_robot.instruments.drum_cfg import DRUMS
 from drum_robot.observations.observation import Observation
-from drum_robot.rewards.reward import Reward, waist_modes
+from drum_robot.rewards.reward import Reward
+from drum_robot.rewards.waist import waist_modes
 from drum_robot.robots.robot_cfg import WAIST_JOINT_HEIGHT
 from drum_robot.sensors.contact_cfg import STICK_PARTS, ZONES
 from drum_robot.state import stick_state
@@ -174,7 +175,7 @@ class DrumEnv:
         asked = self.default_joint_pos[:, self.joint_ids] + self.action_scale * self.actions
         if self.cfg.waist_follow:
             most = self.cfg.waist_follow_rate * self.policy_dt
-            self.waist_command += (self.reward.waist_goal - self.waist_command).clamp(-most, most)
+            self.waist_command += (self.reward.waist.goal - self.waist_command).clamp(-most, most)
             asked[:, self.waist_action] = self.waist_command
         measured = self.robot.data.joint_pos[:, self.joint_ids]
         target = torch.clamp(asked, measured - self.max_lead, measured + self.max_lead)

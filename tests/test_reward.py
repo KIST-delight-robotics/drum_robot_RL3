@@ -8,7 +8,8 @@ import math
 import pytest
 import torch
 
-from drum_robot.rewards.reward import Reward, waist_modes
+from drum_robot.rewards.reward import Reward
+from drum_robot.rewards.waist import waist_modes
 from drum_robot.rewards.reward_cfg import RewardCfg
 from test_hit_matcher import DT, LEFT, N, RIGHT, Run, hit
 
@@ -258,7 +259,7 @@ def test_waist_holds_the_angle_of_its_mode():
         # Nothing within 3 degrees, then (excess / 15)^2 of the whole, the whole from 18 on.
         for off, part in ((0, 0.0), (2, 0.0), (-2.9, 0.0), (9, 0.16), (-9, 0.16), (18, 1.0), (-40, 1.0)):
             reward = waist_at(run, mode, off)
-            assert reward.mode[0] == mode and reward.waist_goal[0] == ANGLES[mode]
+            assert reward.waist.mode[0] == mode and reward.waist.goal[0] == ANGLES[mode]
             assert reward.terms["waist"][0].item() == pytest.approx(-step * part, abs=1e-6), (mode, off)
             assert reward.stats["waist_error"][0].item() == pytest.approx(math.radians(abs(off)), abs=1e-5)
             assert reward.stats["mode_steps"][0].tolist() == [float(k == mode) for k in range(3)]
@@ -266,11 +267,11 @@ def test_waist_holds_the_angle_of_its_mode():
             assert torch.allclose(reward.total, sum(reward.terms.values()))
     # No score: mode 0 as well, and the waist is asked to be there.
     reward = waist_at(Run([(1000, 4)]).play({}, 10), 2)
-    assert (reward.mode[1:] == 0).all() and (reward.terms["waist"][1:] == -step).all()
+    assert (reward.waist.mode[1:] == 0).all() and (reward.terms["waist"][1:] == -step).all()
 
 
 def mode_of(run):
-    return reward_of(run).mode[0].item()
+    return reward_of(run).waist.mode[0].item()
 
 
 def test_waist_mode_is_that_of_the_earlier_hit():
@@ -308,7 +309,7 @@ def test_waist_mode_changes_are_counted():
         run.score.future(torch.full((N,), run.tick), run.matcher.resolved())
         reward.compute(tips, torch.zeros(N), torch.full((N,), -1.5), zero, torch.zeros(D, N, 2, dtype=torch.bool), zero, zero)
         changes += reward.stats["waist_switches"][0].item()
-        modes.append(reward.mode[0].item())
+        modes.append(reward.waist.mode[0].item())
 
     for _ in range(100):
         step()
@@ -319,7 +320,7 @@ def test_waist_mode_changes_are_counted():
     run.give(0, [(run.tick + 500, 4)])
     run.matcher.reset(torch.tensor([0]))
     reward.reset(torch.tensor([0]))
-    assert reward.mode[0] == -1 and reward.waist_goal[0] == ANGLES[0]
+    assert reward.waist.mode[0] == -1 and reward.waist.goal[0] == ANGLES[0]
     step()
     assert modes[-1] == 2 and changes == 2  # a new episode: not a change
 

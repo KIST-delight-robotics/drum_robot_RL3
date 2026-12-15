@@ -69,7 +69,7 @@ class RewardCfg:
 
     # For the waist joint not at the angle of its mode, per second:
     #   waist * min(1, max(0, |angle - angle of the mode| - waist_angle_allow) / waist_angle_scale)^2
-    # Three modes with a fixed angle each (reward.py: waist_modes), to give the arms room:
+    # Three modes with a fixed angle each (waist.py: waist_modes), to give the arms room:
     # 0 towards the snare, 1 and 2 turned to the right. A hand's next open hit asks for the
     # mode of its drum; the earlier of the two hands' hits decides, the larger mode if they
     # are at the same time, mode 0 with nothing left to play. Nothing within

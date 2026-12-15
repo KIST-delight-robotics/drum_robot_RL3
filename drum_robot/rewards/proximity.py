@@ -1,0 +1,44 @@
+"""proximity: each hand ready over the drum of its next open hit (RewardCfg)."""
+
+import torch
+
+from drum_robot.rewards.reward_cfg import RewardCfg
+from drum_robot.tasks.score import Score
+
+TERMS = ["proximity"]
+# Per hand: policy steps in which it is to be ready (a next hit at least ready_time_full
+# ahead: later it is to leave the cylinder and strike), those of them inside the ready
+# cylinder, and the sum of Qs * Qt over all steps. Both hands together, over the steps in
+# which they are to be ready: how far outside the cylinder [m].
+STATS = {"ready_steps_left": "env", "ready_steps_right": "env", "ready_left": "env", "ready_right": "env",
+         "proximity_left": "env", "proximity_right": "env", "ready_height_error": "env", "ready_radius_error": "env"}
+
+
+def compute(cfg: RewardCfg, score: Score, tip_pos: torch.Tensor, drum_pos: torch.Tensor, drum_normal: torch.Tensor,
+            drum_radius: torch.Tensor, policy_dt: float, terms: dict, stats: dict):
+    """tip_pos: (N, 2, 3) tip centres in the world frame. drum_pos: (N, M, 3), drum_normal:
+    (M, 3), drum_radius: (M,). The next hit of each hand is the one `Score.future` chose
+    for the observation. All (N, 2) per hand."""
+    drum = score.next_drum[:, 0]
+    has_hit = drum >= 0
+    drum = drum.clamp(min=0)
+    normal = drum_normal[drum]  # (N, 2, 3)
+    offset = tip_pos - drum_pos.gather(1, drum[..., None].expand(-1, -1, 3))
+    height = (offset * normal).sum(dim=-1)
+    radial = (offset - height[..., None] * normal).norm(dim=-1)
+    error_h = (cfg.ready_height_min - height).clamp(min=0.0) + (height - cfg.ready_height_max).clamp(min=0.0)
+    error_r = (radial - cfg.ready_radius_ratio * drum_radius[drum]).clamp(min=0.0)
+    q_space = 1.0 / (1.0 + (error_h / cfg.ready_sigma_height).square() + (error_r / cfg.ready_sigma_radius).square())
+    u = ((score.time_to_hit[:, 0] - cfg.ready_time_free) / (cfg.ready_time_full - cfg.ready_time_free)).clamp(0.0, 1.0)
+    q_ready = has_hit * q_space * u.square() * (3.0 - 2.0 * u)
+    # Halved whether or not the other hand has a hit: a hand's reward does not depend on the other.
+    terms["proximity"] = 0.5 * cfg.proximity * policy_dt * q_ready.sum(dim=1)
+
+    to_be_ready = has_hit & (score.time_to_hit[:, 0] >= cfg.ready_time_full)
+    inside = to_be_ready & (error_h == 0) & (error_r == 0)
+    for hand, side in enumerate(("left", "right")):
+        stats[f"ready_steps_{side}"] = to_be_ready[:, hand].float()
+        stats[f"ready_{side}"] = inside[:, hand].float()
+        stats[f"proximity_{side}"] = q_ready[:, hand]
+    stats["ready_height_error"] = (error_h * to_be_ready).sum(dim=1)
+    stats["ready_radius_error"] = (error_r * to_be_ready).sum(dim=1)

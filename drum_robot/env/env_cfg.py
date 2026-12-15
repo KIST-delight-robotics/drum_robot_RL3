@@ -48,7 +48,7 @@ class DrumEnvCfg:
     action_scale: float = 1.0  # [rad] per unit of action, every joint
 
     # True: the waist is not the policy's. It turns to the angle of the reward's waist mode
-    # (Reward.waist_goal), at no more than waist_follow_rate. The action keeps its size; its
+    # (Reward.waist.goal), at no more than waist_follow_rate. The action keeps its size; its
     # waist entry is not used. A first value, not tuned.
     waist_follow: bool = False
     waist_follow_rate: float = 3.0  # [rad/s]
