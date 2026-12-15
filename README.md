@@ -148,6 +148,7 @@ PPO from RSL-RL; the settings are in `drum_robot/rl/ppo_cfg.py`.
 python scripts/train.py --headless                       # 1024 environments, 1000 iterations
 python scripts/train.py --headless --resume logs/<run>/model_500.pt
 python scripts/train.py --headless --gpus 0 1 --processes 2 --num_envs 2048   # 4 processes on 2 GPUs, one policy
+python scripts/train.py --headless --resume logs/<run>/model_500.pt --shaping_decay 1000 2000   # shaping reward from all to none
 tensorboard --logdir logs                                # the curves
 ```
 

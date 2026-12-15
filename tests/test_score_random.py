@@ -5,9 +5,9 @@
 
 import torch
 
-from drum_robot.tasks import score_hands, score_random
-from drum_robot.tasks.score import Score
-from drum_robot.tasks.score_cfg import ScoreCfg
+from drum_robot.tasks.score import score_hands, score_random
+from drum_robot.tasks.score.score import Score
+from drum_robot.tasks.score.score_cfg import ScoreCfg
 
 N = 6
 NAMES = ["snare", "floor", "mid", "high", "hihat", "ride", "crash_r", "crash_l"]
@@ -36,7 +36,7 @@ def test_what_generate_returns():
     before = score.hit_ticks.clone()
     cfg = ScoreCfg(num_hits=5, double_hit_probability=0.5)
     ticks, drum, intensity, lengths = score_random.generate(
-        cfg, 3, score.generator, score.allowed, score.pair_allowed, score.hands, score.lead_ticks, score.interval_ticks)
+        cfg, 3, score.generator, score.parts[0].allowed, score.parts[0].pair_allowed, score.hands, score.parts[0].lead_ticks, score.parts[0].interval_ticks)
     assert ticks.shape == (3, 5) and ticks.dtype == torch.int64
     assert drum.shape == (3, 5, 2) and drum.dtype == torch.int64
     assert intensity.shape == (3, 5, 2) and intensity.dtype == torch.float32

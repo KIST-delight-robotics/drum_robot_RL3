@@ -9,7 +9,7 @@ import torch
 
 from drum_robot.rewards.reward_cfg import RewardCfg
 from drum_robot.tasks.hit_matcher import HitMatcher
-from drum_robot.tasks.score import Score
+from drum_robot.tasks.score.score import Score
 
 TERMS = ["hit", "wrong", "missed"]
 STATS = {

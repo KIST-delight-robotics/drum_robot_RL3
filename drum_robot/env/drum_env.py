@@ -22,14 +22,16 @@ from drum_robot.env.env_cfg import DrumEnvCfg
 from drum_robot.instruments.drum_cfg import DRUMS
 from drum_robot.env.step_graph import StepGraph
 from drum_robot.observations.observation import Observation
+from drum_robot.rewards.energy import PHASES
 from drum_robot.rewards.reward import Reward
 from drum_robot.rewards.waist import waist_modes
 from drum_robot.robots.robot_cfg import WAIST_JOINT_HEIGHT
 from drum_robot.sensors.contact_cfg import STICK_PARTS, ZONES
 from drum_robot.state import stick_state
+from drum_robot.state.joint_work import JointWork
 from drum_robot.tasks.hit_detector import HitDetector
 from drum_robot.tasks.hit_matcher import HitMatcher
-from drum_robot.tasks.score import Score
+from drum_robot.tasks.score.score import Score, parts_of
 
 # What is kept of every physics step of a policy step: buffer name -> field of StickHits.
 EVENT_FIELDS = {
@@ -40,12 +42,17 @@ EVENT_FIELDS = {
     "body_touch": "body_touch",
     "hit_speed": "speed",
     "hit_distance": "distance",
+    "hit_tangent_speed": "tangent_speed",
     "physics_step": "physics_step",
     "tip_resting": "tip_resting",
     "body_resting": "body_resting",
+    "bad_contact": "bad_contact",
 }
 # Summed over an episode by the environment itself, next to what the reward counts.
-ENV_SUMS = ["reward", "steps", "saturation", "off_center", "tip_bad_zone", "body_touch", "slow_contact"]
+# valid_hits: arrivals fast enough to count, on any drum; of those the speed towards the surface and along it [m/s],
+# and the share of the kinetic energy of the tip that went towards the surface.
+ENV_SUMS = ["reward", "reward_task", "reward_shaping", "steps", "saturation", "off_center", "tip_bad_zone", "body_touch", "slow_contact",
+            "valid_hits", "hit_normal_speed", "hit_tangent_speed", "hit_efficiency"]
 
 
 class DrumEnv:
@@ -108,16 +115,22 @@ class DrumEnv:
             name: torch.zeros(decimation, self.num_envs, 2, num_zones, dtype=dtype, device=self.device)
             for name, dtype in (("hit", torch.bool), ("tip_onset", torch.bool), ("off_center", torch.bool),
                                 ("tip_bad_zone", torch.bool), ("body_touch", torch.bool),
-                                ("hit_speed", torch.float32), ("hit_distance", torch.float32))
+                                ("hit_speed", torch.float32), ("hit_distance", torch.float32),
+                                ("hit_tangent_speed", torch.float32))
         }
         self.events["physics_step"] = torch.zeros(decimation, self.num_envs, dtype=torch.long, device=self.device)
         self.events["tip_resting"] = torch.zeros(decimation, self.num_envs, 2, dtype=torch.bool, device=self.device)
         self.events["body_resting"] = torch.zeros_like(self.events["tip_resting"])
+        self.events["bad_contact"] = torch.zeros(decimation, self.num_envs, 2, device=self.device)
+        # Sums over the physics steps of the policy step, of how close the two sticks are
+        # (rewards/contact.py): squared closeness, steps within stick_distance, steps touching.
+        self.stick_near = torch.zeros(self.num_envs, 3, device=self.device)
         self.all_envs = torch.arange(self.num_envs, device=self.device)
         # The sticks as the simulator has them, and the forces of every physics step of the
         # last policy step (`contact_force_history`).
         self.sticks = stick_state.StickReader(self.robot, self.scene, self.tip_ids, self.wrist_ids, self.elbow_ids, self.physics_dt)
         self.force_history = torch.zeros(decimation, *self.sticks.forces.shape, device=self.device)
+        self.joint_work = JointWork(self.robot, self.joint_ids, self.physics_dt)
 
         # What the policy sees. The drums in the robot frame: origin at the waist joint of
         # the environment.
@@ -127,7 +140,7 @@ class DrumEnv:
                                        drum_pos, self.detector.drum_normal)
         # What to play: a new score for an environment at each of its resets. The
         # observation gets the next hit times from it as tensors.
-        if cfg.score.future_hits != cfg.observation.future_hits:
+        if parts_of(cfg.score)[0][1].future_hits != cfg.observation.future_hits:
             raise ValueError("ScoreCfg.future_hits and ObservationCfg.future_hits differ")
         # The score gives every hit to a hand, by where the drums are and where the sticks
         # start: put the robot at its start pose to read the tips.
@@ -152,14 +165,19 @@ class DrumEnv:
         self.obs = self.observation.obs  # (N, num_obs), refreshed by step and reset
 
         # One recording per physics step of the policy step: each writes its own row of `events`.
-        state = {"detector": self.detector, "matcher": self.matcher, "score": self.score, "sticks": self.sticks, "events": self.events}
+        state = {"detector": self.detector, "matcher": self.matcher, "score": self.score, "sticks": self.sticks, "events": self.events,
+                 "joint_work": self.joint_work, "env": {"stick_near": self.stick_near}}
         self._after_physics = [StepGraph(functools.partial(self._detect, k), state, torch.device(self.device), cfg.cuda_graph)
                                for k in range(decimation)]
 
         self.last_actions = torch.zeros_like(self.actions)  # the action before `actions`
+        hand_joints = torch.tensor([[name.startswith(side) for name in self.joint_names] for side in ("left", "right")],
+                                   device=self.device)
+        waist_angles, waist_mode, waist_reach = waist_modes(drum_names, drum_pos[:, :2])
         self.reward = Reward(cfg.reward, self.score, self.matcher, self.detector.drum_pos, self.detector.drum_normal,
-                             self.detector.drum_radius, *waist_modes(drum_names, drum_pos[:, :2]), self.num_actions,
-                             self.physics_dt, self.policy_dt)
+                             self.detector.drum_radius, waist_angles, waist_mode, hand_joints,
+                             drum_names.index("snare"), self.scene.env_origins + waist_joint,
+                             self.physics_dt, self.policy_dt, waist_reach=waist_reach)
         self.rew = self.reward.total  # (N,) reward of the last policy step, refreshed by step
         # Sums over the running episode of every environment: the reward and its terms, what
         # the reward counts, and what only the environment sees. `finished` adds up the
@@ -196,8 +214,11 @@ class DrumEnv:
         self.robot.set_joint_position_target(self.joint_target)
 
         self.matcher.begin()
+        self.joint_work.begin()
+        self.stick_near.zero_()
         for k in range(self.cfg.decimation):
             self.scene.write_data_to_sim()
+            self.joint_work.read()
             self.sim.step(render=False)
             self.scene.update(self.physics_dt)
             self.sticks.read()
@@ -213,19 +234,29 @@ class DrumEnv:
         self.score.future((self.episode_step + 1) * self.cfg.decimation, self.matcher.resolved())
         self.reward.compute(stick_state.tip_position(self.robot, self.tip_ids), self.robot.data.joint_pos[:, self.waist_joint],
                             self.robot.data.joint_vel[:, self.waist_joint], self.joint_range_pos(),
-                            events["tip_resting"] | events["body_resting"], self.actions, self.last_actions)
+                            events["tip_resting"] | events["body_resting"], self.actions, self.last_actions,
+                            self.joint_work.work, self.joint_work.limited, self.stick_near, events["bad_contact"],
+                            self.sticks.tip_velocity(), self.sticks.link_pos[:, 2:4])
         sums = self.episode_sums
         for name, value in self.reward.terms.items():
             sums[name] += value
         for name, value in self.reward.stats.items():
             sums[name] += value
         sums["reward"] += self.rew
+        sums["reward_task"] += self.reward.task
+        sums["reward_shaping"] += self.reward.shaping
         sums["steps"] += 1.0
         sums["saturation"] += (target != asked).float().mean(dim=1)  # share of the joints whose target was cut
         for name in ("off_center", "tip_bad_zone", "body_touch"):
             sums[name] += events[name].sum(dim=(0, 2, 3))
         # Arrivals on a played zone that were too slow to count as a hit.
         sums["slow_contact"] += (events["hit"] & (events["hit_speed"] < self.cfg.matcher.min_hit_speed)).sum(dim=(0, 2, 3))
+        valid = events["hit"] & (events["hit_speed"] >= self.cfg.matcher.min_hit_speed)
+        normal, tangent = events["hit_speed"] * valid, events["hit_tangent_speed"] * valid
+        sums["valid_hits"] += valid.sum(dim=(0, 2, 3))
+        sums["hit_normal_speed"] += normal.sum(dim=(0, 2, 3))
+        sums["hit_tangent_speed"] += tangent.sum(dim=(0, 2, 3))
+        sums["hit_efficiency"] += (normal.square() / (normal.square() + tangent.square() + 1e-9)).sum(dim=(0, 2, 3))
         self.episode_step += 1
         # Terminated: the score is over (last hit + tail), the regular end of the task.
         # Truncated: the time limit from outside, if one is set. No failure condition yet.
@@ -246,8 +277,14 @@ class DrumEnv:
 
     def _detect(self, k: int):
         """What the sticks did in physics step k of the policy step, from what `sticks` read:
-        the hit detector, the hit matcher, and `events`. Recorded as a CUDA graph (step_graph.py)."""
+        the hit detector, the hit matcher, `events` and the work of the joints. Recorded as a
+        CUDA graph (step_graph.py)."""
         sticks = self.sticks
+        self.joint_work.add()
+        gap, near = sticks.stick_gap(), self.cfg.reward.stick_distance
+        self.stick_near[:, 0] += ((near - gap) / near).clamp(0.0, 1.0).square()
+        self.stick_near[:, 1] += gap < near
+        self.stick_near[:, 2] += gap <= 0.0
         hits = self.detector.step(sticks.contact_forces(), sticks.tip_position(), sticks.tip_velocity(), *sticks.wrist_swing())
         self.matcher.step(hits.physics_step, hits.hit, hits.speed, hits.distance, hits.swing_speed, hits.angle)
         for name, field in EVENT_FIELDS.items():
@@ -329,7 +366,11 @@ class DrumEnv:
 
         correct, wrong, missed = total["correct_hits"], total["wrong_hits"], total["missed_targets"]
         targets = correct + missed
-        out = {"episodes": float(episodes), "reward/total": ratio(total["reward"], episodes)}
+        seconds, physics_steps = total["steps"] * self.policy_dt, total["steps"] * self.cfg.decimation
+        # Per episode: total = task + shaping_scale * shaping; the shaping and the terms without the scale.
+        out = {"episodes": float(episodes), "reward/total": ratio(total["reward"], episodes),
+               "reward/task": ratio(total["reward_task"], episodes), "reward/shaping": ratio(total["reward_shaping"], episodes),
+               "shaping_scale": float(self.reward.shaping_scale)}
         out.update({f"reward/{name}": ratio(total[name], episodes) for name in self.reward.terms})  # per episode
         out.update({
             "precision": ratio(correct, correct + wrong),
@@ -374,7 +415,42 @@ class DrumEnv:
             "tip_bad_zone": ratio(total["tip_bad_zone"], episodes),
             "body_touch": ratio(total["body_touch"], episodes),
             "slow_contact": ratio(total["slow_contact"], episodes),
+            # Bad contacts that began, per episode; share of the time the sticks were within
+            # RewardCfg.stick_distance of each other, and touched.
+            "bad_contacts": ratio(total["bad_contacts"], episodes),
+            # Of the policy steps in which a hand had nothing left to play: the share inside
+            # its idle zone over the snare, and the mean Q of the idle_pose reward.
+            "idle/left": ratio(total["idle_inside_left"], total["idle_steps_left"]),
+            "idle/right": ratio(total["idle_inside_right"], total["idle_steps_right"]),
+            "idle_quality": ratio(total["idle_q_left"] + total["idle_q_right"], total["idle_steps_left"] + total["idle_steps_right"]),
+            "stick_close": ratio(total["stick_close_time"], seconds),
+            "stick_touch": ratio(total["stick_touch_time"], seconds),
+            # How the strokes were made, per correct hit, over the last 0.3 s before it
+            # (rewards/swing.py): peak height of the tip centre above the surface [m] and its time before the
+            # hit [s], peak stick angle (up positive) [deg] and its time, mean tip speed along
+            # the normal and along the surface [m/s].
+            "swing/height": ratio(total["swing_height"], total["swing_hits"]),
+            "swing/height_time": ratio(total["swing_height_time"], total["swing_hits"]),
+            "swing/angle_deg": math.degrees(ratio(total["swing_angle"], total["swing_hits"])),
+            "swing/angle_time": ratio(total["swing_angle_time"], total["swing_hits"]),
+            "swing/normal_speed": ratio(total["swing_normal_speed"], total["swing_hits"]),
+            "swing/tangent_speed": ratio(total["swing_tangent_speed"], total["swing_hits"]),
+            # Mechanical work of the joints (state/joint_work.py): mean power of the robot [W]
+            # and work per correct hit [J].
+            "power/total": ratio(sum(total["joint_work"]), seconds),
+            "work_per_hit": ratio(sum(total["joint_work"]), correct),
+            "torque_limit": ratio(sum(total["torque_limited"]), physics_steps * self.num_actions),
+            # Of every arrival fast enough to count, one physics step before it: speed of the
+            # tip towards the surface and along it [m/s], and vn^2 / v^2.
+            "hit_normal_speed": ratio(total["hit_normal_speed"], total["valid_hits"]),
+            "hit_tangent_speed": ratio(total["hit_tangent_speed"], total["valid_hits"]),
+            "hit_efficiency": ratio(total["hit_efficiency"], total["valid_hits"]),
         })
+        for phase in PHASES:  # mean power of one arm [W] while its hand has that ahead
+            out[f"arm_power/{phase}"] = ratio(total[f"arm_work_{phase}"], total[f"arm_time_{phase}"])
+        for joint, work, limited in zip(self.joint_names, total["joint_work"], total["torque_limited"]):
+            out[f"power/{joint}"] = ratio(work, seconds)  # [W]
+            out[f"torque_limit/{joint}"] = ratio(limited, physics_steps)  # share of the physics steps at the effort limit
         for mode in range(3):  # share of the time in the mode; waist error in it; recall of the targets that ask for it
             out[f"waist_mode/share_{mode}"] = ratio(total["mode_steps"][mode], total["steps"])
             out[f"waist_mode/error_deg_{mode}"] = math.degrees(ratio(total["mode_error"][mode], total["mode_steps"][mode]))

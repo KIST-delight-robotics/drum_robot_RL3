@@ -7,8 +7,8 @@ tensors.
 
 import torch
 
-from drum_robot.tasks import score_hands
-from drum_robot.tasks.score_cfg import ScoreCfg
+from drum_robot.tasks.score import score_hands
+from drum_robot.tasks.score.score_cfg import ScoreCfg
 
 
 def generate(cfg: ScoreCfg, n: int, generator: torch.Generator, allowed: torch.Tensor, pair_allowed: torch.Tensor,

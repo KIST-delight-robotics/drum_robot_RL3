@@ -228,3 +228,6 @@ thirdparty/
 # Training outputs
 logs/
 outputs/
+
+# Scores read for training and tests (drum_robot/tasks/score/score_file.py)
+scores/

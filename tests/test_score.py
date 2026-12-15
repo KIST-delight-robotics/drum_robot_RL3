@@ -6,8 +6,8 @@
 import pytest
 import torch
 
-from drum_robot.tasks.score import KINDS, NO_TICK, Score
-from drum_robot.tasks.score_cfg import ScoreCfg
+from drum_robot.tasks.score.score import KINDS, NO_TICK, Score
+from drum_robot.tasks.score.score_cfg import ScoreCfg
 
 N = 6
 NAMES = ["snare", "floor", "mid", "high", "hihat", "ride", "crash_r", "crash_l"]
@@ -318,3 +318,15 @@ def test_hit_stays_until_it_is_resolved():
     resolved[0, 2, RIGHT] = True
     score.future(now, resolved)
     assert score.next_drum[0, :, LEFT].tolist() == [1, 6, -1, -1] and score.next_drum[0, :, RIGHT].tolist() == [3, 1, -1, -1]
+
+
+def test_windows_are_empty_until_the_score_is_shown():
+    """With reveal_s the windows show nothing until that long before the first hit."""
+    score = Score(ScoreCfg(mode="repeat", interval_s=(0.6, 0.6), lead_in_s=2.5, reveal_s=1.0), N, NAMES, POS, HAND_POS, DT, "cpu")
+    score.generate(torch.arange(N))
+    first = int(score.hit_ticks[0, 0])
+    for tick, shown in ((0, False), (first - 1001, False), (first - 1000, True), (first, True)):
+        goal, time, intensity = future(score, tick)
+        assert bool(goal.any()) == shown and bool((score.next_drum >= 0).any()) == shown, tick
+        if not shown:
+            assert not time.any() and not intensity.any()

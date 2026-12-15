@@ -19,6 +19,9 @@ TIP_BODY_NAMES = ["left_stick_tip", "right_stick_tip"]
 WRIST_BODY_NAMES = ["left_wrist", "right_wrist"]
 ELBOW_BODY_NAMES = ["left_elbow", "right_elbow"]
 TIP_RADIUS = 0.0075  # radius of the rounded end [m]: the tip touches a surface this far from its centre
+# The stick as it collides: a capsule of TIP_RADIUS around the line from the centre of the
+# tip this far back towards the wrist joint [m] (stick_collider and tip_collider of the robot file).
+STICK_LENGTH = 0.300
 
 
 def tip_body_ids(robot: Articulation) -> list[int]:
@@ -127,6 +130,22 @@ class StickReader:
         frame from that of the centre of mass, for the tip links only."""
         velocity = self.com_vel[:, :2]
         return velocity[..., :3] + torch.linalg.cross(velocity[..., 3:], math_utils.quat_apply(self.tip_quat, self.neg_tip_com), dim=-1)
+
+    def stick_gap(self) -> torch.Tensor:
+        """Distance between the surfaces of the two sticks, (num_envs,) [m]; below 0 when
+        they overlap. Each a capsule of TIP_RADIUS around STICK_LENGTH of the line from the
+        tip towards the wrist joint."""
+        tip, wrist = self.link_pos[:, :2], self.link_pos[:, 2:4]
+        back = wrist - tip
+        back = back / back.norm(dim=-1, keepdim=True).clamp(min=1e-6) * STICK_LENGTH  # tip -> other end
+        # Closest points of the two lines, each kept on its stick (s, t from 0 at the tip to 1).
+        d1, d2, r = back[:, 0], back[:, 1], tip[:, 0] - tip[:, 1]
+        b, c, f = (d1 * d2).sum(dim=-1), (d1 * r).sum(dim=-1), (d2 * r).sum(dim=-1)
+        a = e = STICK_LENGTH**2
+        s = ((b * f - c * e) / (a * e - b * b).clamp(min=1e-9)).clamp(0.0, 1.0)  # parallel sticks: any s does
+        t = ((b * s + f) / e).clamp(0.0, 1.0)
+        s = ((b * t - c) / a).clamp(0.0, 1.0)
+        return (r + d1 * s[:, None] - d2 * t[:, None]).norm(dim=-1) - 2.0 * TIP_RADIUS
 
     def wrist_swing(self) -> tuple[torch.Tensor, torch.Tensor]:
         """As `wrist_swing`."""

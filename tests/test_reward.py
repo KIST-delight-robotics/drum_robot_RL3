@@ -25,19 +25,26 @@ FAR = [500.0, 0.0, 0.0]
 ANGLES = torch.tensor([0.3, -0.1, -0.3])
 MODES = torch.zeros(2, 8, dtype=torch.long)
 MODES[0, 3], MODES[0, 4], MODES[1, 5], MODES[1, 6] = 1, 2, 1, 2
+# Joints of the action: the waist, then left and right in turn, as in the robot.
+# The waist 1 m behind drum 0 (the snare here): the idle zones lie at x = -/+0.08 m, 0.06 m wide, 0.08 to 0.20 m up.
+WAIST_POS = torch.tensor([0.0, -1.0, 0.0]).repeat(N, 1)
+HAND_JOINTS = torch.tensor([[j % 2 == 1 for j in range(9)], [j > 0 and j % 2 == 0 for j in range(9)]])
 
 
-def reward_of(run, left=FAR, right=FAR, resting=None, actions=None, last_actions=None, cfg=None, waist=0.3, joints=None, waist_vel=0.0):
+def reward_of(run, left=FAR, right=FAR, resting=None, actions=None, last_actions=None, cfg=None, waist=0.3, joints=None, waist_vel=0.0, work=None, limited=None, stick_near=None, bad_contact=None):
     """Reward for the policy step `run` just played; tips of environment 0 at left and right.
     waist: angle of the waist joint [rad]; 0.3 is the angle of mode 0."""
-    reward = Reward(cfg or RewardCfg(), run.score, run.matcher, DRUM_POS, DRUM_NORMAL, DRUM_RADIUS, ANGLES, MODES, 9, DT, POLICY_DT)
+    reward = Reward(cfg or RewardCfg(), run.score, run.matcher, DRUM_POS, DRUM_NORMAL, DRUM_RADIUS, ANGLES, MODES, HAND_JOINTS, 0, WAIST_POS, DT, POLICY_DT)
     run.score.future(torch.full((N,), run.tick), run.matcher.resolved())  # the next hits, as the environment does
     tips = torch.tensor(FAR).repeat(N, 2, 1)
     tips[0, 0], tips[0, 1] = torch.tensor(left), torch.tensor(right)
     zero = torch.zeros(N, 9)
     reward.compute(tips, torch.full((N,), waist), torch.full((N,), waist_vel), zero if joints is None else joints,
                    torch.zeros(D, N, 2, dtype=torch.bool) if resting is None else resting,
-                   zero if actions is None else actions, zero if last_actions is None else last_actions)
+                   zero if actions is None else actions, zero if last_actions is None else last_actions,
+                   zero if work is None else work, zero if limited is None else limited,
+                   torch.zeros(N, 3) if stick_near is None else stick_near, torch.zeros(D, N, 2) if bad_contact is None else bad_contact,
+                   torch.zeros(N, 2, 3), tips + torch.tensor([0.0, 0.0, 0.3]))
     return reward
 
 
@@ -129,9 +136,21 @@ def test_proximity_falls_off_outside_the_cylinder():
 
 def test_proximity_fades_before_the_hit():
     run = Run([(1000, 0)])
-    for tick, weight in ((500, 1.0), (800, 1.0), (850, 0.7407), (900, 0.2593), (950, 0.0), (990, 0.0)):
+    # Over the centre: ready up to 0.2 s before the hit, gone from 0.12 s; nothing from 0.12
+    # to 0.06 s (the backswing); the centre zone from 0.06 s, at any height, gone at 0.01 s.
+    for tick, weight in ((500, 1.0), (800, 1.0), (840, 0.5), (880, 0.0), (900, 0.0), (940, 0.0),
+                         (950, 0.5), (960, 1.0), (965, 1.0), (970, 1.0), (980, 0.5), (990, 0.0), (1000, 0.0)):
         run.play({}, tick)
-        assert proximity(run, left=over(0)) == pytest.approx(HAND * weight, abs=1e-6)
+        assert proximity(run, left=over(0)) == pytest.approx(HAND * weight, abs=1e-6), tick
+        assert proximity(run, left=over(0, x=0.06)) == pytest.approx(HAND * weight, abs=1e-6)  # 0.30 of the radius
+        if tick >= 880:
+            assert proximity(run, left=over(0, z=0.0)) == pytest.approx(HAND * weight, abs=1e-6)
+            assert proximity(run, left=over(0, z=0.5)) == pytest.approx(HAND * weight, abs=1e-6)
+    # At the edge of the ready cylinder, 0.09 m outside the centre zone: a tenth of that part.
+    for tick, weight in ((800, 1.0), (840, 0.5), (900, 0.0), (965, 0.1)):
+        edge = Run([(1000, 0)]).play({}, tick)
+        assert proximity(edge, left=over(0, x=0.15)) == pytest.approx(HAND * weight, abs=1e-6)
+    assert proximity(Run([(1000, 0)]).play({}, 965), left=over(0, x=0.09)) == pytest.approx(HAND / 2)  # one sigma out
     # The steps in which the hand is to be ready end 0.2 s before the hit: after that being
     # outside the cylinder is the stroke, and is not counted.
     for tick, counted in ((700, 1), (800, 1), (810, 0), (950, 0)):
@@ -161,7 +180,7 @@ def test_each_hand_has_its_own_next_hit():
 
 def test_proximity_moves_on_when_the_hit_is_resolved():
     run = Run([(1000, 0), (1500, 3)]).play({}, 900)
-    assert proximity(run, left=over(0)) == pytest.approx(HAND * 0.2593, abs=1e-6)
+    assert proximity(run, left=over(0, x=0.15)) == 0  # 0.1 s before the hit: the backswing, nothing asked
     # Answered ahead of its time: the next hit at once.
     run.play({960: [hit(LEFT, 0)]}, 965)
     assert proximity(run, left=over(3)) == pytest.approx(HAND) and proximity(run, left=over(0)) < HAND / 10
@@ -198,12 +217,142 @@ def test_resting_and_action_rate():
     assert reward.terms["action_rate"][0].item() == pytest.approx(-0.01 * (0.01 + 0.04))
 
 
+def test_energy():
+    assert RewardCfg().energy == -0.005
+    run = Run([(1000, 0), (1100, None, 3)]).play({}, 850)  # left: 0.15 s to its hit, right: 0.25 s
+    work, limited = torch.zeros(N, 9), torch.zeros(N, 9)
+    work[0] = torch.tensor([4.0, 1.0, 0.1, 2.0, 0.2, 3.0, 0.3, 0.5, 0.4])  # waist, then left and right in turn [J]
+    limited[0, 3] = 7.0
+    reward = reward_of(run, work=work, limited=limited)
+    assert reward.terms["energy"][0].item() == pytest.approx(-0.005 * 11.5)  # the work holds the time already
+    assert reward.terms["energy"][1:].abs().sum() == 0
+    stats = {name: value[0].tolist() for name, value in reward.stats.items()}
+    assert stats["joint_work"] == pytest.approx(work[0].tolist()) and stats["torque_limited"][3] == 7.0
+    # The arms without the waist, each by what its hand has ahead.
+    assert stats["arm_work_strike"] == pytest.approx(6.5) and stats["arm_work_waiting"] == pytest.approx(1.0)
+    assert (stats["arm_time_strike"], stats["arm_time_waiting"], stats["arm_time_idle"]) == pytest.approx((0.01, 0.01, 0.0))
+    assert stats["arm_work_idle"] == 0
+    # An environment without a score: both arms idle.
+    idle = {name: value[1].tolist() for name, value in reward.stats.items()}
+    assert idle["arm_time_idle"] == pytest.approx(0.02) and idle["arm_time_strike"] == 0
+
+
+def test_stick_collision_and_bad_contact():
+    cfg = RewardCfg()
+    assert (cfg.stick_collision, cfg.stick_distance, cfg.bad_contact) == (-5.0, 0.01, -0.5)
+    run = Run([(1000, 0)]).play({}, 10)
+    near = torch.zeros(N, 3)
+    near[0] = torch.tensor([2.5, 4.0, 1.0])  # closeness squared added up, 4 ms within 1 cm, 1 ms touching
+    bad = torch.zeros(D, N, 2)
+    bad[2, 0, LEFT], bad[7, 0, RIGHT] = 1.0, 2.0  # body or tip of the left; both of the right in one step
+    reward = reward_of(run, stick_near=near, bad_contact=bad)
+    assert reward.terms["stick_collision"][0].item() == pytest.approx(-5.0 * DT * 2.5)
+    assert reward.terms["bad_contact"][0].item() == pytest.approx(-1.5)
+    assert reward.terms["stick_collision"][1:].abs().sum() == 0 and reward.terms["bad_contact"][1:].abs().sum() == 0
+    stats = {name: value[0].tolist() for name, value in reward.stats.items()}
+    assert stats["stick_close_time"] == pytest.approx(0.004) and stats["stick_touch_time"] == pytest.approx(0.001) and stats["bad_contacts"] == 3
+    # Touching for a whole second: the weight.
+    near[0, 0] = D
+    assert reward_of(run, stick_near=near).terms["stick_collision"][0].item() == pytest.approx(-5.0 * POLICY_DT)
+
+
+def test_idle_pose():
+    cfg = RewardCfg()
+    assert (cfg.idle_pose, cfg.idle_offset_ratio, cfg.idle_radius_ratio, cfg.idle_height_min, cfg.idle_height_max) == (1.0, 0.4, 0.3, 0.08, 0.20)
+    idle_hand = HAND / 2  # half the weight of proximity
+
+    def idle_of(run, **tips):
+        return reward_of(run, **tips).terms["idle_pose"][0].item()
+
+    run = Run([(1000, 0)]).play({}, 10)  # the left hand has a hit, the right nothing
+    assert idle_of(run, right=[0.08, 0.0, 0.14]) == pytest.approx(idle_hand)
+    for tip in ([0.08, 0.0, 0.08], [0.08, 0.0, 0.20], [0.14, 0.0, 0.14], [0.08, 0.06, 0.10]):  # anywhere in its zone
+        assert idle_of(run, right=tip) == pytest.approx(idle_hand)
+    assert idle_of(run, right=[-0.08, 0.0, 0.14]) == pytest.approx(idle_hand / (1 + (0.10 / 0.05) ** 2))  # the other half: 0.1 m out
+    assert idle_of(run, right=[0.08, 0.0, 0.28]) == pytest.approx(idle_hand / 2)  # one sigma above
+    assert idle_of(run, left=[-0.08, 0.0, 0.14]) < 1e-6  # the left hand has a hit to play: nothing for it here
+    assert reward_of(run, right=[0.08, 0.0, 0.14]).terms["proximity"][0] < 1e-6  # nor proximity for the right (the left is far)
+    stats = {name: value[0].tolist() for name, value in reward_of(run, right=[0.08, 0.0, 0.14]).stats.items()}
+    assert (stats["idle_steps_left"], stats["idle_steps_right"], stats["idle_inside_right"]) == (0, 1, 1)
+    assert stats["idle_q_right"] == pytest.approx(1.0) and stats["idle_q_left"] == 0
+    # After the last hit both wait, each on its own side.
+    run.play({1000: [hit(LEFT, 0)]}, 1010)
+    assert idle_of(run, left=[-0.08, 0.0, 0.14], right=[0.08, 0.0, 0.14]) == pytest.approx(2 * idle_hand)
+    assert idle_of(run, left=[0.08, 0.0, 0.14], right=[-0.08, 0.0, 0.14]) < idle_hand / 2  # crossed
+    # Environments without a score: both hands idle, far away.
+    assert reward_of(run).terms["idle_pose"][1:].abs().max() < 1e-6
+
+
+def test_swing_of_a_stroke():
+    """The window of a stroke: 0.3 s before its hit, sampled at every policy step."""
+    run = Run([(1000, 0), (1600, 0)])
+    reward = Reward(RewardCfg(), run.score, run.matcher, DRUM_POS, DRUM_NORMAL, DRUM_RADIUS, ANGLES, MODES, HAND_JOINTS, 0, WAIST_POS, DT, POLICY_DT)
+    zero = torch.zeros(N, 9)
+    recorded = {}
+
+    def step(tick, height, angle_deg, hits=()):
+        run.play({run.tick + 1: list(hits)} if hits else {}, tick)
+        run.score.future(torch.full((N,), run.tick), run.matcher.resolved())
+        tips = torch.tensor(FAR).repeat(N, 2, 1)
+        tips[0, LEFT] = torch.tensor([0.0, 0.0, height])
+        a = math.radians(angle_deg)
+        wrists = tips - 0.3 * torch.tensor([math.cos(a), 0.0, math.sin(a)])  # the stick angle_deg up from the surface
+        velocity = torch.tensor([0.5, 0.0, -2.0]).repeat(N, 2, 1)
+        reward.compute(tips, torch.zeros(N), torch.zeros(N), zero, torch.zeros(D, N, 2, dtype=torch.bool), zero, zero, zero, zero,
+                       torch.zeros(N, 3), torch.zeros(D, N, 2), velocity, wrists)
+        for name, value in reward.stats.items():
+            if name.startswith("swing"):
+                recorded[name] = recorded.get(name, 0.0) + value[0].item()
+
+    for tick in range(10, 1000, 10):  # high early, outside the window; then a backswing to 0.18 m at 0.1 s and 40 deg at 0.08 s
+        height = 0.5 if tick < 700 else 0.18 if tick == 900 else 0.1
+        step(tick, height, 60.0 if tick < 700 else 40.0 if tick == 920 else 0.0)
+    assert recorded["swing_hits"] == 0
+    step(1000, 0.0, -20.0, [hit(LEFT, 0)])  # the hit
+    assert recorded["swing_hits"] == 1
+    assert recorded["swing_height"] == pytest.approx(0.18) and recorded["swing_height_time"] == pytest.approx(0.1)
+    assert math.degrees(recorded["swing_angle"]) == pytest.approx(40.0, abs=1e-3) and recorded["swing_angle_time"] == pytest.approx(0.08)
+    assert recorded["swing_normal_speed"] == pytest.approx(2.0) and recorded["swing_tangent_speed"] == pytest.approx(0.5)
+    # The second target is missed: nothing recorded for it, and its window does not carry on.
+    for tick in range(1010, 1700, 10):
+        step(tick, 0.3, 0.0)
+    assert recorded["swing_hits"] == 1 and reward.swing.steps[0, LEFT] == 0
+
+
 def test_total_is_the_sum_of_the_terms():
     run = Run([(1000, 0), (1500, 3)]).play({1010: [hit(LEFT, 0, speed=2.0), hit(RIGHT, 6)]}, 1015)
     resting = torch.ones(D, N, 2, dtype=torch.bool)
     reward = reward_of(run, left=[3.1, 0.0, 0.1], resting=resting, actions=torch.full((N, 9), 0.2))
     assert all(reward.terms[name][0] != 0 for name in ("hit", "wrong", "proximity", "resting", "action_rate"))
     assert torch.allclose(reward.total, sum(reward.terms.values()))
+
+
+def test_task_and_shaping():
+    from drum_robot.rewards.reward import SHAPING, TASK
+    assert sorted(SHAPING) == ["idle_pose", "proximity", "stroke_quality", "waist"] and len(TASK) == 10
+
+    def play(scale):
+        run = Run([(950, None, 5), (1000, 0), (1500, 3)])  # the right hand misses its hit in this step
+        run.play({1010: [hit(LEFT, 0, speed=2.0, swing=1.5), hit(RIGHT, 6)]}, 1015)
+        reward = Reward(RewardCfg(), run.score, run.matcher, DRUM_POS, DRUM_NORMAL, DRUM_RADIUS, ANGLES, MODES, HAND_JOINTS, 0, WAIST_POS, DT, POLICY_DT)
+        reward.shaping_scale = scale
+        run.score.future(torch.full((N,), run.tick), run.matcher.resolved())
+        tips = torch.tensor(FAR).repeat(N, 2, 1)
+        tips[0, 0] = torch.tensor([3.1, 0.0, 0.1])
+        reward.compute(tips, torch.full((N,), -0.2), torch.full((N,), 0.5), torch.full((N, 9), 0.99),
+                       torch.ones(D, N, 2, dtype=torch.bool), torch.full((N, 9), 0.2), torch.zeros(N, 9), torch.full((N, 9), 0.3), torch.zeros(N, 9),
+                       torch.ones(N, 3), torch.ones(D, N, 2), torch.zeros(N, 2, 3), tips)
+        return reward
+
+    full, half, none = play(1.0), play(0.5), play(0.0)
+    assert [name for name in TASK + SHAPING if full.terms[name][0] == 0] == []  # every term takes part
+    task, shaping = sum(full.terms[name] for name in TASK), sum(full.terms[name] for name in SHAPING)
+    for reward, scale in ((full, 1.0), (half, 0.5), (none, 0.0)):
+        assert all(torch.equal(reward.terms[name], full.terms[name]) for name in TASK + SHAPING)  # the terms without the scale
+        assert torch.allclose(reward.task, task) and torch.allclose(reward.shaping, shaping)
+        assert torch.allclose(reward.total, task + scale * shaping)
+    assert torch.allclose(full.total, sum(full.terms.values())) and torch.allclose(none.total, task)
+    assert not torch.allclose(none.total, full.total)
 
 
 def test_what_is_counted():
@@ -238,7 +387,7 @@ def test_waist_modes_come_from_the_drums():
     drums = {"snare": (-0.125, 0.361), "floor": (0.257, 0.359), "mid": (0.216, 0.597), "high": (-0.069, 0.607),
              "hihat": (-0.380, 0.430), "ride": (0.400, 0.680), "crash_r": (0.550, 0.400), "crash_l": (-0.260, 0.700)}
     names, xy = list(drums), torch.tensor(list(drums.values()))
-    angles, table = waist_modes(names, xy)
+    angles, table, reach = waist_modes(names, xy)
     # Towards the snare, halfway to the floor tom, halfway to the right crash; left is positive.
     assert [math.degrees(a) for a in angles.tolist()] == pytest.approx([19.10, -8.25, -17.44], abs=0.02)
     asked = {(hand, name): table[h, d].item() for h, hand in enumerate(("left", "right")) for d, name in enumerate(names)}
@@ -296,9 +445,48 @@ def test_waist_mode_is_that_of_the_earlier_hit():
     assert mode_of(run) == 0
 
 
+def test_waist_keeps_a_mode_that_serves_both_hands():
+    """The mode stays while it lets both hands play their next drums; when it does not, the
+    preferred one of the earlier hit if it serves, else the nearest that does."""
+    reach = torch.ones(2, D, 3, dtype=torch.bool)
+    reach[0, 4] = torch.tensor([False, True, True])  # left drum 4 (preferred 2): modes 1 and 2
+    reach[1, 5] = torch.tensor([True, True, False])  # right drum 5 (preferred 1): modes 0 and 1
+    reach[1, 6] = torch.tensor([True, False, False])  # right drum 6 (preferred 2, as in MODES): mode 0 only
+    reach[1, 6, 2] = True  # keep the preferred one playable; drum 7 below has no shared mode
+    reach[1, 7] = torch.tensor([True, False, False])
+
+    def modes(hits, ticks):
+        run = Run(hits)
+        reward = Reward(RewardCfg(), run.score, run.matcher, DRUM_POS, DRUM_NORMAL, DRUM_RADIUS, ANGLES, MODES, HAND_JOINTS, 0, WAIST_POS,
+                        DT, POLICY_DT, waist_reach=reach)
+        tips, zero = torch.tensor(FAR).repeat(N, 2, 1), torch.zeros(N, 9)
+        out = []
+        for tick in ticks:
+            run.play({}, tick)
+            run.score.future(torch.full((N,), run.tick), run.matcher.resolved())
+            reward.compute(tips, torch.zeros(N), torch.zeros(N), zero, torch.zeros(D, N, 2, dtype=torch.bool), zero, zero, zero, zero,
+                           torch.zeros(N, 3), torch.zeros(D, N, 2), torch.zeros(N, 2, 3), tips)
+            out.append(reward.waist.mode[0].item())
+        return out
+
+    # Left 4 then right 5: the first is the preferred 2 of left 4, which right 5 cannot use;
+    # mode 1 serves both, and stays.
+    assert modes([(1000, 4), (1300, None, 5)], [10, 20]) == [1, 1]
+    # Right 5 alone: its preferred mode 1; then left 4 joins in and 1 still serves: kept.
+    assert modes([(1000, None, 5), (1300, 4)], [10, 20]) == [1, 1]
+    # No mode serves left 4 and right 7: the earlier hit decides (left 4: its preferred 2).
+    assert modes([(1000, 4), (1300, None, 7)], [10]) == [2]
+    assert modes([(1000, None, 7), (1300, 4)], [10]) == [0]
+
+
 def test_waist_mode_changes_are_counted():
     run = Run([(300, 2), (600, None, 6), (900, 2)])
-    reward = Reward(RewardCfg(), run.score, run.matcher, DRUM_POS, DRUM_NORMAL, DRUM_RADIUS, ANGLES, MODES, 9, DT, POLICY_DT)
+    # The left plays drum 2 in mode 0 only, the right drum 6 in mode 2 only: no mode serves both.
+    reach = torch.ones(2, D, 3, dtype=torch.bool)
+    reach[0, 2] = torch.tensor([True, False, False])
+    reach[1, 6] = torch.tensor([False, False, True])
+    reward = Reward(RewardCfg(), run.score, run.matcher, DRUM_POS, DRUM_NORMAL, DRUM_RADIUS, ANGLES, MODES, HAND_JOINTS, 0, WAIST_POS, DT, POLICY_DT,
+                    waist_reach=reach)
     hits = {300: [hit(LEFT, 2)], 600: [hit(RIGHT, 6)], 900: [hit(LEFT, 2)]}
     tips, zero = torch.tensor(FAR).repeat(N, 2, 1), torch.zeros(N, 9)
     changes, modes = 0.0, []
@@ -307,7 +495,8 @@ def test_waist_mode_changes_are_counted():
         nonlocal changes
         run.play(hits, run.tick + 10)
         run.score.future(torch.full((N,), run.tick), run.matcher.resolved())
-        reward.compute(tips, torch.zeros(N), torch.full((N,), -1.5), zero, torch.zeros(D, N, 2, dtype=torch.bool), zero, zero)
+        reward.compute(tips, torch.zeros(N), torch.full((N,), -1.5), zero, torch.zeros(D, N, 2, dtype=torch.bool), zero, zero, zero, zero, torch.zeros(N, 3), torch.zeros(D, N, 2),
+                       torch.zeros(N, 2, 3), tips)
         changes += reward.stats["waist_switches"][0].item()
         modes.append(reward.waist.mode[0].item())
 
@@ -348,14 +537,18 @@ def test_stroke_quality_asks_for_the_wrist():
     assert RewardCfg().stroke_quality == 0.50
     assert stroke(1.85, 0.0) == 0  # the wrist held: pushed down, or swung from the elbow
     assert stroke(1.85, 1.85) == pytest.approx(0.50, rel=1e-5)  # all of the speed asked for from the wrist
-    assert stroke(1.85, 0.925) == pytest.approx(0.50 * 0.5, rel=1e-5)  # half of it: half the share, half the size
+    assert RewardCfg().stroke_wrist_share == 0.5
+    assert stroke(1.85, 0.925) == pytest.approx(0.50, rel=1e-5)  # half of it from the wrist, half from the arm: all the same
+    assert stroke(1.85, 1.3) == pytest.approx(0.50, rel=1e-5)
+    assert stroke(1.85, 0.4625) == pytest.approx(0.50 * 0.5, rel=1e-5)  # a quarter: half the share, half the size
     assert stroke(1.85, -0.5) == 0  # the wrist turning the stick away from the drum
     # The arm going up against the wrist (-2 and +3): the share is 3 of 5, not 3 of 1.
-    assert stroke(1.0, 3.0) == pytest.approx(0.50 * 0.8 / (1 + (0.85 / 0.5) ** 2), rel=1e-5)
+    assert stroke(1.0, 3.0) == pytest.approx(0.50 / (1 + (0.85 / 0.5) ** 2), rel=1e-5)
+    assert stroke(1.85, 2.3125) == pytest.approx(0.50, rel=1e-5)
     # All from the turning, and too soft or too hard: little.
-    assert stroke(0.6, 0.6) == pytest.approx(0.50 * 0.5 * (1 + 0.6 / 1.85) / (1 + (1.25 / 0.5) ** 2), rel=1e-5)
+    assert stroke(0.6, 0.6) == pytest.approx(0.50 * 0.5 * (1 + 0.6 / 0.925) / (1 + (1.25 / 0.5) ** 2), rel=1e-5)
     assert stroke(4.0, 4.0) == pytest.approx(0.50 / (1 + (2.15 / 0.5) ** 2), rel=1e-5)
-    assert stroke(0.6, 0.6) < 0.05 and stroke(4.0, 4.0) < 0.05
+    assert stroke(0.6, 0.6) < 0.06 and stroke(4.0, 4.0) < 0.05
     # The timing does not count here: `hit` pays for it.
     assert stroke(1.85, 1.85, tick=1030) == pytest.approx(0.50, rel=1e-5)
 
@@ -369,9 +562,9 @@ def test_stroke_quality_of_correct_hits_only():
     run.play({1000: [hit(LEFT, 0, speed=1.85, swing=1.85, angle=0.4)], 1002: [hit(RIGHT, 5, speed=3.65, swing=3.65)],
               1003: [hit(RIGHT, 3, speed=3.65, swing=1.825, angle=0.6)]}, 1010)
     reward = reward_of(run)
-    assert reward.terms["stroke_quality"][0].item() == pytest.approx(0.50 + 0.50 * 0.5, rel=1e-5)
+    assert reward.terms["stroke_quality"][0].item() == pytest.approx(0.50 + 0.50, rel=1e-5)
     stats = {name: value[0].tolist() for name, value in reward.stats.items()}
-    assert stats["correct_hits"] == 2 and stats["stroke_q"] == pytest.approx(1.5) and stats["stroke_ratio"] == pytest.approx(1.5, abs=1e-4)
+    assert stats["correct_hits"] == 2 and stats["stroke_q"] == pytest.approx(2.0) and stats["stroke_ratio"] == pytest.approx(1.5, abs=1e-4)
     assert stats["stroke_wrist_speed"] == pytest.approx(1.85 + 1.825) and stats["stroke_other_speed"] == pytest.approx(1.825, abs=1e-5)
     assert stats["stroke_angle"] == pytest.approx(1.0)
     # The policy step after: the hits are not paid again.

@@ -10,8 +10,9 @@ import math
 import torch
 
 from drum_robot.rewards.reward_cfg import RewardCfg
+from drum_robot.tasks.score.common.waist_reach import PREFERRED_MODE, WAIST_REACH
 from drum_robot.tasks.hit_matcher import HitMatcher
-from drum_robot.tasks.score import Score
+from drum_robot.tasks.score.score import Score
 
 TERMS = ["waist", "waist_motion"]
 STATS = {
@@ -24,14 +25,12 @@ STATS = {
 }
 NUM_MODES = 3
 
-# Modes other than 0, by (hand, drum). Left mid tom: played across the trunk; left floor
-# tom: not reached in mode 0 (docs, 2026-12-15).
-WAIST_MODE = {("right", "floor"): 1, ("right", "ride"): 1, ("left", "floor"): 1, ("right", "crash_r"): 2, ("left", "mid"): 2}
 
 
-def waist_modes(drum_names: list[str], drum_xy: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    """The angle of the waist joint for the modes 0, 1, 2, (3,) [rad], and the mode each
-    hand's drum asks for, (2, M) long: left, right.
+def waist_modes(drum_names: list[str], drum_xy: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """The angle of the waist joint for the modes 0, 1, 2, (3,) [rad]; the mode each hand
+    prefers for each drum, (2, M) long: left, right; and the modes in which each hand plays
+    each drum, (2, M, 3) bool (common/waist_reach.py).
 
     drum_xy: (M, 2) the drums seen from above, from the waist axis, x to the robot's right
     and y to its front. Mode 0 faces the snare, mode 1 halfway to the floor tom, mode 2
@@ -45,17 +44,25 @@ def waist_modes(drum_names: list[str], drum_xy: torch.Tensor) -> tuple[torch.Ten
     if not angles[0] < angles[1] < angles[2]:
         raise ValueError(f"waist modes: the angles {angles} do not go from the snare to the right")
     table = torch.zeros(2, len(drum_names), dtype=torch.long, device=drum_xy.device)
-    for (hand, drum), mode in WAIST_MODE.items():
+    for (hand, drum), mode in PREFERRED_MODE.items():
         table[("left", "right").index(hand), drum_names.index(drum)] = mode
-    return -torch.tensor(angles, device=drum_xy.device), table
+    reach = torch.zeros(2, len(drum_names), NUM_MODES, dtype=torch.bool, device=drum_xy.device)
+    for h, hand in enumerate(("left", "right")):
+        for drum, modes in WAIST_REACH[hand].items():
+            reach[h, drum_names.index(drum), list(modes)] = True
+    if not (reach.gather(2, table[..., None]).squeeze(2) | ~reach.any(dim=2)).all():  # a hand never plays the others
+        raise ValueError("A preferred waist mode does not let that hand play that drum (common/waist_reach.py)")
+    return -torch.tensor(angles, device=drum_xy.device), table, reach
 
 
 class Waist:
     """Keeps the mode from one policy step to the next, to count its changes."""
 
-    def __init__(self, angles: torch.Tensor, mode_of_drum: torch.Tensor, num_envs: int):
-        """angles, mode_of_drum: `waist_modes`."""
+    def __init__(self, angles: torch.Tensor, mode_of_drum: torch.Tensor, num_envs: int, reach: torch.Tensor | None = None):
+        """angles, mode_of_drum, reach: `waist_modes`; reach None = every mode serves every
+        hand and drum."""
         self.angles, self.mode_of_drum = angles, mode_of_drum
+        self.reach = torch.ones(*mode_of_drum.shape, NUM_MODES, dtype=torch.bool, device=angles.device) if reach is None else reach
         # The mode of the last policy step (-1: none yet) and its angle for the waist joint.
         self.mode = torch.full((num_envs,), -1, dtype=torch.long, device=angles.device)
         self.goal = angles[0].repeat(num_envs)
@@ -77,7 +84,19 @@ class Waist:
         has_hit = drum >= 0
         earliest = torch.where(has_hit, time, torch.inf).min(dim=1, keepdim=True).values
         first = has_hit & (time <= earliest + 0.5 * physics_dt)
-        mode = (self._asked(drum.clamp(min=0)) * first).max(dim=1).values
+        preferred = (self._asked(drum.clamp(min=0)) * first).max(dim=1).values
+        # The modes that serve every hand with a hit to come; none: those of the earlier one.
+        serves = torch.stack([self.reach[0][drum[:, 0].clamp(min=0)], self.reach[1][drum[:, 1].clamp(min=0)]], dim=1)  # (N, 2, 3)
+        both = (serves | ~has_hit[..., None]).all(dim=1)  # (N, 3)
+        both = torch.where(both.any(dim=1, keepdim=True), both, (serves | ~first[..., None]).all(dim=1))
+        # Keep the mode while it serves; else the preferred one of the earlier hit if it
+        # serves, else the nearest that does. Nothing to play: mode 0.
+        modes = torch.arange(NUM_MODES, device=drum.device)
+        now = self.mode.clamp(min=0)
+        keep = (self.mode >= 0) & both.gather(1, now[:, None]).squeeze(1)
+        nearest = torch.where(both, (modes - now[:, None]).abs(), NUM_MODES).argmin(dim=1)
+        mode = torch.where(keep, now, torch.where(both.gather(1, preferred[:, None]).squeeze(1), preferred, nearest))
+        mode = torch.where(has_hit.any(dim=1), mode, 0)
         switched = (mode != self.mode) & (self.mode >= 0)
         self.mode = mode
         self.goal = self.angles[mode]

@@ -8,8 +8,8 @@ import torch
 
 from drum_robot.tasks.hit_matcher import HitMatcher
 from drum_robot.tasks.hit_matcher_cfg import HitMatcherCfg
-from drum_robot.tasks.score import Score
-from drum_robot.tasks.score_cfg import ScoreCfg
+from drum_robot.tasks.score.score import Score
+from drum_robot.tasks.score.score_cfg import ScoreCfg
 
 from test_score import HAND_POS, POS
 

@@ -3,13 +3,18 @@
     pytest tests/test_score_patterns.py
 """
 
+import dataclasses
+
 import pytest
 import torch
 
-from drum_robot.tasks import score_patterns
-from drum_robot.tasks.score import KINDS, NO_TICK, Score
-from drum_robot.tasks.score_cfg import GRID_STEPS, ScoreCfg
-from drum_robot.tasks.score_patterns import BACKBEAT, FILLS, GROOVES, RUDIMENTS, TIMEKEEPERS
+from drum_robot.tasks.score import score_patterns
+from drum_robot.tasks.score.score import KINDS, NO_TICK, Score, max_duration_s
+from drum_robot.tasks.score.score_cfg import GRID_STEPS, ScoreCfg
+from drum_robot.tasks.score.score_patterns import BACKBEAT, FILLS, GROOVES, RUDIMENTS, TIMEKEEPERS
+from drum_robot.tasks.score import stages
+from drum_robot.tasks.score.common import natural
+from drum_robot.tasks.score.stages import STAGES
 from test_score import HAND_POS, POS
 
 N = 300
@@ -71,7 +76,7 @@ def test_what_generate_returns():
     before = score.hit_ticks.clone()
     kind = torch.tensor([KINDS.index(name) for name in ("repeat", "rudiment", "groove", "groove_fill", "syncopation", "random")])
     ticks, drum, intensity, lengths = score_patterns.generate(
-        score.cfg, kind, score.generator, score.pattern_tables, score.allowed, score.hands, score.lead_ticks, DT)
+        score.cfg, kind, score.generator, score.parts[0].pattern_tables, score.parts[0].allowed, score.hands, score.parts[0].lead_ticks, DT)
     assert ticks.shape == (6, 32) and ticks.dtype == torch.int64
     assert drum.shape == (6, 32, 2) and drum.dtype == torch.int64
     assert intensity.shape == (6, 32, 2) and intensity.dtype == torch.float32
@@ -307,3 +312,190 @@ def test_what_is_switched_off_is_not_checked():
     # No hi-hat, but no groove either.
     make("repeat", drums=["snare", "floor"])
     make("random", excluded_pairs=[("hihat", "snare")], max_hits=16)
+
+
+def test_stage_1():
+    """Stage 1: one drum, one hand, 16 hits, the 12 pairs (drum, hand) about as often, four
+    tempi times quarter, eighth and sixteenth notes, with a rest before and after."""
+    cfg = STAGES[1]
+    n = 2400
+    score = Score(cfg, n, NAMES, POS, HAND_POS, DT, "cpu")
+    score.generate(torch.arange(n))
+    intervals, pairs = set(), {}
+    for env in range(n):
+        length = int(score.score_length[env])
+        assert length == 16
+        ticks = score.hit_ticks[env, :length]
+        assert ticks[0] == 2500 and (score.hit_ticks[env, length:] == NO_TICK).all()
+        gaps = {int(x) for x in ticks.diff()}
+        step = min(gaps)
+        assert max(gaps) - step <= 1  # each step rounded by itself
+        assert any(abs(60000 / bpm / notes - step) <= 1 for bpm in (60, 80, 100, 120) for notes in (1, 2, 4)), step
+        intervals.add(round(step / 5))
+        drums = score.drum_ids[env, :length]
+        right = bool(drums[0, 1] >= 0)
+        played = drums[:, int(right)]
+        assert (played == played[0]).all() and (drums[:, 1 - int(right)] == -1).all()  # one drum, one hand
+        pair = (NAMES[int(played[0])], "right" if right else "left")
+        assert HANDS[pair[0]] in ("both", pair[1])
+        pairs[pair] = pairs.get(pair, 0) + 1
+        assert int(score.end_tick[env]) == int(ticks[-1]) + 2000
+    # 12 kinds less a sixteenth at 120 BPM (natural.py), 9 intervals: a sixteenth at 60 is an
+    # eighth at 120, an eighth at 60 a quarter at 120.
+    assert len(intervals) == 9 and 25 not in intervals
+    # The crashes only in quarter notes (natural.py: CRASH_INTERVAL_S); a score left out is
+    # drawn again from all the pairs, so they come up about half as often as the others.
+    assert len(pairs) == 12
+    crash = {pair: count for pair, count in pairs.items() if pair[0] in natural.CRASHES}
+    rest = [count for pair, count in pairs.items() if pair[0] not in natural.CRASHES]
+    assert min(rest) > max(rest) * 0.75 and all(0.3 * min(rest) < count < 0.8 * min(rest) for count in crash.values())
+    assert score.min_interval_ticks == 125  # a sixteenth at 120 BPM
+    assert cfg.max_duration_s() == pytest.approx(2.5 + 15.0 + 2.0)
+
+
+def test_stage_2():
+    """Stage 2: one of the four drums both hands play, the hands taking turns, either first."""
+    n = 1200
+    score = Score(STAGES[2], n, NAMES, POS, HAND_POS, DT, "cpu")
+    score.generate(torch.arange(n))
+    drums, first = set(), set()
+    for env in range(n):
+        length = int(score.score_length[env])
+        assert length == 16 and score.hit_ticks[env, 0] == 2500
+        hits = score.drum_ids[env, :length]
+        right = hits[:, 1] >= 0
+        assert ((hits >= 0).sum(dim=1) == 1).all() and (right[1:] != right[:-1]).all()  # one hand at a time, in turns
+        played = hits.max(dim=1).values
+        assert (played == played[0]).all()
+        drums.add(NAMES[int(played[0])])
+        first.add(bool(right[0]))
+    assert drums == {"snare", "high", "mid", "floor"} and first == {False, True}
+    assert score.min_interval_ticks == 125
+
+
+def test_a_mix_of_stages():
+    """Each new score comes from one stage of the mix, by its weight, with that stage's tail
+    and the windows hidden until its reveal_s before the first hit."""
+    other = dataclasses.replace(STAGES[2], tail_s=1.0, reveal_s=0.5, lead_in_s=1.5)
+    n = 3000
+    score = Score(((0.25, STAGES[1]), (0.75, other)), n, NAMES, POS, HAND_POS, DT, "cpu")
+    score.generate(torch.arange(n))
+    from_2 = score.part == 1
+    assert 0.70 < from_2.float().mean() < 0.80
+    assert (score.hit_ticks[from_2, 0] == 1500).all() and (score.hit_ticks[~from_2, 0] == 2500).all()
+    last = score.hit_ticks.gather(1, score.score_length[:, None] - 1).squeeze(1)
+    assert torch.equal(score.end_tick, last + torch.where(from_2, 1000, 2000))
+    assert torch.equal(score.reveal_ticks, torch.where(from_2, 500, 1000))
+    # Stage 1 pieces use one hand, stage 2 pieces take turns.
+    one_hand = ((score.drum_ids[:, :16] >= 0).sum(dim=1) == 0).any(dim=1)
+    assert torch.equal(one_hand, ~from_2)
+    # A new score for some environments only: they may change stage, the others keep theirs.
+    before = score.hit_ticks.clone()
+    score.generate(torch.tensor([0, 1, 2]))
+    assert torch.equal(score.hit_ticks[3:], before[3:])
+    assert stages.mix([1]) is STAGES[1] and stages.mix([1, 2]) == ((1.0, STAGES[1]), (1.0, STAGES[2]))
+    assert max_duration_s(stages.mix([1, 2])) == pytest.approx(19.5)
+    with pytest.raises(ValueError):
+        Score(((1.0, STAGES[1]), (1.0, dataclasses.replace(STAGES[2], max_hits=40))), n, NAMES, POS, HAND_POS, DT, "cpu")
+    with pytest.raises(ValueError):
+        stages.mix([1, 9])
+
+
+def test_stage_3():
+    """Stage 3: one hand, a new drum it can play every 4 hits, never the same twice in a row."""
+    n = 2000
+    score = Score(STAGES[3], n, NAMES, POS, HAND_POS, DT, "cpu")
+    score.generate(torch.arange(n))
+    hands, drums = {}, {"left": set(), "right": set()}
+    for env in range(n):
+        length = int(score.score_length[env])
+        assert length == 16 and score.hit_ticks[env, 0] == 2500
+        hits = score.drum_ids[env, :length]
+        right = bool(hits[0, 1] >= 0)
+        side = "right" if right else "left"
+        played = hits[:, int(right)]
+        assert (hits[:, 1 - int(right)] == -1).all() and (played >= 0).all()  # one hand
+        groups = played.view(4, 4)
+        assert (groups == groups[:, :1]).all()  # 4 hits per drum
+        assert (groups[1:, 0] != groups[:-1, 0]).all()  # never the same drum twice in a row
+        for drum in groups[:, 0].tolist():
+            assert HANDS[NAMES[drum]] in ("both", side)
+            drums[side].add(NAMES[drum])
+        hands[side] = hands.get(side, 0) + 1
+    assert 0.45 < hands["left"] / n < 0.55
+    assert score.min_interval_ticks == 250  # an eighth at 120 BPM: no sixteenths
+    assert drums["left"] == {"snare", "floor", "mid", "high", "crash_l"}
+    assert drums["right"] == {"snare", "floor", "mid", "high", "hihat", "ride", "crash_r"}
+    with pytest.raises(ValueError):
+        ScoreCfg(drum_change_every=(0,))
+
+
+def test_stage_4():
+    """Stage 4: the hands take turns, each moving over its own drums every 1, 2, 4 or 8 of
+    its own hits (8: one drum throughout), the period drawn for each hand by itself."""
+    n = 3000
+    score = Score(STAGES[4], n, NAMES, POS, HAND_POS, DT, "cpu")
+    score.generate(torch.arange(n))
+    periods, first, met = set(), set(), 0
+    for env in range(n):
+        length = int(score.score_length[env])
+        assert length == 16 and score.hit_ticks[env, 0] == 2500
+        hits = score.drum_ids[env, :length]
+        right = hits[:, 1] >= 0
+        assert ((hits >= 0).sum(dim=1) == 1).all() and (right[1:] != right[:-1]).all()  # one at a time, in turns
+        first.add(bool(right[0]))
+        own = {}
+        for side, hand in (("left", 0), ("right", 1)):
+            drums = hits[hits[:, hand] >= 0, hand]
+            assert len(drums) == 8
+            assert all(HANDS[NAMES[d]] in ("both", side) for d in drums.tolist())
+            # The period: the shortest run of one drum that does not end the hand's hits.
+            runs, start = [], 0
+            for i in range(1, 9):
+                if i == 8 or drums[i] != drums[i - 1]:
+                    runs.append(i - start)
+                    start = i
+            k = min(runs[:-1]) if len(runs) > 1 else 8
+            assert all(run == k for run in runs[:-1]) and runs[-1] <= k  # never the same drum twice in a row
+            periods.add((side, k))
+            own[side] = drums
+        met += bool((own["left"] == own["right"]).any())  # both hands on one drum at some point
+    assert first == {False, True}
+    assert {k for side, k in periods if side == "left"} == {1, 2, 4, 8} and {k for side, k in periods if side == "right"} == {1, 2, 4, 8}
+    assert met > 0 and score.min_interval_ticks == 125
+    # Without the rules of natural.py such scores come up.
+    free = Score(dataclasses.replace(STAGES[4], natural=False), n, NAMES, POS, HAND_POS, DT, "cpu")
+    free.generate(torch.arange(n))
+    assert free.parts[0].unnatural(free.hit_ticks, free.drum_ids, free.score_length).any()
+
+
+@pytest.mark.parametrize("stage", sorted(STAGES))
+def test_stages_leave_out_what_drummers_do_not_play(stage):
+    """common/natural.py, checked hit by hit on the scores of every stage."""
+    n = 1500
+    score = Score(STAGES[stage], n, NAMES, POS, HAND_POS, DT, "cpu")
+    score.generate(torch.arange(n))
+    assert not score.parts[0].unnatural(score.hit_ticks, score.drum_ids, score.score_length).any()
+    for env in range(n):
+        length = int(score.score_length[env])
+        ticks, hits = score.hit_ticks[env, :length].tolist(), score.drum_ids[env, :length].tolist()
+        for a, b in zip(hits[:-1], hits[1:]):  # a hit and the next one by the other hand
+            if (a[0] >= 0) != (b[0] >= 0):
+                left, right = (a[0], b[1]) if a[0] >= 0 else (b[0], a[1])
+                assert natural.pair_ok(NAMES[left], NAMES[right]), (NAMES[left], NAMES[right])
+        for hand in range(2):
+            mine = [(t, h[hand]) for t, h in zip(ticks, hits) if h[hand] >= 0]
+            for (t0, d0), (t1, d1) in zip(mine[:-1], mine[1:]):
+                assert t1 - t0 >= 130  # no hand faster than 0.13 s
+            crashes = [t for t, d in mine if NAMES[d] in natural.CRASHES]
+            assert all(t1 - t0 >= 450 for t0, t1 in zip(crashes[:-1], crashes[1:]))
+            # A drum left after fewer than 4 hits: the next one is near.
+            runs = []
+            for t, d in mine:
+                if runs and runs[-1][0] == d:
+                    runs[-1][1] += 1
+                else:
+                    runs.append([d, 1])
+            for (d0, count), (d1, _) in zip(runs[:-1], runs[1:]):
+                if count < natural.QUICK_MOVE_HITS:
+                    assert torch.dist(POS[d0], POS[d1]) <= natural.NEAR_M + 1e-6, (NAMES[d0], NAMES[d1])

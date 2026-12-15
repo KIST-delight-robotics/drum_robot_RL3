@@ -1,17 +1,22 @@
-"""proximity: each hand ready over the drum of its next open hit (RewardCfg)."""
+"""proximity: each hand ready over the drum of its next open hit, then over its centre (RewardCfg)."""
 
 import torch
 
 from drum_robot.rewards.reward_cfg import RewardCfg
-from drum_robot.tasks.score import Score
+from drum_robot.tasks.score.score import Score
 
 TERMS = ["proximity"]
 # Per hand: policy steps in which it is to be ready (a next hit at least ready_time_full
 # ahead: later it is to leave the cylinder and strike), those of them inside the ready
-# cylinder, and the sum of Qs * Qt over all steps. Both hands together, over the steps in
+# cylinder, and the sum of wr * Qs + ws * Qc over all steps. Both hands together, over the steps in
 # which they are to be ready: how far outside the cylinder [m].
 STATS = {"ready_steps_left": "env", "ready_steps_right": "env", "ready_left": "env", "ready_right": "env",
          "proximity_left": "env", "proximity_right": "env", "ready_height_error": "env", "ready_radius_error": "env"}
+
+
+def _smoothstep(x: torch.Tensor) -> torch.Tensor:
+    x = x.clamp(0.0, 1.0)
+    return x.square() * (3.0 - 2.0 * x)
 
 
 def compute(cfg: RewardCfg, score: Score, tip_pos: torch.Tensor, drum_pos: torch.Tensor, drum_normal: torch.Tensor,
@@ -29,8 +34,13 @@ def compute(cfg: RewardCfg, score: Score, tip_pos: torch.Tensor, drum_pos: torch
     error_h = (cfg.ready_height_min - height).clamp(min=0.0) + (height - cfg.ready_height_max).clamp(min=0.0)
     error_r = (radial - cfg.ready_radius_ratio * drum_radius[drum]).clamp(min=0.0)
     q_space = 1.0 / (1.0 + (error_h / cfg.ready_sigma_height).square() + (error_r / cfg.ready_sigma_radius).square())
-    u = ((score.time_to_hit[:, 0] - cfg.ready_time_free) / (cfg.ready_time_full - cfg.ready_time_free)).clamp(0.0, 1.0)
-    q_ready = has_hit * q_space * u.square() * (3.0 - 2.0 * u)
+    error_c = (radial - cfg.strike_radius_ratio * drum_radius[drum]).clamp(min=0.0)
+    q_centre = 1.0 / (1.0 + (error_c / cfg.strike_sigma_radius).square())
+    time = score.time_to_hit[:, 0]
+    w_ready = _smoothstep((time - cfg.ready_time_free) / (cfg.ready_time_full - cfg.ready_time_free))
+    w_strike = (_smoothstep((cfg.strike_time_start - time) / (cfg.strike_time_start - cfg.strike_time_full))
+                * _smoothstep((time - cfg.strike_time_free) / (cfg.strike_time_end - cfg.strike_time_free)))
+    q_ready = has_hit * (w_ready * q_space + w_strike * q_centre)
     # Halved whether or not the other hand has a hit: a hand's reward does not depend on the other.
     terms["proximity"] = 0.5 * cfg.proximity * policy_dt * q_ready.sum(dim=1)
 

@@ -191,6 +191,33 @@ def test_metrics_only_at_the_interval_and_only_with_finished_episodes(vec_env):
     assert extras["log"]["episodes"] == NUM_ENVS and env.finished_episodes == 0
 
 
+def test_shaping_scale_follows_the_iteration(vec_env):
+    env, reward = vec_env.env, vec_env.env.reward
+    restart(vec_env)
+    actions = torch.zeros(NUM_ENVS, 9, device=vec_env.device)
+    with pytest.raises(ValueError):
+        vec_env.set_shaping_decay(5, 3, 0)
+    try:
+        # As a run continued at iteration 10: all of the shaping up to 11, none from 13 on.
+        vec_env.set_shaping_decay(11, 13, 10)
+        seen = []
+        for iteration in range(10, 15):
+            for _ in range(LOG_INTERVAL):
+                _, rewards, _, _ = vec_env.step(actions)
+                assert torch.allclose(rewards, reward.task + reward.shaping_scale * reward.shaping, atol=1e-6)
+                assert (reward.shaping.abs() > 1e-3).all()  # the waist is away from its angle: something to scale
+            seen.append(reward.shaping_scale)
+        assert seen == [1.0, 1.0, 0.5, 0.0, 0.0]
+        assert torch.allclose(rewards, reward.task, atol=1e-6) and env.metrics(clear=False)["shaping_scale"] == 0.0
+        # The same iteration gives the same scale, wherever the run was started.
+        vec_env.set_shaping_decay(11, 13, 12)
+        vec_env.step(actions)
+        assert reward.shaping_scale == 0.5
+    finally:
+        vec_env.shaping_decay, reward.shaping_scale = None, 1.0
+    env.metrics()
+
+
 def test_training_runs(vec_env, tmp_path):
     # With a log folder, as in training (RSL-RL's learn needs one): the metrics of the
     # episodes that end on the way go through its logging.

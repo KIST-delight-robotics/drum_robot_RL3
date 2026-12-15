@@ -38,6 +38,11 @@ STICKS = ["left", "right"]
 PAD_ZONE_NAMES = ("center", "rim", "shell")
 
 
+# Zones where the body of a stick is a bad contact: a pad's rim and shell, a cymbal's bow
+# (with the bell of the hi-hat and the crashes, one zone with it). Not on a cymbal's edge or
+# the ride's bell, which are struck with the shoulder of the stick, nor on a pad's head.
+BODY_BAD_ZONES = ("rim", "shell", "bow")
+
 @dataclass
 class StickHits:
     """Result of one physics step. N environments, 2 sticks (left, right), Z zones (ZONES)."""
@@ -53,6 +58,7 @@ class StickHits:
     distance: torch.Tensor  # (N, 2, Z) float   tip distance from the drum axis / playing radius
     swing_speed: torch.Tensor  # (N, 2, Z) float   the part of `speed` that the wrist joint made [m/s]
     angle: torch.Tensor  # (N, 2, Z) float   angle of the stick to the surface, same step as `speed` [rad]
+    tangent_speed: torch.Tensor  # (N, 2, Z) float   tip speed along the surface, same step as `speed` [m/s]
     # Contact force at this step [N].
     tip_force: torch.Tensor  # (N, 2, Z) float
     body_force: torch.Tensor  # (N, 2, Z) float
@@ -60,6 +66,10 @@ class StickHits:
     tip_contact_time: torch.Tensor  # (N, 2) float
     body_contact_time: torch.Tensor  # (N, 2) float
     tip_resting: torch.Tensor  # (N, 2) bool     tip_contact_time > REST_TIME
+    # Bad contacts of each stick that begin at this step, 0 to 2: its body comes onto a zone
+    # of BODY_BAD_ZONES, its tip onto the drums on a zone that is not played. The body counts
+    # once for as long as it stays on such zones, the tip once for as long as it stays on the drums.
+    bad_contact: torch.Tensor  # (N, 2) float
     body_resting: torch.Tensor  # (N, 2) bool
     hit_count: torch.Tensor  # (N, 2, Z) long    hits since the reset
 
@@ -84,6 +94,7 @@ class HitDetector:
         self.is_center = torch.tensor([zone == "center" for _, zone in ZONES], device=device)
         # Zones that are played: a pad's center, every zone of a cymbal.
         self.played = torch.tensor([zone not in PAD_ZONE_NAMES or zone == "center" for _, zone in ZONES], device=device)
+        self.body_bad = torch.tensor([zone in BODY_BAD_ZONES for _, zone in ZONES], device=device)
         self.tip_parts = torch.tensor([STICK_PARTS.index(f"{stick}_tip") for stick in STICKS], device=device)
         self.body_parts = torch.tensor([STICK_PARTS.index(f"{stick}_body") for stick in STICKS], device=device)
 
@@ -97,6 +108,7 @@ class HitDetector:
         self.fresh = torch.ones(num_envs, dtype=torch.bool, device=device)  # no previous step yet
         self.tip_contact_time = torch.zeros(num_envs, 2, device=device)
         self.body_contact_time = torch.zeros(num_envs, 2, device=device)
+        self.body_on_bad = torch.zeros(num_envs, 2, dtype=torch.bool, device=device)
         self.physics_step = torch.zeros(num_envs, dtype=torch.long, device=device)
         self.hit_count = torch.zeros(num_envs, 2, num_zones, dtype=torch.long, device=device)
 
@@ -108,6 +120,7 @@ class HitDetector:
         self.fresh[env_ids] = True
         self.tip_contact_time[env_ids] = 0.0
         self.body_contact_time[env_ids] = 0.0
+        self.body_on_bad[env_ids] = False
         self.physics_step[env_ids] = 0
         self.hit_count[env_ids] = 0
 
@@ -138,7 +151,9 @@ class HitDetector:
         distance = (offset - height * normal).norm(dim=-1) / self.drum_radius  # (N, 2, M)
         before = torch.where(self.fresh[:, None, None], tip_vel, self.tip_vel)
         speed = -(before[:, :, None, :] * normal).sum(dim=-1)  # (N, 2, M)
+        tangent_speed = (before.square().sum(dim=-1)[:, :, None] - speed.square()).clamp(min=0.0).sqrt()
         distance, speed = distance[:, :, self.drum_of_zone], speed[:, :, self.drum_of_zone]  # (N, 2, Z)
+        tangent_speed = tangent_speed[:, :, self.drum_of_zone]
         # How the stick moved at that same step before the contact: the part of the speed
         # that the wrist joint made, and its angle to the surface (0 along it, pi/2 upright).
         fresh = self.fresh[:, None, None]
@@ -151,6 +166,11 @@ class HitDetector:
         hit = tip_onset & arrived & self.played & ~outside
         off_center = tip_onset & arrived & outside
         tip_bad_zone = tip_onset & ~self.played
+
+        body_on_bad = (body_touch & self.body_bad).any(dim=-1)
+        bad_contact = ((body_on_bad & ~self.body_on_bad).float()
+                       + ((tip_touch & ~self.played).any(dim=-1) & (self.tip_contact_time == 0)).float())
+        self.body_on_bad.copy_(body_on_bad)
 
         # Time on the drums, kept running when the part slides from one zone to another.
         # The state is written into the tensors it is in (copy_), never put in new ones: the
@@ -179,11 +199,13 @@ class HitDetector:
             distance=distance * tip_onset,
             swing_speed=swing_speed * tip_onset,
             angle=angle * tip_onset,
+            tangent_speed=tangent_speed * tip_onset,
             tip_force=tip_force,
             body_force=body_force,
             tip_contact_time=self.tip_contact_time.clone(),
             body_contact_time=self.body_contact_time.clone(),
             tip_resting=self.tip_contact_time > REST_TIME,
+            bad_contact=bad_contact,
             body_resting=self.body_contact_time > REST_TIME,
             hit_count=self.hit_count.clone(),
         )

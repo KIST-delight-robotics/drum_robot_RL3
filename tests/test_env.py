@@ -197,7 +197,7 @@ def test_observation_shows_the_score(env):
     # the same times, so the old scores are marked to tell them from a new one.
     env.score.hit_ticks[:, 0] = 7
     env.reset(torch.tensor([2], device=env.device))
-    assert env.score.hit_ticks[:, 0].tolist() == [7, 7, env.score.lead_ticks, 7]
+    assert env.score.hit_ticks[:, 0].tolist() == [7, 7, env.score.parts[0].lead_ticks, 7]
 
 
 def test_default_episode_does_not_cut_the_score():
@@ -213,7 +213,7 @@ def test_end_of_the_score_terminates_that_environment(env):
         terminated, truncated = env.step(zero(env))
         assert terminated.tolist() == [False, k == 3, False, False] and not truncated.any()
     assert env.episode_step.tolist() == [3, 0, 3, 3]
-    assert env.score.hit_ticks[:, 0].tolist() == [7, env.score.lead_ticks, 7, 7]  # a new score for environment 1 only
+    assert env.score.hit_ticks[:, 0].tolist() == [7, env.score.parts[0].lead_ticks, 7, 7]  # a new score for environment 1 only
     assert int(env.score.end_tick[1]) >= 5500  # of full length again
 
 
@@ -265,9 +265,115 @@ def test_reward_and_metrics(env):
     metrics = env.metrics()
     assert metrics["episodes"] == NUM_ENVS and metrics["reward/total"] == pytest.approx(total.mean().item(), rel=1e-4)
     assert metrics["reward/total"] == pytest.approx(sum(metrics[f"reward/{name}"] for name in env.reward.terms), rel=1e-4)
+    assert metrics["shaping_scale"] == 1.0 and metrics["reward/total"] == pytest.approx(metrics["reward/task"] + metrics["reward/shaping"], rel=1e-4)
+    assert metrics["reward/shaping"] == pytest.approx(sum(metrics[f"reward/{name}"] for name in ("proximity", "waist", "stroke_quality")), rel=1e-4)
     assert metrics["recall"] == 0.0 and math.isnan(metrics["timing_mae_ms"])  # the first target was missed, none hit
     assert 0.0 <= metrics["saturation"] <= 1.0 and metrics["resting"] == 0.0
+    work = -sum(metrics[f"power/{joint}"] for joint in env.joint_names) * EPISODE_STEPS * env.policy_dt * 0.005
+    assert metrics["reward/energy"] == pytest.approx(work, rel=1e-3) and metrics["power/total"] > 1.0
+    assert 0.0 <= metrics["torque_limit"] <= 1.0 and metrics["arm_power/strike"] > 0 and math.isnan(metrics["work_per_hit"])
     assert env.metrics()["episodes"] == 0  # cleared
+
+
+def test_joint_work_adds_up_over_the_physics_steps(env):
+    env.reset()
+    work, ids = env.joint_work, env.joint_ids
+    data, read, taken = env.robot.data, env.joint_work.read, []
+
+    def spy():  # what `read` took at every physics step, and the joint state of that moment
+        read()
+        taken.append((work.torque.clone(), work.velocity.clone(), data.joint_pos[:, ids].clone(), data.joint_pos_target[:, ids].clone()))
+
+    work.read = spy
+    try:
+        for step in range(4):  # the CUDA graph is recorded in the second step and replayed from then on
+            taken.clear()
+            env.step(0.5 * torch.ones(NUM_ENVS, env.num_actions, device=env.device) * (-1) ** step)
+            assert len(taken) == env.cfg.decimation
+            expected = sum((torque * velocity).abs() for torque, velocity, _, _ in taken) * env.physics_dt
+            assert torch.allclose(work.work, expected, rtol=1e-5, atol=1e-9) and (work.work.sum(dim=1) > 0).all()  # this step only
+            assert torch.allclose(env.reward.terms["energy"], -0.005 * expected.sum(dim=1), rtol=1e-5)
+            limit = data.joint_effort_limits[:, ids]
+            at_limit = sum((torque.abs() >= 0.999 * limit).float() for torque, _, _, _ in taken)
+            assert torch.equal(work.limited, at_limit) and at_limit.max() <= env.cfg.decimation
+            # The torque is the one of the position control for the velocity taken with it.
+            stiffness, damping = data.joint_stiffness[:, ids], data.joint_damping[:, ids]
+            for torque, velocity, position, target in taken:
+                control = (stiffness * (target - position) - damping * velocity).clamp(-limit, limit)
+                assert torch.allclose(torque, control, rtol=1e-4, atol=1e-4)
+    finally:
+        work.read = read
+    env.reset()
+    env.step(zero(env))
+    assert work.work.max() < 1e-3  # [J] at rest after a reset, settling under gravity: nothing left of the steps before
+
+
+def test_stick_gap_and_bad_contact(env):
+    env.reset()
+    env.step(zero(env))
+    # At the start pose the sticks point up side by side: the gap is the distance of the tips less the two radii.
+    tips = env.sticks.tip_position()
+    gap = env.sticks.stick_gap()
+    assert torch.allclose(gap, (tips[:, 0] - tips[:, 1]).norm(dim=-1) - 2 * stick_state.TIP_RADIUS, atol=2e-3) and (gap > 0.3).all()
+    arm = (tips - env.sticks.link_pos[:, 2:4]).norm(dim=-1)
+    assert (arm > 0.25).all() and (arm < 0.40).all()  # the wrist joint lies about where the capsule of the stick ends
+    assert env.stick_near.abs().sum() == 0 and env.reward.terms["stick_collision"].abs().sum() == 0
+    assert env.events["bad_contact"].sum() == 0 and env.reward.terms["bad_contact"].abs().sum() == 0
+    # Crossed sticks: the left tip moved onto the middle of the right stick, by hand.
+    reader = env.sticks
+    middle = 0.5 * (reader.link_pos[:, 1] + reader.link_pos[:, 3])
+    kept = reader.link_pos.clone()
+    reader.link_pos[:, 2] += middle - reader.link_pos[:, 0] + torch.tensor([0.1, 0.0, 0.0], device=env.device)  # the left wrist 0.1 m aside of it
+    reader.link_pos[:, 0] = middle
+    assert torch.allclose(reader.stick_gap(), torch.full((NUM_ENVS,), -2 * stick_state.TIP_RADIUS, device=env.device), atol=1e-5)
+    reader.link_pos[:, 0, 0] += 0.02  # 2 cm between the lines: 5 mm between the surfaces
+    reader.link_pos[:, 2, 0] += 0.02
+    assert torch.allclose(reader.stick_gap(), torch.full((NUM_ENVS,), 0.005, device=env.device), atol=1e-4)
+    reader.link_pos.copy_(kept)
+    # The strike of the snare with the stick held down: the stroke is no bad contact, the shaft on the rim is one, once.
+    env.reset()
+    action = zero(env)
+    for joint, angle in SNARE_STRIKE.items():
+        index = env.joint_names.index(joint)
+        action[:, index] = (angle - env.default_joint_pos[0, env.joint_ids[index]]) / env.action_scale
+    bad = torch.zeros(NUM_ENVS, device=env.device)
+    for _ in range(STRIKE_STEPS):
+        env.step(action)
+        bad += env.events["bad_contact"].sum(dim=(0, 2))
+        assert torch.allclose(env.reward.terms["bad_contact"], -0.5 * env.events["bad_contact"].sum(dim=(0, 2)))
+    body = env.episode_sums["body_touch"]
+    print("bad contacts", bad.tolist(), "body touches", body.tolist())
+    assert (bad <= 1).all() and (bad <= body).all()
+
+
+def test_idle_zones_lie_on_the_snare(env):
+    reward, snare = env.reward, list(DRUMS).index("snare")
+    centres = reward.idle_centres - env.scene.env_origins[:, None, :]  # (N, 2, 3) in each environment
+    middle = env.detector.drum_pos[:, snare] - env.scene.env_origins
+    assert torch.allclose(centres, centres[:1].expand_as(centres), atol=1e-5)  # the same in every environment
+    offset = centres[0] - middle[0]
+    radius = env.detector.drum_radius[snare].item()
+    assert torch.allclose(offset.norm(dim=-1), torch.full((2,), 0.4 * radius, device=env.device), atol=1e-5)
+    assert offset[0, 0] < 0 < offset[1, 0] and torch.allclose(offset[0], -offset[1]) and offset[:, 2].abs().max() < 1e-6
+    ahead = middle[0, :2]  # from the waist joint, which is above the origin
+    assert (offset[1, :2] * ahead).sum().abs() < 1e-5  # across the line from the waist to the snare
+    # A score with one hit, for the left hand: the right one has nothing to play and is paid
+    # for where its stick is, the left one is not.
+    env.reset()
+    ids = env.all_envs
+    drums = torch.full((NUM_ENVS, 1, 2), -1, dtype=torch.long, device=env.device)
+    drums[:, 0, 0] = snare
+    intensity = torch.zeros(NUM_ENVS, 1, 2, device=env.device)
+    intensity[:, 0, 0] = 0.5
+    env.score.set(ids, torch.full((NUM_ENVS, 1), 600, dtype=torch.long, device=env.device), drums, intensity)
+    env.step(zero(env))
+    assert (env.score.next_drum[:, 0, 0] == snare).all() and (env.score.next_drum[:, 0, 1] < 0).all()
+    stats = env.reward.stats
+    assert (stats["idle_steps_right"] == 1).all() and (stats["idle_steps_left"] == 0).all() and (stats["idle_q_left"] == 0).all()
+    tip = env.sticks.tip_position()[:, 1]  # where the right tip is, at the start pose: far above and aside of its zone
+    assert (stats["idle_q_right"] > 0).all() and (stats["idle_q_right"] < 0.5).all() and (tip[:, 2] > middle[0, 2] + 0.2).all()
+    assert torch.allclose(env.reward.terms["idle_pose"], 0.5 * 1.0 * env.policy_dt * stats["idle_q_right"])
+    env.reset()
 
 
 def test_score_settings(env):
@@ -389,6 +495,35 @@ def test_detector_keeps_how_the_stick_moved_before_the_contact(env):
     assert hits.speed[0, 0, zone].item() == pytest.approx(2.0) and hits.swing_speed[0, 0, zone].item() == pytest.approx(1.5)
     assert math.degrees(hits.angle[0, 0, zone].item()) == pytest.approx(30.0, abs=1e-3)
     assert hits.swing_speed.sum().item() == pytest.approx(1.5) and hits.angle.count_nonzero() == 1  # nothing where no tip arrived
+
+
+def test_bad_contacts_by_zone(env):
+    detector = HitDetector(env.scene.env_origins, env.physics_dt)  # one of its own: made-up contacts
+    shape = (env.num_envs, 2, 3)
+    still, up = torch.zeros(shape, device=env.device), torch.tensor([0.0, 0.0, 1.0], device=env.device).expand(shape)
+    tip_pos = detector.drum_pos[:, 0, None, :].expand(shape).clone() + 1.0  # away from every drum
+    left_body, left_tip = detector.body_parts[0], detector.tip_parts[0]
+
+    def touch(*contacts):  # (part, drum, zone) of the left stick, environment 0; the bad contacts that begin
+        forces = torch.zeros(env.num_envs, 4, len(ZONES), 3, device=env.device)
+        for part, drum, zone in contacts:
+            forces[0, part, ZONES.index((drum, zone)), 2] = 10.0
+        return detector.step(forces, tip_pos, still, still, up).bad_contact[0, 0].item()
+
+    # The shoulder of the stick on a cymbal's edge or the ride's bell, or the body on a pad's head: none.
+    for drum, zone in (("crash_l", "edge"), ("hihat", "edge"), ("ride", "edge"), ("ride", "bell"), ("snare", "center")):
+        assert touch((left_body, drum, zone)) == 0 and touch() == 0
+    # A pad's rim or shell, a cymbal's bow: one, for as long as the body stays on such zones.
+    for drum, zone in (("snare", "rim"), ("floor", "shell"), ("crash_r", "bow"), ("ride", "bow")):
+        assert touch((left_body, drum, zone)) == 1 and touch((left_body, drum, zone)) == 0 and touch() == 0
+    assert touch((left_body, "ride", "bow")) == 1 and touch((left_body, "ride", "edge")) == 0  # slid onto the edge
+    assert touch((left_body, "ride", "bow")) == 1  # and back: a new one
+    assert touch((left_body, "ride", "bow"), (left_body, "ride", "bell")) == 0 and touch() == 0
+    # The tip: on a pad's rim, once while it stays on the drums; with the body on a rim too, two.
+    assert touch((left_tip, "high", "rim")) == 1 and touch((left_tip, "high", "center")) == 0 and touch() == 0
+    assert touch((left_tip, "mid", "rim"), (left_body, "mid", "shell")) == 2 and touch() == 0
+    # A cymbal's edge with the tip is played: a hit, no bad contact.
+    assert touch((left_tip, "crash_l", "edge")) == 0 and touch() == 0
 
 
 def test_waist_follows_its_mode_by_a_rule(env):

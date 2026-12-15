@@ -22,6 +22,7 @@ import torch
 
 from drum_robot.env.drum_env import EVENT_FIELDS, DrumEnv
 from drum_robot.env.env_cfg import DrumEnvCfg
+from drum_robot.tasks.score.score import replace_all
 from drum_robot.sensors.contact_cfg import STICK_PARTS, ZONES
 from drum_robot.state import stick_state
 
@@ -58,7 +59,7 @@ STRIKE_STEPS = 60  # policy steps: the arms first have to travel there from the 
 def main():
     cfg = DrumEnvCfg(num_envs=args.num_envs, episode_length_s=EPISODE_S)
     if args.max_hits is not None:
-        cfg.score = dataclasses.replace(cfg.score, max_hits=args.max_hits)
+        cfg.score = replace_all(cfg.score, max_hits=args.max_hits)
     env = DrumEnv(cfg)
     n, a, d = env.num_envs, env.num_actions, env.cfg.decimation
     robot = env.robot
@@ -211,7 +212,8 @@ def main():
     resting = env.events["tip_resting"] | env.events["body_resting"]
     sync(); t = time.perf_counter()
     for _ in range(rounds):
-        env.reward.compute(tips, env.robot.data.joint_pos[:, env.waist_joint], env.robot.data.joint_vel[:, env.waist_joint], env.joint_range_pos(), resting, env.actions, env.last_actions)
+        env.reward.compute(tips, env.robot.data.joint_pos[:, env.waist_joint], env.robot.data.joint_vel[:, env.waist_joint], env.joint_range_pos(), resting, env.actions, env.last_actions, env.joint_work.work, env.joint_work.limited, env.stick_near, env.events["bad_contact"],
+                           env.sticks.tip_velocity(), env.sticks.link_pos[:, 2:4])
     sync(); reward_time = (time.perf_counter() - t) / rounds
     few = env.all_envs[:max(1, n // 100)]
     resets = {}

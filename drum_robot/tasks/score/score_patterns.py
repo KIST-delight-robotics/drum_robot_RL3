@@ -22,8 +22,9 @@ goes to that hand, whatever the pattern says.
 
 import torch
 
-from drum_robot.tasks import score_hands
-from drum_robot.tasks.score_cfg import GRID_STEPS, KINDS, STEPS_PER_BAR, ScoreCfg
+from drum_robot.tasks.score import score_hands
+from drum_robot.tasks.score.common.natural import NEAR_M, QUICK_MOVE_HITS
+from drum_robot.tasks.score.score_cfg import GRID_STEPS, KINDS, STEPS_PER_BAR, ScoreCfg
 
 # One bar each: x = hit, - = rest. T: the drum that keeps time. S: the snare.
 GROOVES = {
@@ -89,6 +90,15 @@ def tables(cfg: ScoreCfg, drum_names: list[str], allowed: torch.Tensor, pair_all
         if not hands["ok"][snare, 0]:
             raise ValueError(f"The grooves play {BACKBEAT!r} with the left hand, which ScoreCfg.drum_hands does not allow")
     two_handed = allowed[hands["ok"][allowed].all(dim=1)]
+    pairs = hands["ok"][allowed].nonzero()  # (P, 2) entry of allowed, hand
+    hand_drums = torch.full((2, len(allowed)), -1, dtype=torch.int64, device=device)
+    for hand in range(2):
+        mine = allowed[hands["ok"][allowed, hand]]
+        hand_drums[hand, :len(mine)] = mine
+        if cfg.drum_change_every and len(mine) < 2:
+            raise ValueError(f"ScoreCfg.drum_change_every: the {('left', 'right')[hand]} hand has fewer than two drums to use")
+    valid = hand_drums >= 0
+    other = valid[:, :, None] & valid[:, None, :] & ~torch.eye(len(allowed), dtype=torch.bool, device=device)
     if len(two_handed) == 0:
         if "rudiment" in in_use:
             raise ValueError("The score kind 'rudiment' needs a drum to use that both hands can play")
@@ -100,6 +110,12 @@ def tables(cfg: ScoreCfg, drum_names: list[str], allowed: torch.Tensor, pair_all
         "backbeat": snare,
         "rudiment": torch.tensor([[c == "R" for c in order] for order in RUDIMENTS.values()], device=device),  # True = right hand
         "two_handed": two_handed,  # (B,) drums to use that both hands can play
+        "drum_hand": torch.stack([allowed[pairs[:, 0]], pairs[:, 1]], dim=1),  # (P, 2) drum, hand (0 left, 1 right) that can play it
+        "hand_drums": hand_drums,  # (2, H) per hand the drums to use it can play, padded with -1
+        "hand_drum_count": (hand_drums >= 0).sum(dim=1),  # (2,)
+        # (2, H, H) per hand: another of its drums, and one within NEAR_M of it.
+        "hand_other": other,
+        "hand_near": other & (hands["distance"][hand_drums.clamp(min=0)[:, :, None], hand_drums.clamp(min=0)[:, None, :]] <= NEAR_M),
         "fill": torch.tensor([[-1 if name is None else drum(name, ("groove_fill",)) for name in bar] for bar in FILLS.values()],
                              device=device),  # (fills, 8) drum, -1 = rest
     }
@@ -132,7 +148,10 @@ def generate(cfg: ScoreCfg, kind: torch.Tensor, generator: torch.Generator, tabl
     def is_kind(*names):
         return torch.isin(kind, torch.tensor([KINDS.index(name) for name in names], device=device))[:, None]  # (n, 1)
 
-    bpm = torch.randint(cfg.bpm_range[0], cfg.bpm_range[1] + 1, (n,), generator=g, device=device)
+    if cfg.bpm_values:
+        bpm = torch.tensor(cfg.bpm_values, device=device)[draw(len(cfg.bpm_values))]
+    else:
+        bpm = torch.randint(cfg.bpm_range[0], cfg.bpm_range[1] + 1, (n,), generator=g, device=device)
     ticks = lead_ticks + torch.round(steps.double() * (30.0 / bpm.double())[:, None] / physics_dt).long()  # (n, G)
     # Two different drums, if there are two.
     first = draw(len(allowed))
@@ -142,12 +161,54 @@ def generate(cfg: ScoreCfg, kind: torch.Tensor, generator: torch.Generator, tabl
     # Repeat and rudiment: on every step, or on every other one. A repeat is on any drum,
     # the hands taking turns; a rudiment on a drum that both hands can play.
     stride = torch.where(chance() < cfg.quarter_note_probability, 2, 1)[:, None]  # (n, 1)
+    if cfg.note_values:
+        # num_hits notes of a drawn value on every step, each step that note long.
+        notes = torch.tensor(cfg.note_values, device=device)[draw(len(cfg.note_values))]
+        note_ticks = lead_ticks + torch.round(steps.double() * (60.0 / bpm.double() / notes.double())[:, None] / physics_dt).long()
+        ticks = torch.where(is_kind("repeat", "rudiment"), note_ticks, ticks)
+        stride = torch.ones_like(stride)
     rudiment = is_kind("rudiment")
+
+    def moving(hand: int, own: torch.Tensor) -> torch.Tensor:
+        """(n, G) the drum of a hand at its own hit `own`, (G,) or (n, G): k of them on a drum it can play,
+        then k on another, never the one before (an offset of 1 to count - 1 from it, around
+        its list of drums); k drawn from drum_change_every for each score."""
+        count = int(tables["hand_drum_count"][hand])
+        every = torch.tensor(cfg.drum_change_every, device=device)[draw(len(cfg.drum_change_every))][:, None]  # (n, 1)
+        if cfg.natural:
+            # A walk: after fewer than QUICK_MOVE_HITS hits to a drum near the last one
+            # (common/natural.py), else to any other; a drum with no near one: any other.
+            other, near = tables["hand_other"][hand], tables["hand_near"][hand]  # (H, H)
+            entry = torch.empty(n, GRID_STEPS, dtype=torch.int64, device=device)
+            entry[:, 0] = (chance() * count).long()
+            quick = every[:, 0] < QUICK_MOVE_HITS
+            for k in range(1, GRID_STEPS):
+                now = entry[:, k - 1]
+                to = torch.where((quick & near[now].any(dim=1))[:, None], near[now], other[now])
+                entry[:, k] = torch.multinomial(to.float(), 1, generator=g).squeeze(1)
+        else:
+            moves = 1 + (chance(GRID_STEPS) * (count - 1)).long()  # (n, G): at most one move per hit
+            moves[:, 0] = (chance() * count).long()  # the first drum: any
+            entry = moves.cumsum(dim=1) % count
+        return tables["hand_drums"][hand][entry.gather(1, own.expand(n, -1) // every)]
+
     order = torch.where(rudiment[:, 0], draw(len(RUDIMENTS)), list(RUDIMENTS).index("single"))  # row of tables["rudiment"]
     mirrored = chance()[:, None] < 0.5  # the other hand starts
     sticking = tables["rudiment"][order].gather(1, (steps // stride) % STEPS_PER_BAR) ^ mirrored  # (n, G) True = right
     one = torch.where(rudiment, tables["two_handed"][draw(len(tables["two_handed"]))][:, None], a)
-    left, right = score_hands.one_hand(torch.where(steps % stride == 0, one, -1), sticking, hands)
+    if cfg.repeat_hands == "one":  # a pair (drum, hand) of a repeat, each pair as often
+        drum_hand = tables["drum_hand"][draw(len(tables["drum_hand"]))]  # (n, 2)
+        hand, drum = drum_hand[:, 1:], drum_hand[:, :1]  # (n, 1)
+        if cfg.drum_change_every:  # the hand plays every hit, each hand as often
+            hand = draw(2)[:, None]
+            drum = torch.where(hand == 1, moving(1, steps), moving(0, steps))
+        one = torch.where(rudiment, one, drum)
+        sticking = torch.where(rudiment, sticking, hand == 1)
+    elif cfg.drum_change_every:  # the hands take turns, each moving over its own drums
+        own = steps // stride // 2  # the how-manieth hit of its hand a step is
+        one = torch.where(rudiment, one, torch.where(sticking, moving(1, own), moving(0, own)))
+    played = (steps % stride == 0) & ((steps < cfg.num_hits) if cfg.note_values else True)
+    left, right = score_hands.one_hand(torch.where(played, one, -1), sticking, hands)
 
     # Groove: a bar repeated, the time keeper with the right hand and the snare with the
     # left. The last bar of a groove_fill is a fill, the hands taking turns.
