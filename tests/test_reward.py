@@ -392,7 +392,8 @@ def test_waist_modes_come_from_the_drums():
     assert [math.degrees(a) for a in angles.tolist()] == pytest.approx([19.10, -8.25, -17.44], abs=0.02)
     asked = {(hand, name): table[h, d].item() for h, hand in enumerate(("left", "right")) for d, name in enumerate(names)}
     others = {key: mode for key, mode in asked.items() if mode != 0}
-    assert others == {("right", "floor"): 1, ("right", "ride"): 1, ("left", "floor"): 1, ("right", "crash_r"): 2, ("left", "mid"): 2}
+    assert others == {("right", "floor"): 1, ("right", "ride"): 1, ("left", "floor"): 2, ("left", "high"): 1, ("right", "crash_r"): 2,
+                      ("right", "mid"): 1, ("left", "mid"): 2}
     mirrored = xy.clone()
     mirrored[:, 0] = -mirrored[:, 0]
     with pytest.raises(ValueError):

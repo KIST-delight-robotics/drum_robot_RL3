@@ -48,6 +48,15 @@ WAIST_JOINT_TO_LINK = 0.0755
 #   stick_collider and tip_collider prims): friction 1.0, restitution 0.
 # The friction is high on purpose: the drums combine friction with "min" and restitution
 # with "max", so the values written on each drum are the ones that apply.
+# Narrower than the USD file, written into the simulation by DrumEnv [deg]. The wrists may not
+# bend the stick down from the line of the forearm: it stays at least 10 deg above it (user,
+# 2026-12-16: the sticks bent down too far; the policy then hit with the wrist 28 to 56 deg
+# down). Down is + for the left wrist and - for the right (checked in the simulator). With
+# this, the pads are reached from above with the stick at 10 to 30 deg to the head, and the
+# cymbals from the side at their edge; from above, the hi-hat, the ride and the left crash are
+# not (static reach, scripts in docs/robot_physics.md, 2026-12-16).
+JOINT_LIMITS_DEG = {"left_wrist": (-100.0, -10.0), "right_wrist": (10.0, 100.0)}
+
 DRUM_ROBOT_CFG = ArticulationCfg(
     spawn=sim_utils.UsdFileCfg(
         usd_path=ROBOT_USD_PATH,

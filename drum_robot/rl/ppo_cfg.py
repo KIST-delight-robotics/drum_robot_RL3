@@ -25,6 +25,10 @@ def ppo_cfg() -> dict:
             # every joint target by a radian. To be judged by the first training: whether
             # hits are found at all, and where the std goes.
             "init_noise_std": 0.1,
+            # The noise is learned as its log: as the std itself, one large update made it
+            # negative and stopped the run (stages_1to4_v2 at 7612, 2026-12-16). Runner.load
+            # reads checkpoints saved with the std.
+            "noise_std_type": "log",
             # Off: the observation is already scaled to about -1..1, and much of it is
             # one-hot or constant.
             "actor_obs_normalization": False,

@@ -10,6 +10,10 @@ Terms, per stick and zone:
     hit            the tip came down on the drum, which it was not touching, on a zone that is
                    played (a pad's center inside CENTER_LIMIT, any zone of a cymbal). A stick
                    that bounces hits again; one that slides to another zone of the drum does not.
+
+The speed of a hit is that of the tip towards the surface, along its normal; on a cymbal's
+edge, which is struck from the side as well as from above, it is the speed into the edge:
+towards the surface and towards the cymbal's axis, the parts that point inwards.
     off_center     as a hit, but on a pad's center outside CENTER_LIMIT
     tip_bad_zone   the tip started to touch a pad's rim or shell, sliding onto it included
     body_touch     the rest of the stick, or the wrist, started to touch the zone
@@ -92,6 +96,7 @@ class HitDetector:
 
         self.drum_of_zone = torch.tensor([names.index(drum) for drum, _ in ZONES], device=device)
         self.is_center = torch.tensor([zone == "center" for _, zone in ZONES], device=device)
+        self.is_edge = torch.tensor([zone == "edge" for _, zone in ZONES], device=device)
         # Zones that are played: a pad's center, every zone of a cymbal.
         self.played = torch.tensor([zone not in PAD_ZONE_NAMES or zone == "center" for _, zone in ZONES], device=device)
         self.body_bad = torch.tensor([zone in BODY_BAD_ZONES for _, zone in ZONES], device=device)
@@ -150,16 +155,27 @@ class HitDetector:
         height = (offset * normal).sum(dim=-1, keepdim=True)
         distance = (offset - height * normal).norm(dim=-1) / self.drum_radius  # (N, 2, M)
         before = torch.where(self.fresh[:, None, None], tip_vel, self.tip_vel)
-        speed = -(before[:, :, None, :] * normal).sum(dim=-1)  # (N, 2, M)
+        fresh = self.fresh[:, None, None]
+        swing_before = torch.where(fresh, swing_vel, self.swing_vel)
+        # Into the surface (-normal) and, for an edge, towards the axis (-outward), each
+        # counted where it points inwards: the direction the tip came in along.
+        inward_n = -normal.expand_as(offset)  # (N, 2, M, 3)
+        outward = offset - height * normal
+        outward = outward / outward.norm(dim=-1, keepdim=True).clamp(min=1e-6)
+        down = (before[:, :, None, :] * inward_n).sum(dim=-1)  # (N, 2, M)
+        across = -(before[:, :, None, :] * outward).sum(dim=-1)
+        edge_dir = down.clamp(min=0.0)[..., None] * inward_n + across.clamp(min=0.0)[..., None] * -outward
+        edge_dir = torch.where(edge_dir.norm(dim=-1, keepdim=True) > 1e-9, edge_dir, inward_n)
+        edge_dir = edge_dir / edge_dir.norm(dim=-1, keepdim=True)
+        edge = self.is_edge[None, None, :, None]  # (1, 1, Z, 1)
+        into = torch.where(edge, edge_dir[:, :, self.drum_of_zone], inward_n[:, :, self.drum_of_zone])  # (N, 2, Z, 3)
+        speed = (before[:, :, None, :] * into).sum(dim=-1)  # (N, 2, Z)
         tangent_speed = (before.square().sum(dim=-1)[:, :, None] - speed.square()).clamp(min=0.0).sqrt()
-        distance, speed = distance[:, :, self.drum_of_zone], speed[:, :, self.drum_of_zone]  # (N, 2, Z)
-        tangent_speed = tangent_speed[:, :, self.drum_of_zone]
+        distance = distance[:, :, self.drum_of_zone]
         # How the stick moved at that same step before the contact: the part of the speed
         # that the wrist joint made, and its angle to the surface (0 along it, pi/2 upright).
-        fresh = self.fresh[:, None, None]
-        swing_speed = -(torch.where(fresh, swing_vel, self.swing_vel)[:, :, None, :] * normal).sum(dim=-1)
+        swing_speed = (swing_before[:, :, None, :] * into).sum(dim=-1)
         sine = (torch.where(fresh, stick_dir, self.stick_dir)[:, :, None, :] * normal).sum(dim=-1).abs()
-        swing_speed = swing_speed[:, :, self.drum_of_zone]
         angle = torch.asin(sine.clamp(max=1.0))[:, :, self.drum_of_zone]
 
         outside = self.is_center & (distance > CENTER_LIMIT)

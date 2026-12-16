@@ -12,6 +12,7 @@ One policy step:
 
 import functools
 import math
+from pathlib import Path
 
 import torch
 
@@ -19,13 +20,13 @@ from isaaclab.scene import InteractiveScene
 from isaaclab.sim import SimulationContext
 
 from drum_robot.env.env_cfg import DrumEnvCfg
-from drum_robot.instruments.drum_cfg import DRUMS
+from drum_robot.instruments.drum_cfg import CYMBALS, DRUMS
 from drum_robot.env.step_graph import StepGraph
 from drum_robot.observations.observation import Observation
 from drum_robot.rewards.energy import PHASES
 from drum_robot.rewards.reward import Reward
 from drum_robot.rewards.waist import waist_modes
-from drum_robot.robots.robot_cfg import WAIST_JOINT_HEIGHT
+from drum_robot.robots.robot_cfg import JOINT_LIMITS_DEG, WAIST_JOINT_HEIGHT
 from drum_robot.sensors.contact_cfg import STICK_PARTS, ZONES
 from drum_robot.state import stick_state
 from drum_robot.state.joint_work import JointWork
@@ -88,6 +89,13 @@ class DrumEnv:
             if set(actuator.joint_names) & set(self.joint_names):
                 lead[actuator.joint_indices] = actuator.cfg.effort_limit_sim / actuator.cfg.stiffness
         self.max_lead = lead[self.joint_ids]  # (A,) [rad]
+        # The observation keeps scaling the joint angles by the ranges of the USD file, so that
+        # a policy trained before the narrower limits reads the same; the targets and the
+        # joint limit penalty take the narrower ones.
+        self.usd_joint_limits = self.robot.data.joint_pos_limits[0, self.joint_ids].clone()
+        ids, names = self.robot.find_joints(list(JOINT_LIMITS_DEG), preserve_order=True)
+        narrower = torch.tensor([[math.radians(a) for a in JOINT_LIMITS_DEG[name]] for name in names], device=self.device)
+        self.robot.write_joint_position_limit_to_sim(narrower[None].repeat(self.num_envs, 1, 1), joint_ids=ids)
         limits = self.robot.data.joint_pos_limits[0, self.joint_ids]
         self.joint_low, self.joint_high = limits[:, 0], limits[:, 1]
 
@@ -137,7 +145,7 @@ class DrumEnv:
         waist_joint = torch.tensor([0.0, 0.0, WAIST_JOINT_HEIGHT], device=self.device)
         drum_pos = self.detector.drum_pos[0] - self.scene.env_origins[0] - waist_joint  # (M, 3)
         self.observation = Observation(cfg.observation, self.robot, self.joint_ids, self.num_envs,
-                                       drum_pos, self.detector.drum_normal)
+                                       drum_pos, self.detector.drum_normal, joint_limits=self.usd_joint_limits)
         # What to play: a new score for an environment at each of its resets. The
         # observation gets the next hit times from it as tensors.
         if parts_of(cfg.score)[0][1].future_hits != cfg.observation.future_hits:
@@ -177,7 +185,7 @@ class DrumEnv:
         self.reward = Reward(cfg.reward, self.score, self.matcher, self.detector.drum_pos, self.detector.drum_normal,
                              self.detector.drum_radius, waist_angles, waist_mode, hand_joints,
                              drum_names.index("snare"), self.scene.env_origins + waist_joint,
-                             self.physics_dt, self.policy_dt, waist_reach=waist_reach)
+                             self.physics_dt, self.policy_dt, waist_reach=waist_reach, cymbal_side=self._cymbal_side(drum_names, drum_pos))
         self.rew = self.reward.total  # (N,) reward of the last policy step, refreshed by step
         # Sums over the running episode of every environment: the reward and its terms, what
         # the reward counts, and what only the environment sees. `finished` adds up the
@@ -460,6 +468,17 @@ class DrumEnv:
         for drum, hit, asked in zip(DRUMS, total["drum_correct"], total["drum_targets"]):
             out[f"recall/{drum}"] = ratio(hit, asked)
         return out
+
+    def _cymbal_side(self, drum_names: list[str], drum_pos: torch.Tensor) -> torch.Tensor:
+        """(M, 3): for a cymbal the unit vector in its plane from its axis towards the robot,
+        level as far as the plane allows: the edge it is struck at from the side. 0 for a pad."""
+        normal = self.detector.drum_normal
+        toward = -drum_pos.clone()
+        toward[:, 2] = 0.0
+        toward = toward - (toward * normal).sum(dim=-1, keepdim=True) * normal
+        toward = toward / toward.norm(dim=-1, keepdim=True)
+        cymbal = torch.tensor([Path(DRUMS[name].spawn.usd_path).stem in CYMBALS for name in drum_names], device=self.device)
+        return toward * cymbal[:, None]
 
     def close(self):
         """Release the simulation; needed before the app closes."""

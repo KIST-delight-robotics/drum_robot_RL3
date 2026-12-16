@@ -62,13 +62,13 @@ if args.checkpoint is None:
 simulation_app = AppLauncher(args).app
 
 import torch
-from rsl_rl.runners import OnPolicyRunner
 
 from drum_robot.env.drum_env import DrumEnv
 from drum_robot.env.env_cfg import DrumEnvCfg
 from drum_robot.instruments.drum_cfg import DRUMS, PADS, PLAYING_RADIUS
 from drum_robot.rl.ppo_cfg import ppo_cfg
 from drum_robot.rl.rsl_rl_env import RslRlEnv
+from drum_robot.rl.runner import Runner
 from drum_robot.tasks.score import stages
 from drum_robot.tasks.score.score import KINDS, NO_TICK, replace_all
 
@@ -96,7 +96,7 @@ if args.quarter_notes is not None:
 env_cfg.score = replace_all(stages.score_mix(env_cfg.score, args.stage, args.stage_weights, args.score_files, args.files_weight, whole=args.whole), **score)
 
 env = RslRlEnv(DrumEnv(env_cfg), log_interval=1)
-runner = OnPolicyRunner(env, ppo_cfg(), log_dir=None, device=str(env.device))
+runner = Runner(env, ppo_cfg(), log_dir=None, device=str(env.device))
 runner.load(args.checkpoint, load_optimizer=False)
 policy = runner.get_inference_policy(device=str(env.device))
 print(f"policy: {args.checkpoint}", flush=True)

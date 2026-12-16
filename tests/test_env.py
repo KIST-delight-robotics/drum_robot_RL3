@@ -24,8 +24,9 @@ NUM_ENVS = 4
 EPISODE_STEPS = 80
 
 # Left stick over the centre of the snare (shoulder_1, shoulder_2, elbow, wrist [rad]); the
-# wrist 0.3 rad further down than the pose with the tip 5 cm above the drum.
-SNARE_STRIKE = {"left_shoulder_1": -1.212, "left_shoulder_2": -0.642, "left_elbow": 1.637, "left_wrist": -0.227 + 0.3}
+# elbow 0.15 rad further open than the pose with the tip 5 cm above the drum. Not the wrist:
+# it may not bend the stick down (robot_cfg.JOINT_LIMITS_DEG), and -0.227 is 13 deg up.
+SNARE_STRIKE = {"left_shoulder_1": -1.212, "left_shoulder_2": -0.642, "left_elbow": 1.637 - 0.15, "left_wrist": -0.227}
 STRIKE_STEPS = 60  # policy steps: the arm first has to travel there from the start pose
 
 
@@ -55,6 +56,18 @@ def test_target_lead_from_the_motors(env):
     for i, name in enumerate(env.joint_names):
         actuator = next(a for a in env.robot.actuators.values() if name in a.joint_names)
         assert env.max_lead[i].item() == pytest.approx(actuator.cfg.effort_limit_sim / actuator.cfg.stiffness)
+
+
+def test_wrists_do_not_bend_the_stick_down(env):
+    for name, (low, high) in {"left_wrist": (-100.0, -10.0), "right_wrist": (10.0, 100.0)}.items():
+        i = env.joint_names.index(name)
+        assert env.joint_low[i].item() == pytest.approx(math.radians(low), abs=1e-4)
+        assert env.joint_high[i].item() == pytest.approx(math.radians(high), abs=1e-4)
+        joint = env.robot.find_joints(name)[0][0]
+        assert torch.allclose(env.robot.data.joint_pos_limits[:, joint], torch.tensor([math.radians(low), math.radians(high)], device=env.device))
+    # The observation still scales by the ranges of the USD file (-100..90, -90..100 deg).
+    i = env.joint_names.index("left_wrist")
+    assert env.observation.joint_half_range[i].item() == pytest.approx(math.radians(95.0), abs=1e-4)
 
 
 def test_start_pose_is_inside_the_joint_limits(env):

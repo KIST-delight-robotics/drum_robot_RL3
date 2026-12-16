@@ -369,7 +369,8 @@ def test_stage_2():
         assert (played == played[0]).all()
         drums.add(NAMES[int(played[0])])
         first.add(bool(right[0]))
-    assert drums == {"snare", "high", "mid", "floor"} and first == {False, True}
+    # Only the drums both hands play in one waist mode (common/waist_reach.py).
+    assert drums == {"snare", "floor"} and first == {False, True}
     assert score.min_interval_ticks == 125
 
 

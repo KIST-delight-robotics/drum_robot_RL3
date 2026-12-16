@@ -4,6 +4,12 @@ RSL-RL keeps a reference to the observation it chose an action from and copies i
 storage only after the step. The environment refreshes its observation and reward in place,
 so what is handed out here is a copy: without it the storage would hold the observation of
 the step after.
+
+What is handed out is also kept finite and within OBS_LIMIT and REWARD_LIMIT, far outside what
+a step normally gives: one environment that blows up in the physics would otherwise blow up
+the critic and then the policy of all of them (2026-12-15, stages_1to4_v2: value loss from 0.3
+to 1.8e11 in one iteration, then a negative noise std). How often it happens is logged as
+Safety/clipped_obs and Safety/clipped_reward, environment steps per iteration.
 """
 
 import math
@@ -15,6 +21,11 @@ from rsl_rl.env import VecEnv
 from tensordict import TensorDict
 
 from drum_robot.env.drum_env import DrumEnv
+
+# Normal values stay below about 10 (joint velocities / 5, times to the next hits in seconds)
+# and a few per step for the reward; these only catch what has gone wrong.
+OBS_LIMIT = 50.0
+REWARD_LIMIT = 50.0
 
 
 class RslRlEnv(VecEnv):
@@ -31,7 +42,10 @@ class RslRlEnv(VecEnv):
         self.num_actions = env.num_actions
         self.log_interval = log_interval
         self.steps = 0
-        self.shaping_decay = None  # (first iteration with less than all of the shaping, first with none, iteration of step 0)
+        self.shaping_decay = None
+        # Environment steps with a value clipped, counted on the GPU between two reports.
+        self.clipped_obs = torch.zeros((), dtype=torch.int64, device=self.device)
+        self.clipped_reward = torch.zeros((), dtype=torch.int64, device=self.device)  # (first iteration with less than all of the shaping, first with none, iteration of step 0)
         # The longest an episode can last: its score, or the time limit if that is shorter.
         self.max_episode_length = math.ceil(max_duration_s(env.cfg.score) / env.policy_dt - 1e-9)
         if env.max_episode_steps is not None:
@@ -44,7 +58,11 @@ class RslRlEnv(VecEnv):
         return self.env.episode_step
 
     def get_observations(self) -> TensorDict:
-        return TensorDict({"policy": self.env.obs.clone()}, batch_size=[self.num_envs], device=self.device)
+        obs = self.env.obs
+        bad = (~obs.isfinite() | (obs.abs() > OBS_LIMIT)).any(dim=1)
+        self.clipped_obs += bad.sum()
+        obs = torch.nan_to_num(obs, nan=0.0, posinf=OBS_LIMIT, neginf=-OBS_LIMIT).clamp_(-OBS_LIMIT, OBS_LIMIT)
+        return TensorDict({"policy": obs}, batch_size=[self.num_envs], device=self.device)
 
     def step(self, actions: torch.Tensor) -> tuple[TensorDict, torch.Tensor, torch.Tensor, dict]:
         """Returns the observation for the next action (of the new episode where one ended),
@@ -65,7 +83,14 @@ class RslRlEnv(VecEnv):
         # episode ended reports nothing; values nothing was counted for are left out.
         if self.steps % self.log_interval == 0 and self.env.finished_episodes > 0:
             extras["log"] = {name: value for name, value in self.env.metrics().items() if not math.isnan(value)}
-        return self.get_observations(), self.env.rew.clone(), (terminated | truncated).long(), extras
+            extras["log"]["Safety/clipped_obs"] = float(self.clipped_obs)
+            extras["log"]["Safety/clipped_reward"] = float(self.clipped_reward)
+            self.clipped_obs.zero_()
+            self.clipped_reward.zero_()
+        rew = self.env.rew
+        self.clipped_reward += (~rew.isfinite() | (rew.abs() > REWARD_LIMIT)).sum()
+        rew = torch.nan_to_num(rew, nan=0.0, posinf=REWARD_LIMIT, neginf=-REWARD_LIMIT).clamp_(-REWARD_LIMIT, REWARD_LIMIT)
+        return self.get_observations(), rew, (terminated | truncated).long(), extras
 
     def set_shaping_decay(self, start: int, end: int, first_iteration: int):
         """Scale of the shaping reward (reward.py) by the training iteration: 1 up to

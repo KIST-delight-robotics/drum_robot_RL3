@@ -1,4 +1,5 @@
-"""proximity: each hand ready over the drum of its next open hit, then over its centre (RewardCfg)."""
+"""proximity: each hand ready over the drum of its next open hit, then over its centre; at a
+cymbal, ready beside its near edge, then at it (RewardCfg)."""
 
 import torch
 
@@ -20,10 +21,11 @@ def _smoothstep(x: torch.Tensor) -> torch.Tensor:
 
 
 def compute(cfg: RewardCfg, score: Score, tip_pos: torch.Tensor, drum_pos: torch.Tensor, drum_normal: torch.Tensor,
-            drum_radius: torch.Tensor, policy_dt: float, terms: dict, stats: dict):
+            drum_radius: torch.Tensor, policy_dt: float, terms: dict, stats: dict, cymbal_side: torch.Tensor | None = None):
     """tip_pos: (N, 2, 3) tip centres in the world frame. drum_pos: (N, M, 3), drum_normal:
     (M, 3), drum_radius: (M,). The next hit of each hand is the one `Score.future` chose
-    for the observation. All (N, 2) per hand."""
+    for the observation. All (N, 2) per hand. cymbal_side: (M, 3) unit vector to the edge a
+    cymbal is struck at, 0 for a pad (None: all pads)."""
     drum = score.next_drum[:, 0]
     has_hit = drum >= 0
     drum = drum.clamp(min=0)
@@ -36,6 +38,17 @@ def compute(cfg: RewardCfg, score: Score, tip_pos: torch.Tensor, drum_pos: torch
     q_space = 1.0 / (1.0 + (error_h / cfg.ready_sigma_height).square() + (error_r / cfg.ready_sigma_radius).square())
     error_c = (radial - cfg.strike_radius_ratio * drum_radius[drum]).clamp(min=0.0)
     q_centre = 1.0 / (1.0 + (error_c / cfg.strike_sigma_radius).square())
+    if cymbal_side is not None:
+        # A cymbal: ready around a point cymbal_ready_out beyond its near edge, then at the edge.
+        side = cymbal_side[drum]  # (N, 2, 3)
+        cymbal = side.norm(dim=-1) > 0.5
+        edge = side * drum_radius[drum][..., None] - offset  # from the tip to the edge
+        error_s = ((edge + side * cfg.cymbal_ready_out).norm(dim=-1) - cfg.cymbal_ready_radius).clamp(min=0.0)
+        q_side = 1.0 / (1.0 + (error_s / cfg.ready_sigma_radius).square())
+        error_e = (edge.norm(dim=-1) - cfg.cymbal_strike_radius).clamp(min=0.0)
+        q_edge = 1.0 / (1.0 + (error_e / cfg.strike_sigma_radius).square())
+        q_space, q_centre = torch.where(cymbal, q_side, q_space), torch.where(cymbal, q_edge, q_centre)
+        error_h, error_r = torch.where(cymbal, 0.0, error_h), torch.where(cymbal, error_s, error_r)
     time = score.time_to_hit[:, 0]
     w_ready = _smoothstep((time - cfg.ready_time_free) / (cfg.ready_time_full - cfg.ready_time_free))
     w_strike = (_smoothstep((cfg.strike_time_start - time) / (cfg.strike_time_start - cfg.strike_time_full))

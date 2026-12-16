@@ -82,6 +82,14 @@ class RewardCfg:
     strike_time_full: float = 0.04  # [s]
     strike_time_end: float = 0.03  # [s]
     strike_time_free: float = 0.01  # [s]
+    # A cymbal is struck at its edge, from the side (the wrists may not bend the stick down,
+    # robot_cfg.JOINT_LIMITS_DEG: from above the hi-hat, the ride and the left crash are out of
+    # reach). Its point is the near edge, towards the robot (Reward's cymbal_side); ready is
+    # within cymbal_ready_radius of a point cymbal_ready_out further out, before the strike
+    # within cymbal_strike_radius of the edge, with the sigmas of the pads. ESTIMATES.
+    cymbal_ready_out: float = 0.10  # [m]
+    cymbal_ready_radius: float = 0.08  # [m]
+    cymbal_strike_radius: float = 0.03  # [m]
 
     # For each hand with nothing in its window, over its half of the snare, per second:
     #   0.5 * idle_pose * Q        both hands: `idle_pose` per second
@@ -185,6 +193,9 @@ class RewardCfg:
         for name, value in vars(self).items():
             if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
                 raise ValueError(f"RewardCfg.{name} = {value!r}: expected a number")
+        for name in ("cymbal_ready_out", "cymbal_ready_radius", "cymbal_strike_radius"):
+            if not getattr(self, name) >= 0:
+                raise ValueError(f"RewardCfg.{name} has to be at least 0")
         for name in ("timing_sigma_s", "speed_scale", "ready_sigma_height", "ready_sigma_radius", "ready_radius_ratio",
                      "strike_radius_ratio", "strike_sigma_radius", "stroke_wrist_share", "stick_distance",
                      "idle_radius_ratio", "idle_sigma_height", "idle_sigma_radius",

@@ -37,15 +37,16 @@ from drum_robot.observations.observation_cfg import ObservationCfg
 
 class Observation:
     def __init__(self, cfg: ObservationCfg, robot, joint_ids: torch.Tensor, num_envs: int,
-                 drum_pos: torch.Tensor, drum_normal: torch.Tensor):
+                 drum_pos: torch.Tensor, drum_normal: torch.Tensor, joint_limits: torch.Tensor | None = None):
         """robot: the articulation. joint_ids: (A,) controlled joints. drum_pos, drum_normal:
-        (M, 3) in the robot frame."""
+        (M, 3) in the robot frame. joint_limits: (A, 2) the ranges the joint angles are
+        scaled by; default: the robot's."""
         self.cfg, self.robot, self.joint_ids = cfg, robot, joint_ids
         device = drum_pos.device
         joints, drums = len(joint_ids), drum_pos.shape[0]
         length, hits = cfg.history_length, cfg.future_hits
 
-        limits = robot.data.joint_pos_limits[0, joint_ids]  # (A, 2)
+        limits = robot.data.joint_pos_limits[0, joint_ids] if joint_limits is None else joint_limits  # (A, 2)
         self.joint_center = 0.5 * (limits[:, 0] + limits[:, 1])
         self.joint_half_range = 0.5 * (limits[:, 1] - limits[:, 0])
 

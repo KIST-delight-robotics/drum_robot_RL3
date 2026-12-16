@@ -12,6 +12,7 @@ import dataclasses
 
 from drum_robot.tasks.score import score_file
 from drum_robot.tasks.score.common.drum_hands import TWO_HANDED
+from drum_robot.tasks.score.common.waist_reach import reachable_pair
 from drum_robot.tasks.score.common.notes import EIGHTH, NOTES, QUARTER
 from drum_robot.tasks.score.common.rest import LEAD_IN_S, REVEAL_S, TAIL_S
 from drum_robot.tasks.score.common.tempo import TEMPI
@@ -32,7 +33,8 @@ STAGES = {
     # 2. One drum, the hands taking turns: two hands together, sticks kept apart. The drums
     # both hands play, either hand first: 96 kinds. A hand plays every other note; the
     # sticks meet over one drum, 0.125 s apart at the fastest.
-    2: ScoreCfg(**_REPEAT, repeat_hands="turns", drums=list(TWO_HANDED)),
+    # The drums both hands play in one waist mode: the snare and the floor tom.
+    2: ScoreCfg(**_REPEAT, repeat_hands="turns", drums=[d for d in TWO_HANDED if reachable_pair(d, d)]),
     # 3. Several drums, one hand: moving between drums, turning the waist. The left or the
     # right hand, each as often, 4 hits on a drum it can play (common/drum_hands.py: 5 for
     # the left, 7 for the right), then 4 on another, never the same twice in a row: 4 drums
