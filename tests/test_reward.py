@@ -31,10 +31,12 @@ WAIST_POS = torch.tensor([0.0, -1.0, 0.0]).repeat(N, 1)
 HAND_JOINTS = torch.tensor([[j % 2 == 1 for j in range(9)], [j > 0 and j % 2 == 0 for j in range(9)]])
 
 
-def reward_of(run, left=FAR, right=FAR, resting=None, actions=None, last_actions=None, cfg=None, waist=0.3, joints=None, waist_vel=0.0, work=None, limited=None, stick_near=None, bad_contact=None):
+def reward_of(run, left=FAR, right=FAR, resting=None, actions=None, last_actions=None, cfg=None, waist=0.3, joints=None, waist_vel=0.0, work=None, limited=None, stick_near=None, bad_contact=None,
+              drum_names=None):
     """Reward for the policy step `run` just played; tips of environment 0 at left and right.
     waist: angle of the waist joint [rad]; 0.3 is the angle of mode 0."""
-    reward = Reward(cfg or RewardCfg(), run.score, run.matcher, DRUM_POS, DRUM_NORMAL, DRUM_RADIUS, ANGLES, MODES, HAND_JOINTS, 0, WAIST_POS, DT, POLICY_DT)
+    reward = Reward(cfg or RewardCfg(), run.score, run.matcher, DRUM_POS, DRUM_NORMAL, DRUM_RADIUS, ANGLES, MODES, HAND_JOINTS, 0, WAIST_POS, DT, POLICY_DT,
+                    drum_names=drum_names)
     run.score.future(torch.full((N,), run.tick), run.matcher.resolved())  # the next hits, as the environment does
     tips = torch.tensor(FAR).repeat(N, 2, 1)
     tips[0, 0], tips[0, 1] = torch.tensor(left), torch.tensor(right)
@@ -256,6 +258,27 @@ def test_stick_collision_and_bad_contact():
     assert reward_of(run, stick_near=near).terms["stick_collision"][0].item() == pytest.approx(-5.0 * POLICY_DT)
 
 
+def test_idle_pose_right_hand_moves_out_of_the_left_arms_way():
+    """While the left hand's next hit is on the mid or the floor tom, the right hand waits over the
+    floor tom (drum 3 here, at x = 3), on its far side from the snare (drum 0)."""
+    names = ["snare", "high", "mid", "floor", "hihat", "ride", "crash_l", "crash_r"]
+    idle_hand = HAND / 2
+
+    def idle_of(run, right):
+        reward = reward_of(run, right=right, drum_names=names)
+        return reward.terms["idle_pose"][0].item(), reward.stats["idle_outer_right"][0].item()
+
+    r0, r1 = [0.08, 0.0, 0.14], [3.0 + 0.4 * 0.2, 0.0, 0.14]
+    for drum, outer in ((2, True), (3, True), (1, False), (0, False)):
+        run = Run([(1000, drum)]).play({}, 10)
+        assert idle_of(run, r1 if outer else r0)[0] == pytest.approx(idle_hand)
+        assert idle_of(run, r0 if outer else r1)[0] < idle_hand / 10
+        assert idle_of(run, r0)[1] == outer
+    # Nothing left for the left hand: back over the snare.
+    run = Run([(1000, 3)]).play({1000: [hit(LEFT, 3)]}, 1010)
+    assert idle_of(run, r0)[0] == pytest.approx(idle_hand) and idle_of(run, r0)[1] == 0
+
+
 def test_idle_pose():
     cfg = RewardCfg()
     assert (cfg.idle_pose, cfg.idle_offset_ratio, cfg.idle_radius_ratio, cfg.idle_height_min, cfg.idle_height_max) == (1.0, 0.4, 0.3, 0.08, 0.20)
@@ -446,9 +469,9 @@ def test_waist_mode_is_that_of_the_earlier_hit():
     assert mode_of(run) == 0
 
 
-def test_waist_keeps_a_mode_that_serves_both_hands():
-    """The mode stays while it lets both hands play their next drums; when it does not, the
-    preferred one of the earlier hit if it serves, else the nearest that does."""
+def test_waist_takes_the_preferred_mode_then_keeps_one_that_serves_both_hands():
+    """The preferred mode of the earlier hit if it lets both hands play their next drums; else
+    the mode stays while it does; else the nearest that does."""
     reach = torch.ones(2, D, 3, dtype=torch.bool)
     reach[0, 4] = torch.tensor([False, True, True])  # left drum 4 (preferred 2): modes 1 and 2
     reach[1, 5] = torch.tensor([True, True, False])  # right drum 5 (preferred 1): modes 0 and 1
@@ -478,6 +501,9 @@ def test_waist_keeps_a_mode_that_serves_both_hands():
     # No mode serves left 4 and right 7: the earlier hit decides (left 4: its preferred 2).
     assert modes([(1000, 4), (1300, None, 7)], [10]) == [2]
     assert modes([(1000, None, 7), (1300, 4)], [10]) == [0]
+    # Left 2 (preferred 0), then right 5 (preferred 1), which mode 0 serves as well: the waist
+    # turns to 1 once right 5 is next, and does not stay at 0 (as it did before 2026-12-16).
+    assert modes([(1000, 2), (1300, None, 5)], [10, 1200]) == [0, 1]
 
 
 def test_waist_mode_changes_are_counted():
@@ -526,47 +552,47 @@ def test_targets_are_counted_by_the_mode_they_ask_for():
 
 
 # Stroke quality. The left hand's target has intensity 0.3: 1.85 m/s; the right hand's 0.7: 3.65 m/s.
-def stroke(speed, swing, tick=1000):
-    reward = reward_of(Run([(1000, 0)]).play({tick: [hit(LEFT, 0, speed=speed, swing=swing, angle=0.4)]}, tick + 5))
+def stroke(speed, swing, elbow=0.0, tick=1000):
+    reward = reward_of(Run([(1000, 0)]).play({tick: [hit(LEFT, 0, speed=speed, swing=swing, angle=0.4, elbow=elbow)]}, tick + 5))
     assert all(torch.isfinite(value).all() for value in list(reward.terms.values()) + list(reward.stats.values()))
     assert torch.allclose(reward.total, sum(reward.terms.values()))
     return reward.terms["stroke_quality"][0].item()
 
 
-def test_stroke_quality_asks_for_the_wrist():
-    """`swing` is the part of the speed that the wrist joint made."""
-    assert RewardCfg().stroke_quality == 0.50
-    assert stroke(1.85, 0.0) == 0  # the wrist held: pushed down, or swung from the elbow
-    assert stroke(1.85, 1.85) == pytest.approx(0.50, rel=1e-5)  # all of the speed asked for from the wrist
-    assert RewardCfg().stroke_wrist_share == 0.5
-    assert stroke(1.85, 0.925) == pytest.approx(0.50, rel=1e-5)  # half of it from the wrist, half from the arm: all the same
-    assert stroke(1.85, 1.3) == pytest.approx(0.50, rel=1e-5)
-    assert stroke(1.85, 0.4625) == pytest.approx(0.50 * 0.5, rel=1e-5)  # a quarter: half the share, half the size
-    assert stroke(1.85, -0.5) == 0  # the wrist turning the stick away from the drum
-    # The arm going up against the wrist (-2 and +3): the share is 3 of 5, not 3 of 1.
-    assert stroke(1.0, 3.0) == pytest.approx(0.50 / (1 + (0.85 / 0.5) ** 2), rel=1e-5)
-    assert stroke(1.85, 2.3125) == pytest.approx(0.50, rel=1e-5)
-    # All from the turning, and too soft or too hard: little.
-    assert stroke(0.6, 0.6) == pytest.approx(0.50 * 0.5 * (1 + 0.6 / 0.925) / (1 + (1.25 / 0.5) ** 2), rel=1e-5)
-    assert stroke(4.0, 4.0) == pytest.approx(0.50 / (1 + (2.15 / 0.5) ** 2), rel=1e-5)
-    assert stroke(0.6, 0.6) < 0.06 and stroke(4.0, 4.0) < 0.05
+def test_stroke_quality_asks_for_the_wrist_and_the_elbow():
+    """`swing` and `elbow` are the parts of the speed that the wrist and the elbow joint made."""
+    cfg = RewardCfg()
+    assert (cfg.stroke_quality, cfg.stroke_wrist_share, cfg.stroke_elbow_share) == (0.50, 0.3, 0.3)
+    assert stroke(1.85, 0.0) == 0  # pushed down by the shoulders
+    assert stroke(1.85, 1.85) == pytest.approx(0.25, rel=1e-5)  # the wrist alone: half
+    assert stroke(1.85, 0.0, elbow=1.85) == pytest.approx(0.25, rel=1e-5)  # the elbow alone: half
+    assert stroke(1.85, 0.925, elbow=0.925) == pytest.approx(0.50, rel=1e-5)  # both
+    assert stroke(1.85, 0.555, elbow=0.555) == pytest.approx(0.50, rel=1e-5)  # 30 % each, the rest from the shoulders
+    assert stroke(1.85, 0.2775, elbow=0.555) == pytest.approx(0.50 * 0.5 * 1.5, rel=1e-5)  # the wrist 15 %: half its part
+    assert stroke(1.85, -0.5, elbow=1.85) == pytest.approx(0.25, rel=1e-5)  # the wrist turning the stick away: no part
+    # The rest going up against the wrist (-2 and +3): the share is 3 of 5, not 3 of 1.
+    assert stroke(1.0, 3.0) == pytest.approx(0.25 / (1 + (0.85 / 0.5) ** 2), rel=1e-5)
+    # Too soft or too hard: little, however it was made.
+    assert stroke(0.6, 0.3, elbow=0.3) == pytest.approx(0.50 / (1 + (1.25 / 0.5) ** 2), rel=1e-5)
     # The timing does not count here: `hit` pays for it.
-    assert stroke(1.85, 1.85, tick=1030) == pytest.approx(0.50, rel=1e-5)
+    assert stroke(1.85, 0.925, elbow=0.925, tick=1030) == pytest.approx(0.50, rel=1e-5)
 
 
 def test_stroke_quality_of_correct_hits_only():
     # A hit that answers no target: nothing, however it was made.
-    reward = reward_of(Run([(1000, 0)]).play({500: [hit(LEFT, 3, speed=1.85, swing=1.85)]}, 505))
+    reward = reward_of(Run([(1000, 0)]).play({500: [hit(LEFT, 3, speed=1.85, swing=0.925, elbow=0.925)]}, 505))
     assert reward.terms["stroke_quality"][0] == 0 and reward.stats["stroke_q"][0] == 0 and reward.terms["wrong"][0] < 0
     # Two correct hits and a wrong one in a policy step: each correct one with its own numbers.
     run = Run([(1000, 0, 3)])
-    run.play({1000: [hit(LEFT, 0, speed=1.85, swing=1.85, angle=0.4)], 1002: [hit(RIGHT, 5, speed=3.65, swing=3.65)],
-              1003: [hit(RIGHT, 3, speed=3.65, swing=1.825, angle=0.6)]}, 1010)
+    run.play({1000: [hit(LEFT, 0, speed=1.85, swing=0.925, angle=0.4, elbow=0.925)], 1002: [hit(RIGHT, 5, speed=3.65, swing=3.65)],
+              1003: [hit(RIGHT, 3, speed=3.65, swing=1.825, angle=0.6, elbow=1.2)]}, 1010)
     reward = reward_of(run)
     assert reward.terms["stroke_quality"][0].item() == pytest.approx(0.50 + 0.50, rel=1e-5)
     stats = {name: value[0].tolist() for name, value in reward.stats.items()}
-    assert stats["correct_hits"] == 2 and stats["stroke_q"] == pytest.approx(2.0) and stats["stroke_ratio"] == pytest.approx(1.5, abs=1e-4)
-    assert stats["stroke_wrist_speed"] == pytest.approx(1.85 + 1.825) and stats["stroke_other_speed"] == pytest.approx(1.825, abs=1e-5)
+    assert stats["correct_hits"] == 2 and stats["stroke_q"] == pytest.approx(2.0)
+    assert stats["stroke_ratio"] == pytest.approx(0.5 + 0.5, abs=1e-4) and stats["stroke_elbow_ratio"] == pytest.approx(0.5 + 1.2 / 3.65, abs=1e-4)
+    assert stats["stroke_wrist_speed"] == pytest.approx(0.925 + 1.825) and stats["stroke_elbow_speed"] == pytest.approx(2.125)
+    assert stats["stroke_other_speed"] == pytest.approx(0.625, abs=1e-5)
     assert stats["stroke_angle"] == pytest.approx(1.0)
     # The policy step after: the hits are not paid again.
     run.play({}, 1020)

@@ -112,6 +112,15 @@ class RewardCfg:
     idle_height_max: float = 0.20  # [m]
     idle_sigma_height: float = 0.08  # [m]
     idle_sigma_radius: float = 0.05  # [m]
+    # While the left hand's next hit is on the mid or the floor tom (idle.OUTER_DRUMS), the
+    # right hand waits over the floor tom instead (idle.outer_centre), out of the left arm's
+    # way: the zone of the snare's, its centre idle_outer_offset_ratio of the floor tom's
+    # radius from its centre, on the far side from the snare (0.4: 1.5 to 10.7 cm from its
+    # centre; with the left hand on the floor tom both sticks are then over it, the right
+    # 8 to 20 cm up: to be watched in play, 0.8 moves it over the far rim). The left hand
+    # always waits over the snare: when the right one plays the hi-hat it crosses over it.
+    # User, 2026-12-16; reach checked that day.
+    idle_outer_offset_ratio: float = 0.4
 
     # Per second that a stick rests on the drums (its tip or body on them for longer than
     # REST_TIME of the hit detector), each stick counted by itself.
@@ -161,25 +170,24 @@ class RewardCfg:
     # a quiet waist.
     waist_motion: float = -0.2
 
-    # For a correct hit that the wrist took part in, on top of `hit`:
-    #   stroke_quality * (Qratio + Qwrist) / 2 * Qv
-    #   The speed of the tip towards the surface before the hit is v = v_wrist + v_other:
-    #   what the wrist joint turning adds, and what the rest of the arm does.
-    #   share  = max(0, v_wrist) / (|v_wrist| + |v_other|)
-    #   Qratio = min(1, share / stroke_wrist_share)                             the wrist does its part
-    #   Qwrist = min(1, max(0, v_wrist) / (stroke_wrist_share * target speed))  and enough of it
-    #   Full from stroke_wrist_share of the speed on: the arm is to strike too, and how the
-    #   two share the rest is left to the policy (before 2026-12-15 only a stroke of the
-    #   wrist alone got all of it). 0.5 is a choice, not measured.
-    #   Qv     as in `hit`: the speed is the one asked for
-    # A stick pushed down along its length, or swung from the elbow with the wrist held,
-    # has v_wrist = 0 and gets nothing. The angle of the stick to the surface is recorded
-    # and not rewarded.
-    # The mean of the two and not their product, and 0.5 and not 0.3 (2026-12-11, before
-    # any training with it): as a product a stroke with a little wrist earned next to
-    # nothing, while pushing the stick down still earns all of `hit`. Not tuned.
+    # For a correct hit that the wrist and the elbow took part in, on top of `hit`:
+    #   stroke_quality * (Qwrist + Qelbow) / 2 * Qv
+    #   The speed of the tip towards the surface before the hit is v = v_wrist + v_elbow + v_rest:
+    #   what the wrist joint turning adds, what the elbow joint turning adds (each its joint
+    #   velocity x the lever to the tip, stick_state), and what the shoulders and the waist do.
+    #   share_j = max(0, v_j) / (|v_wrist| + |v_elbow| + |v_rest|)
+    #   Qwrist  = min(1, share_wrist / stroke_wrist_share)
+    #   Qelbow  = min(1, share_elbow / stroke_elbow_share)
+    #   Qv      as in `hit`: the speed is the one asked for
+    # Full when the wrist and the elbow each make at least their share; how the rest is shared
+    # is the policy's. A stick pushed down by the shoulders gets nothing; one swung from the
+    # elbow with the wrist held, half. The angle of the stick is recorded and not rewarded.
+    # 2026-12-16: the wrists may no longer bend the stick down (robot_cfg.JOINT_LIMITS_DEG);
+    # after it the policy's wrist made 0.33 of the speed (0.62 before) and wrist + elbow
+    # replaced the wrist alone at 0.5 (since 2026-12-15). 0.3 and 0.3 are choices, not measured.
     stroke_quality: float = 0.50
-    stroke_wrist_share: float = 0.5
+    stroke_wrist_share: float = 0.3
+    stroke_elbow_share: float = 0.3
 
     # For joints near the end of their range, per second and joint:
     #   joint_limit * (max(0, |p| - joint_limit_ratio) / (1 - joint_limit_ratio))^2
@@ -197,12 +205,12 @@ class RewardCfg:
             if not getattr(self, name) >= 0:
                 raise ValueError(f"RewardCfg.{name} has to be at least 0")
         for name in ("timing_sigma_s", "speed_scale", "ready_sigma_height", "ready_sigma_radius", "ready_radius_ratio",
-                     "strike_radius_ratio", "strike_sigma_radius", "stroke_wrist_share", "stick_distance",
+                     "strike_radius_ratio", "strike_sigma_radius", "stroke_wrist_share", "stroke_elbow_share", "stick_distance",
                      "idle_radius_ratio", "idle_sigma_height", "idle_sigma_radius",
                      "waist_angle_scale"):
             if getattr(self, name) <= 0:
                 raise ValueError(f"RewardCfg.{name} = {getattr(self, name)!r}: expected a value above 0")
-        for name in ("min_speed", "idle_height_min", "idle_offset_ratio", "ready_height_min", "ready_time_free",
+        for name in ("min_speed", "idle_height_min", "idle_offset_ratio", "idle_outer_offset_ratio", "ready_height_min", "ready_time_free",
                      "success_timing_s", "success_speed",
                      "waist_angle_allow"):
             if getattr(self, name) < 0:

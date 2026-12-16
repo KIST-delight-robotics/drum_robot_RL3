@@ -89,13 +89,15 @@ class Waist:
         serves = torch.stack([self.reach[0][drum[:, 0].clamp(min=0)], self.reach[1][drum[:, 1].clamp(min=0)]], dim=1)  # (N, 2, 3)
         both = (serves | ~has_hit[..., None]).all(dim=1)  # (N, 3)
         both = torch.where(both.any(dim=1, keepdim=True), both, (serves | ~first[..., None]).all(dim=1))
-        # Keep the mode while it serves; else the preferred one of the earlier hit if it
-        # serves, else the nearest that does. Nothing to play: mode 0.
+        # The preferred mode of the earlier hit if it serves; else keep the mode while it serves,
+        # else the nearest that does. Nothing to play: mode 0. (Before 2026-12-16 the mode was
+        # kept while it served: the waist then faced the snare for the right crash and the
+        # ride, which mode 0 reaches, and the arm reached over.)
         modes = torch.arange(NUM_MODES, device=drum.device)
         now = self.mode.clamp(min=0)
         keep = (self.mode >= 0) & both.gather(1, now[:, None]).squeeze(1)
         nearest = torch.where(both, (modes - now[:, None]).abs(), NUM_MODES).argmin(dim=1)
-        mode = torch.where(keep, now, torch.where(both.gather(1, preferred[:, None]).squeeze(1), preferred, nearest))
+        mode = torch.where(both.gather(1, preferred[:, None]).squeeze(1), preferred, torch.where(keep, now, nearest))
         mode = torch.where(has_hit.any(dim=1), mode, 0)
         switched = (mode != self.mode) & (self.mode >= 0)
         self.mode = mode

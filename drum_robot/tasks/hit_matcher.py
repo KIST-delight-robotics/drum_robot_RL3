@@ -66,6 +66,7 @@ class HitMatcher:
         self.hit_speed = torch.zeros(shape, device=device)  # tip speed towards the surface before the hit [m/s]
         self.hit_distance = torch.zeros(shape, device=device)  # distance from the drum axis / playing radius
         self.hit_swing_speed = torch.zeros(shape, device=device)  # the part of hit_speed that the wrist joint made [m/s]
+        self.hit_elbow_speed = torch.zeros(shape, device=device)  # the part of hit_speed that the elbow joint made [m/s]
         self.hit_angle = torch.zeros(shape, device=device)  # angle of the stick to the surface before the hit [rad]
 
         # What happened since `begin`: new events only, not totals of the episode.
@@ -100,11 +101,12 @@ class HitMatcher:
         return torch.where(self.target_matched, self.actual_tick - self.score.hit_ticks[:, :, None], 0)
 
     def step(self, tick: torch.Tensor, hit: torch.Tensor, speed: torch.Tensor, distance: torch.Tensor,
-             swing_speed: torch.Tensor, angle: torch.Tensor):
+             swing_speed: torch.Tensor, angle: torch.Tensor, elbow_speed: torch.Tensor | None = None):
         """Process one physics step.
 
         tick: (N,) physics ticks since the reset, this step included. hit, speed, distance,
-        swing_speed, angle: (N, 2, Z) of the hit detector's result for this step.
+        swing_speed, angle, elbow_speed: (N, 2, Z) of the hit detector's result for this step
+        (elbow_speed None: 0).
         """
         num_envs, targets = tick.shape[0], self.num_targets
         hit = hit & (speed >= self.cfg.min_hit_speed)  # speed: towards the surface, as the detector gives it
@@ -116,6 +118,7 @@ class HitMatcher:
         zone = on_drum.to(torch.uint8).argmax(dim=-1)  # (N, 2, M)
         speed, distance = speed.gather(2, zone), distance.gather(2, zone)  # (N, 2, M)
         swing_speed, angle = swing_speed.gather(2, zone), angle.gather(2, zone)
+        elbow_speed = torch.zeros_like(swing_speed) if elbow_speed is None else elbow_speed.gather(2, zone)
 
         # Targets, flat: (N, T).
         drum = self.score.drum_ids.view(num_envs, targets)
@@ -155,6 +158,7 @@ class HitMatcher:
                                   (self.hit_speed, speed[:, stick].gather(1, drum)),
                                   (self.hit_distance, distance[:, stick].gather(1, drum)),
                                   (self.hit_swing_speed, swing_speed[:, stick].gather(1, drum)),
+                                  (self.hit_elbow_speed, elbow_speed[:, stick].gather(1, drum)),
                                   (self.hit_angle, angle[:, stick].gather(1, drum))):
                 flat = buffer.view(num_envs, targets)
                 flat.copy_(torch.where(chosen, value, flat))

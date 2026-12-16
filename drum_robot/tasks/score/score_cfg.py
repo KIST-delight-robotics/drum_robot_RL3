@@ -9,7 +9,7 @@ from drum_robot.tasks.score.common.drum_hands import DRUM_HANDS
 
 # Where a score comes from. "given": put in with Score.set. "random": score_random.py.
 # The others: score_patterns.py.
-KINDS = ["given", "random", "repeat", "rudiment", "groove", "groove_fill", "syncopation", "file"]
+KINDS = ["given", "random", "repeat", "rudiment", "groove", "groove_fill", "syncopation", "file", "rest"]
 # The grid of the patterns: eighth notes, 4 bars of 4/4.
 STEPS_PER_BAR = 8
 GRID_STEPS = 4 * STEPS_PER_BAR
@@ -51,6 +51,9 @@ class ScoreCfg:
     # of up to max_hits hit times of one of them. The settings of the generators are then
     # not used; lead_in_s, reveal_s, tail_s and natural are.
     files: tuple[str, ...] = ()
+    # If given, scores without a hit (lowest, highest) [s] long after the lead-in, drawn per
+    # score: the hands only wait (stages.py, stage 0). The generators are then not used.
+    rest_s: tuple[float, float] | None = None
 
     # -- for the random scores (score_random.py), where not said otherwise --
     # Hit times a score can hold: the size of the buffers. A score may use fewer; the
@@ -118,9 +121,16 @@ class ScoreCfg:
         if not isinstance(self.kind_weights, dict) or len(self.kind_weights) == 0:
             raise ValueError(f"ScoreCfg.kind_weights = {self.kind_weights!r}: expected kinds with their shares")
         for kind, weight in self.kind_weights.items():
-            if kind not in KINDS or kind in ("given", "file"):
+            if kind not in KINDS or kind in ("given", "file", "rest"):
                 raise ValueError(f"ScoreCfg.kind_weights: {kind!r} is not a kind that is generated ({KINDS[1:]})")
             number(f"kind_weights[{kind!r}]", weight)
+        if self.rest_s is not None:
+            if len(self.rest_s) != 2:
+                raise ValueError(f"ScoreCfg.rest_s = {self.rest_s!r}: expected (lowest, highest)")
+            number("rest_s[0]", self.rest_s[0])
+            number("rest_s[1]", self.rest_s[1], low=self.rest_s[0])
+            if self.files:
+                raise ValueError("ScoreCfg: rest_s and files do not go together")
         if sum(self.kind_weights.values()) <= 0:
             raise ValueError("ScoreCfg.kind_weights: at least one share has to be above 0")
         bpm = self.bpm_range
@@ -162,6 +172,8 @@ class ScoreCfg:
 
     def max_duration_s(self) -> float:
         """Longest a generated score can last, the lead-in and the tail included [s]."""
+        if self.rest_s is not None:
+            return self.lead_in_s + self.rest_s[1] + self.tail_s
         if self.files:
             from drum_robot.tasks.score.score_file import longest_window_s
             return self.lead_in_s + longest_window_s(self.files, self.max_hits) + self.tail_s

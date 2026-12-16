@@ -14,7 +14,7 @@ from drum_robot.tasks.score.score_cfg import GRID_STEPS, ScoreCfg
 from drum_robot.tasks.score.score_patterns import BACKBEAT, FILLS, GROOVES, RUDIMENTS, TIMEKEEPERS
 from drum_robot.tasks.score import stages
 from drum_robot.tasks.score.common import natural
-from drum_robot.tasks.score.stages import STAGES
+from drum_robot.tasks.score.stages import STAGES, mix
 from test_score import HAND_POS, POS
 
 N = 300
@@ -500,3 +500,19 @@ def test_stages_leave_out_what_drummers_do_not_play(stage):
             for (d0, count), (d1, _) in zip(runs[:-1], runs[1:]):
                 if count < natural.QUICK_MOVE_HITS:
                     assert torch.dist(POS[d0], POS[d1]) <= natural.NEAR_M + 1e-6, (NAMES[d0], NAMES[d1])
+
+
+def test_stage_0_has_nothing_to_play():
+    score = Score(STAGES[0], 200, NAMES, POS, HAND_POS, DT, "cpu")
+    score.generate(torch.arange(200))
+    assert (score.drum_ids < 0).all() and (score.intensity == 0).all() and (score.score_length == 1).all()
+    assert (score.kind == KINDS.index("rest")).all()
+    lead, tail = round(STAGES[0].lead_in_s / DT), round(STAGES[0].tail_s / DT)
+    rest = score.end_tick - tail - lead  # [ticks]
+    assert (rest >= round(4.0 / DT)).all() and (rest <= round(8.0 / DT)).all() and rest.unique().numel() > 50
+    assert max_duration_s(STAGES[0]) == pytest.approx(STAGES[0].lead_in_s + 8.0 + STAGES[0].tail_s)
+    # Mixed with a stage that plays: some of each.
+    mixed = Score(mix([0, 1], [1, 3]), 400, NAMES, POS, HAND_POS, DT, "cpu")
+    mixed.generate(torch.arange(400))
+    rests = mixed.kind == KINDS.index("rest")
+    assert 50 < rests.sum() < 150 and (mixed.drum_ids[rests] < 0).all() and (mixed.drum_ids[~rests] >= 0).any(dim=-1).any(dim=-1).all()

@@ -25,6 +25,10 @@ _REPEAT = dict(kind_weights={"repeat": 1.0}, bpm_values=TEMPI, note_values=NOTES
                lead_in_s=LEAD_IN_S, reveal_s=REVEAL_S, tail_s=TAIL_S, natural=True)
 
 STAGES = {
+    # 0. Nothing to play: both hands wait over the snare (rewards/idle.py), still and without
+    # touching a drum, 4 to 8 s after the lead-in; with the rests 8.5 to 12.5 s. Meant to be
+    # mixed in with a small weight, not trained alone.
+    0: ScoreCfg(rest_s=(4.0, 8.0), lead_in_s=LEAD_IN_S, reveal_s=REVEAL_S, tail_s=TAIL_S),
     # 1. One drum, one hand: basic strokes and repeats. The 12 pairs (drum, hand) of
     # common/drum_hands.py (snare and the three toms with either hand, hi-hat, ride and the
     # right crash with the right, the left crash with the left), each as often: 144 kinds,

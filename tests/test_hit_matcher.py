@@ -44,7 +44,7 @@ class Run:
         self.score.set(torch.tensor([env]), ticks, drum, intensity)
 
     def play(self, hits, until):
-        """hits: {tick: [(env, stick, zone, speed, distance, swing speed, angle), ...]}. One policy step from the
+        """hits: {tick: [(env, stick, zone, speed, distance, swing speed, angle, elbow speed), ...]}. One policy step from the
         current tick to `until`; the events are added to the totals."""
         self.matcher.begin()
         # Only the ticks at which something can happen are stepped: those with a hit, those
@@ -56,13 +56,13 @@ class Run:
             self.tick = self.tick + 1 if PLAY_EVERY_TICK else min(t for t in busy if t > self.tick)
             hit = torch.zeros(N, 2, len(DRUM_OF_ZONE), dtype=torch.bool)
             speed, distance = torch.zeros(N, 2, len(DRUM_OF_ZONE)), torch.zeros(N, 2, len(DRUM_OF_ZONE))
-            swing, angle = torch.zeros_like(speed), torch.zeros_like(speed)
-            for env, stick, zone, v, d, w, a in hits.get(self.tick, []):
+            swing, angle, elbow = torch.zeros_like(speed), torch.zeros_like(speed), torch.zeros_like(speed)
+            for env, stick, zone, v, d, w, a, e in ((*h, 0.0)[:8] for h in hits.get(self.tick, [])):
                 drum_zones = DRUM_OF_ZONE == DRUM_OF_ZONE[zone]
                 hit[env, stick, zone] = True
                 speed[env, stick, drum_zones], distance[env, stick, drum_zones] = v, d  # per drum, as the detector gives them
-                swing[env, stick, drum_zones], angle[env, stick, drum_zones] = w, a
-            self.matcher.step(torch.full((N,), self.tick), hit, speed, distance, swing, angle)
+                swing[env, stick, drum_zones], angle[env, stick, drum_zones], elbow[env, stick, drum_zones] = w, a, e
+            self.matcher.step(torch.full((N,), self.tick), hit, speed, distance, swing, angle, elbow)
         self.correct += self.matcher.correct_count
         self.wrong += self.matcher.wrong_count
         self.missed += self.matcher.missed_count
@@ -72,9 +72,9 @@ class Run:
         return self.correct[env].item(), self.wrong[env].item(), self.missed[env].item()
 
 
-def hit(stick, drum, env=0, speed=1.0, distance=0.2, swing=0.0, angle=0.0):
-    """swing: the part of the speed that the stick turning made. angle: of the stick to the surface."""
-    return (env, stick, ZONE[drum], speed, distance, swing, angle)
+def hit(stick, drum, env=0, speed=1.0, distance=0.2, swing=0.0, angle=0.0, elbow=0.0):
+    """swing, elbow: the parts of the speed that the wrist and the elbow turning made. angle: of the stick to the surface."""
+    return (env, stick, ZONE[drum], speed, distance, swing, angle, elbow)
 
 
 def only(target_tick, hit_tick, drum=0, hit_drum=0, stick=LEFT, hand=LEFT):

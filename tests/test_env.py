@@ -421,6 +421,29 @@ def moving(env, joint, action):
     return swing[:, 0], stick_state.tip_velocity(env.robot, env.tip_ids)[:, 0], direction[:, 0]
 
 
+def test_elbow_swing_is_what_the_elbow_joint_does(env):
+    upper = env.upper_arm_ids.tolist()
+
+    def elbow_part():
+        return stick_state.elbow_swing(env.robot, env.tip_ids, env.elbow_ids, upper)[:, 0]
+
+    # The elbow alone: nearly all of the tip velocity is its part, and the reader the
+    # environment steps with gives the same.
+    _, tip_vel, _ = moving(env, "left_elbow", 0.8)
+    elbow = elbow_part()
+    print("elbow alone: tip speed", tip_vel.norm(dim=-1)[0].item(), "elbow part", elbow.norm(dim=-1)[0].item())
+    assert tip_vel.norm(dim=-1).min() > 0.3 and ((elbow - tip_vel).norm(dim=-1) < 0.15 * tip_vel.norm(dim=-1)).all()
+    env.sticks.read()
+    assert torch.allclose(env.sticks.elbow_swing()[:, 0], elbow, atol=0.02 * elbow.norm(dim=-1).max().item())
+    # The wrist alone: the elbow's part is next to nothing.
+    _, tip_vel, _ = moving(env, "left_wrist", -0.8)
+    assert (elbow_part().norm(dim=-1) < 0.1 * tip_vel.norm(dim=-1)).all()
+    # The shoulder alone: neither the elbow's part nor the wrist's is the tip velocity.
+    swing, tip_vel, _ = moving(env, "left_shoulder_2", 0.8)
+    rest = tip_vel - swing - elbow_part()
+    assert tip_vel.norm(dim=-1).min() > 0.3 and (rest.norm(dim=-1) > 0.8 * tip_vel.norm(dim=-1)).all()
+
+
 def test_wrist_swing_is_what_the_wrist_joint_does(env):
     data = env.robot.data
     wrist_joint = env.robot.find_joints("left_wrist")[0][0]
@@ -500,10 +523,12 @@ def test_detector_keeps_how_the_stick_moved_before_the_contact(env):
     # The step before the contact: 2 m/s towards the surface, 1.5 of it from the stick turning, the stick at 30 degrees.
     falling, turning = (-2.0 * normal).expand(shape), (-1.5 * normal).expand(shape)
     stick = (math.cos(math.radians(30)) * along + math.sin(math.radians(30)) * normal).expand(shape)
-    detector.step(forces, tip_pos, falling, turning, stick)
+    elbow = (-0.3 * normal).expand(shape)  # 0.3 of it from the elbow
+    detector.step(forces, tip_pos, falling, turning, stick, elbow_vel=elbow)
     # The step of the contact: the stick has already been turned back.
     forces[0, detector.tip_parts[0], zone, 2] = 10.0
-    hits = detector.step(forces, tip_pos, -0.6 * falling, -0.6 * turning, normal.expand(shape))
+    hits = detector.step(forces, tip_pos, -0.6 * falling, -0.6 * turning, normal.expand(shape), elbow_vel=-0.6 * elbow)
+    assert hits.elbow_speed[0, 0, zone].item() == pytest.approx(0.3) and hits.elbow_speed.sum().item() == pytest.approx(0.3)
     assert hits.hit[0, 0, zone] and hits.hit.sum() == 1
     assert hits.speed[0, 0, zone].item() == pytest.approx(2.0) and hits.swing_speed[0, 0, zone].item() == pytest.approx(1.5)
     assert math.degrees(hits.angle[0, 0, zone].item()) == pytest.approx(30.0, abs=1e-3)

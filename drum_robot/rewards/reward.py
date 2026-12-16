@@ -49,7 +49,8 @@ class Reward:
     def __init__(self, cfg: RewardCfg, score: Score, matcher: HitMatcher, drum_pos: torch.Tensor,
                  drum_normal: torch.Tensor, drum_radius: torch.Tensor, waist_angles: torch.Tensor, waist_mode: torch.Tensor,
                  hand_joints: torch.Tensor, snare: int, waist_pos: torch.Tensor, physics_dt: float, policy_dt: float,
-                 waist_reach: torch.Tensor | None = None, cymbal_side: torch.Tensor | None = None):
+                 waist_reach: torch.Tensor | None = None, cymbal_side: torch.Tensor | None = None,
+                 drum_names: list[str] | None = None):
         """drum_pos: (N, M, 3) centre of every playing surface in the world frame.
         drum_normal: (M, 3). drum_radius: (M,) radius of the playing surface [m].
         waist_angles, waist_mode, waist_reach: `waist.waist_modes` (waist_reach None: every
@@ -57,7 +58,8 @@ class Reward:
         of the action belong to the left and to the right arm. snare: index of the snare
         among the drums. waist_pos: (N, 3) the waist joint in the world frame. cymbal_side:
         (M, 3) for a cymbal the unit vector in its plane from its axis to the edge it is struck
-        at, 0 for a pad (None: all pads)."""
+        at, 0 for a pad (None: all pads). drum_names: of the drums, in their order; needed for
+        the right hand's outer idle zone (None: none)."""
         self.cfg, self.score, self.matcher = cfg, score, matcher
         self.drum_pos, self.drum_normal, self.drum_radius = drum_pos, drum_normal, drum_radius
         self.cymbal_side = torch.zeros_like(drum_normal) if cymbal_side is None else cymbal_side
@@ -65,6 +67,12 @@ class Reward:
         num_joints = hand_joints.shape[1]
         self.snare, self.snare_radius = snare, drum_radius[snare].item()
         self.idle_centres = idle.idle_centres(cfg, drum_pos[:, snare], self.snare_radius, waist_pos)  # (N, 2, 3)
+        self.idle_outer = None
+        if drum_names is not None and "floor" in drum_names:
+            floor = drum_names.index("floor")
+            when = torch.tensor([name in idle.OUTER_DRUMS for name in drum_names] + [False], device=drum_pos.device)
+            self.idle_outer = (idle.outer_centre(cfg, drum_pos[:, floor], drum_radius[floor].item(), drum_pos[:, snare]),
+                               drum_normal[floor], drum_radius[floor].item(), when)
         num_envs, device = drum_pos.shape[0], drum_pos.device
         self.waist = waist.Waist(waist_angles, waist_mode, num_envs, waist_reach)
         self.swing = swing.Swing(num_envs, device)
@@ -107,7 +115,8 @@ class Reward:
         energy.compute(cfg, score, work, torque_limited, self.hand_joints, self.policy_dt, terms, stats)
         contact.compute(cfg, stick_near, bad_contact, self.physics_dt, terms, stats)
         self.swing.compute(score, hit, tip_pos, tip_vel, wrist_pos, self.drum_pos, self.drum_normal, stats)
-        idle.compute(cfg, score, tip_pos, self.idle_centres, self.drum_normal[self.snare], self.snare_radius, self.policy_dt, terms, stats)
+        idle.compute(cfg, score, tip_pos, self.idle_centres, self.drum_normal[self.snare], self.snare_radius, self.policy_dt, terms, stats,
+                     self.idle_outer)
         self.task.zero_()
         self.shaping.zero_()
         for name in TASK:

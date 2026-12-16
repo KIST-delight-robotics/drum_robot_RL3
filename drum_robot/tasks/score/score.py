@@ -149,6 +149,14 @@ class ScorePart:
         return tuple(out)
 
     def _draw(self, n: int, g: torch.Generator):
+        if self.cfg.rest_s is not None:
+            # No hit: one hit time without a drum, at the end of the rest, so that the score
+            # ends tail_s after it as any other.
+            low, high = (round(s / self.physics_dt) for s in self.cfg.rest_s)
+            end = self.lead_ticks + low + (torch.rand(n, 1, generator=g, device=g.device) * (high - low + 1)).long().clamp(max=high - low)
+            drum = torch.full((n, 1, 2), -1, dtype=torch.int64, device=end.device)
+            ones = torch.ones(n, dtype=torch.int64, device=end.device)
+            return end, drum, torch.zeros(n, 1, 2, device=end.device), ones * KINDS.index("rest"), ones
         if self.files:
             ticks, drum, intensity, lengths = self.files.generate(n, g, self.lead_ticks)
             return ticks, drum, intensity, torch.full((n,), KINDS.index("file"), device=ticks.device), lengths

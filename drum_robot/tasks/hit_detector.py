@@ -61,6 +61,7 @@ class StickHits:
     speed: torch.Tensor  # (N, 2, Z) float   tip speed towards the drum surface one step earlier [m/s]
     distance: torch.Tensor  # (N, 2, Z) float   tip distance from the drum axis / playing radius
     swing_speed: torch.Tensor  # (N, 2, Z) float   the part of `speed` that the wrist joint made [m/s]
+    elbow_speed: torch.Tensor  # (N, 2, Z) float   the part of `speed` that the elbow joint made [m/s]
     angle: torch.Tensor  # (N, 2, Z) float   angle of the stick to the surface, same step as `speed` [rad]
     tangent_speed: torch.Tensor  # (N, 2, Z) float   tip speed along the surface, same step as `speed` [m/s]
     # Contact force at this step [N].
@@ -109,6 +110,7 @@ class HitDetector:
         self.tip_on_drum = torch.zeros(num_envs, 2, len(names), dtype=torch.bool, device=device)
         self.tip_vel = torch.zeros(num_envs, 2, 3, device=device)
         self.swing_vel = torch.zeros(num_envs, 2, 3, device=device)
+        self.elbow_vel = torch.zeros(num_envs, 2, 3, device=device)
         self.stick_dir = torch.zeros(num_envs, 2, 3, device=device)
         self.fresh = torch.ones(num_envs, dtype=torch.bool, device=device)  # no previous step yet
         self.tip_contact_time = torch.zeros(num_envs, 2, device=device)
@@ -130,12 +132,13 @@ class HitDetector:
         self.hit_count[env_ids] = 0
 
     def step(self, forces: torch.Tensor, tip_pos: torch.Tensor, tip_vel: torch.Tensor, swing_vel: torch.Tensor,
-             stick_dir: torch.Tensor) -> StickHits:
+             stick_dir: torch.Tensor, elbow_vel: torch.Tensor | None = None) -> StickHits:
         """Process one physics step.
 
         forces: (N, 4, Z, 3) `stick_state.contact_forces`. tip_pos, tip_vel: (N, 2, 3)
         `stick_state.tip_position`, `stick_state.tip_velocity`. swing_vel, stick_dir:
-        (N, 2, 3) `stick_state.wrist_swing`.
+        (N, 2, 3) `stick_state.wrist_swing`. elbow_vel: (N, 2, 3) `stick_state.elbow_swing`;
+        None: the elbow adds nothing.
         """
         force = forces.norm(dim=-1)
         tip_force, body_force = force[:, self.tip_parts], force[:, self.body_parts]
@@ -175,6 +178,8 @@ class HitDetector:
         # How the stick moved at that same step before the contact: the part of the speed
         # that the wrist joint made, and its angle to the surface (0 along it, pi/2 upright).
         swing_speed = (swing_before[:, :, None, :] * into).sum(dim=-1)
+        elbow_vel = torch.zeros_like(swing_vel) if elbow_vel is None else elbow_vel
+        elbow_speed = (torch.where(fresh, elbow_vel, self.elbow_vel)[:, :, None, :] * into).sum(dim=-1)
         sine = (torch.where(fresh, stick_dir, self.stick_dir)[:, :, None, :] * normal).sum(dim=-1).abs()
         angle = torch.asin(sine.clamp(max=1.0))[:, :, self.drum_of_zone]
 
@@ -199,6 +204,7 @@ class HitDetector:
         self.tip_on_drum.copy_(tip_on_drum)
         self.tip_vel.copy_(tip_vel)
         self.swing_vel.copy_(swing_vel)
+        self.elbow_vel.copy_(elbow_vel)
         self.stick_dir.copy_(stick_dir)
         self.fresh[:] = False
         self.physics_step += 1
@@ -214,6 +220,7 @@ class HitDetector:
             speed=speed * tip_onset,
             distance=distance * tip_onset,
             swing_speed=swing_speed * tip_onset,
+            elbow_speed=elbow_speed * tip_onset,
             angle=angle * tip_onset,
             tangent_speed=tangent_speed * tip_onset,
             tip_force=tip_force,

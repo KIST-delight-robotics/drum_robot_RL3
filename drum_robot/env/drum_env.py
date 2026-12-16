@@ -101,6 +101,7 @@ class DrumEnv:
 
         self.tip_ids = torch.tensor(stick_state.tip_body_ids(self.robot), device=self.device)
         self.wrist_ids, self.elbow_ids = (torch.tensor(ids, device=self.device) for ids in stick_state.wrist_body_ids(self.robot))
+        self.upper_arm_ids = torch.tensor(stick_state.upper_arm_body_ids(self.robot), device=self.device)
         self.waist_joint = self.robot.find_joints("waist_joint")[0][0]
         self.waist_action = self.joint_names.index("waist_joint")
         self.waist_command = torch.zeros(self.num_envs, device=self.device)  # [rad], used with cfg.waist_follow
@@ -136,7 +137,8 @@ class DrumEnv:
         self.all_envs = torch.arange(self.num_envs, device=self.device)
         # The sticks as the simulator has them, and the forces of every physics step of the
         # last policy step (`contact_force_history`).
-        self.sticks = stick_state.StickReader(self.robot, self.scene, self.tip_ids, self.wrist_ids, self.elbow_ids, self.physics_dt)
+        self.sticks = stick_state.StickReader(self.robot, self.scene, self.tip_ids, self.wrist_ids, self.elbow_ids, self.physics_dt,
+                                              upper_ids=self.upper_arm_ids)
         self.force_history = torch.zeros(decimation, *self.sticks.forces.shape, device=self.device)
         self.joint_work = JointWork(self.robot, self.joint_ids, self.physics_dt)
 
@@ -185,7 +187,8 @@ class DrumEnv:
         self.reward = Reward(cfg.reward, self.score, self.matcher, self.detector.drum_pos, self.detector.drum_normal,
                              self.detector.drum_radius, waist_angles, waist_mode, hand_joints,
                              drum_names.index("snare"), self.scene.env_origins + waist_joint,
-                             self.physics_dt, self.policy_dt, waist_reach=waist_reach, cymbal_side=self._cymbal_side(drum_names, drum_pos))
+                             self.physics_dt, self.policy_dt, waist_reach=waist_reach, cymbal_side=self._cymbal_side(drum_names, drum_pos),
+                             drum_names=drum_names)
         self.rew = self.reward.total  # (N,) reward of the last policy step, refreshed by step
         # Sums over the running episode of every environment: the reward and its terms, what
         # the reward counts, and what only the environment sees. `finished` adds up the
@@ -293,8 +296,9 @@ class DrumEnv:
         self.stick_near[:, 0] += ((near - gap) / near).clamp(0.0, 1.0).square()
         self.stick_near[:, 1] += gap < near
         self.stick_near[:, 2] += gap <= 0.0
-        hits = self.detector.step(sticks.contact_forces(), sticks.tip_position(), sticks.tip_velocity(), *sticks.wrist_swing())
-        self.matcher.step(hits.physics_step, hits.hit, hits.speed, hits.distance, hits.swing_speed, hits.angle)
+        hits = self.detector.step(sticks.contact_forces(), sticks.tip_position(), sticks.tip_velocity(), *sticks.wrist_swing(),
+                                  elbow_vel=sticks.elbow_swing())
+        self.matcher.step(hits.physics_step, hits.hit, hits.speed, hits.distance, hits.swing_speed, hits.angle, hits.elbow_speed)
         for name, field in EVENT_FIELDS.items():
             self.events[name][k] = getattr(hits, field)
 
@@ -398,14 +402,16 @@ class DrumEnv:
             "waist_error_deg": math.degrees(ratio(total["waist_error"], total["steps"])),
             "waist_speed": ratio(total["waist_speed"], total["steps"]),
             "waist_switches": ratio(total["waist_switches"], episodes),
-            # Per correct hit: Qratio * Qwrist * Qv of the stroke reward (0 to 1), the share of
-            # the wrist Qratio, the speed towards the surface that the wrist made and the
-            # rest of it (their sum is the hit speed) [m/s], the angle of the stick to the surface.
+            # Per correct hit: the stroke reward's Q (0 to 1), the shares of the wrist and of
+            # the elbow, the speed towards the surface that the wrist, the elbow and the rest
+            # (shoulders, waist) made (their sum is the hit speed) [m/s], the angle of the stick.
             "stroke_quality": ratio(total["stroke_q"], correct),
             "stroke_rotation_ratio": ratio(total["stroke_ratio"], correct),
+            "stroke_elbow_ratio": ratio(total["stroke_elbow_ratio"], correct),
             "stroke_wrist_speed": ratio(total["stroke_wrist_speed"], correct),
+            "stroke_elbow_speed": ratio(total["stroke_elbow_speed"], correct),
             "stroke_other_speed": ratio(total["stroke_other_speed"], correct),
-            "stroke_normal_speed": ratio(total["stroke_wrist_speed"] + total["stroke_other_speed"], correct),
+            "stroke_normal_speed": ratio(total["stroke_wrist_speed"] + total["stroke_elbow_speed"] + total["stroke_other_speed"], correct),
             "stroke_angle_deg": math.degrees(ratio(total["stroke_angle"], correct)),
             "resting": ratio(total["resting_time"], 2 * total["steps"] * self.policy_dt),  # share of the time, per stick
             # Of the policy steps in which the hand was to be ready (its next hit at least

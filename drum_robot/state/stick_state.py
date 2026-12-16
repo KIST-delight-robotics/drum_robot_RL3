@@ -18,6 +18,9 @@ TIP_BODY_NAMES = ["left_stick_tip", "right_stick_tip"]
 # axis of the wrist joint. Elbow links: what the wrist joint turns them against.
 WRIST_BODY_NAMES = ["left_wrist", "right_wrist"]
 ELBOW_BODY_NAMES = ["left_elbow", "right_elbow"]
+# Upper arm links, left then right: what the elbow joint turns the elbow links against. The
+# origin of an elbow link is on the axis of the elbow joint.
+UPPER_ARM_BODY_NAMES = ["left_shoulder_2", "right_shoulder_2"]
 TIP_RADIUS = 0.0075  # radius of the rounded end [m]: the tip touches a surface this far from its centre
 # The stick as it collides: a capsule of TIP_RADIUS around the line from the centre of the
 # tip this far back towards the wrist joint [m] (stick_collider and tip_collider of the robot file).
@@ -42,6 +45,20 @@ def tip_velocity(robot: Articulation, body_ids: list[int]) -> torch.Tensor:
 def wrist_body_ids(robot: Articulation) -> tuple[list[int], list[int]]:
     """Indices of the wrist links and of the elbow links, for `wrist_swing`. Look them up once."""
     return robot.find_bodies(WRIST_BODY_NAMES, preserve_order=True)[0], robot.find_bodies(ELBOW_BODY_NAMES, preserve_order=True)[0]
+
+
+def upper_arm_body_ids(robot: Articulation) -> list[int]:
+    """Indices of the upper arm links, for `elbow_swing`. Look them up once."""
+    return robot.find_bodies(UPPER_ARM_BODY_NAMES, preserve_order=True)[0]
+
+
+def elbow_swing(robot: Articulation, tip_ids: list[int], elbow_ids: list[int], upper_ids: list[int]) -> torch.Tensor:
+    """What the elbow joint adds to the tip velocity, (num_envs, 2, 3): as `wrist_swing`, one
+    joint up. The elbow link turning against the upper arm, x (tip - elbow joint)."""
+    data = robot.data
+    arm = data.body_link_pos_w[:, tip_ids] - data.body_link_pos_w[:, elbow_ids]
+    turning = data.body_link_ang_vel_w[:, elbow_ids] - data.body_link_ang_vel_w[:, upper_ids]
+    return torch.cross(turning, arm, dim=-1)
 
 
 def wrist_swing(robot: Articulation, tip_ids: list[int], wrist_ids: list[int], elbow_ids: list[int]) -> tuple[torch.Tensor, torch.Tensor]:
@@ -91,20 +108,23 @@ class StickReader:
     """
 
     def __init__(self, robot: Articulation, scene: InteractiveScene, tip_ids: torch.Tensor, wrist_ids: torch.Tensor,
-                 elbow_ids: torch.Tensor, physics_dt: float):
-        """tip_ids, wrist_ids, elbow_ids: (2,) long, `tip_body_ids` and `wrist_body_ids`."""
+                 elbow_ids: torch.Tensor, physics_dt: float, upper_ids: torch.Tensor | None = None):
+        """tip_ids, wrist_ids, elbow_ids: (2,) long, `tip_body_ids` and `wrist_body_ids`.
+        upper_ids: (2,) long, `upper_arm_body_ids`, for `elbow_swing`; None: the elbow links again
+        (the elbow then adds nothing)."""
         self.robot, self.physics_dt = robot, physics_dt
         self.views = [scene[name].contact_physx_view for name in _SENSOR_NAMES]
         device, num_envs = tip_ids.device, scene.num_envs
-        self.links = torch.cat([tip_ids, wrist_ids, elbow_ids])  # rows of the tensors below: tips, wrists, elbows
+        upper_ids = elbow_ids if upper_ids is None else upper_ids
+        self.links = torch.cat([tip_ids, wrist_ids, elbow_ids, upper_ids])  # rows below: tips, wrists, elbows, upper arms
         self.tip_ids = tip_ids
         self.zone_of_filter = torch.tensor(ZONE_OF_FILTER, device=device)
         self.neg_tip_com = -robot.data.body_com_pos_b[:, tip_ids]  # (N, 2, 3) in the link frame
         self.num_zones = len(ZONES)
         # What `read` fills.
         self.forces = torch.zeros(num_envs, len(self.views), len(ZONE_OF_FILTER), 3, device=device)  # per sensor collider
-        self.link_pos = torch.zeros(num_envs, 6, 3, device=device)
-        self.com_vel = torch.zeros(num_envs, 6, 6, device=device)  # of the centres of mass: linear, angular
+        self.link_pos = torch.zeros(num_envs, 8, 3, device=device)
+        self.com_vel = torch.zeros(num_envs, 8, 6, device=device)  # of the centres of mass: linear, angular
         self.tip_quat = torch.zeros(num_envs, 2, 4, device=device)
 
     def read(self):
@@ -146,6 +166,11 @@ class StickReader:
         t = ((b * s + f) / e).clamp(0.0, 1.0)
         s = ((b * t - c) / a).clamp(0.0, 1.0)
         return (r + d1 * s[:, None] - d2 * t[:, None]).norm(dim=-1) - 2.0 * TIP_RADIUS
+
+    def elbow_swing(self) -> torch.Tensor:
+        """As `elbow_swing`."""
+        arm = self.link_pos[:, :2] - self.link_pos[:, 4:6]
+        return torch.cross(self.com_vel[:, 4:6, 3:] - self.com_vel[:, 6:8, 3:], arm, dim=-1)
 
     def wrist_swing(self) -> tuple[torch.Tensor, torch.Tensor]:
         """As `wrist_swing`."""
