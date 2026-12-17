@@ -3,16 +3,18 @@
 Nothing here depends on the robot or its joint names: `joint_names_expr` is left
 unset and `robot_cfg.py` assigns motors to joints.
 
-All motors are implicit actuators (PD control solved inside PhysX). The effort limit
-is the peak torque. Continuous torque limits, thermal behaviour, torque-speed curves
-and communication delay are not modelled.
+The waist motor is an implicit actuator (PD control solved inside PhysX). The arm and
+wrist motors are explicit DC motor models: Isaac Lab computes the PD torque and cuts it
+at a linear torque-speed curve, the peak torque at zero speed falling to zero at the
+speed limit. The curve uses datasheet values only. Continuous torque limits, thermal
+behaviour and communication delay are not modelled.
 
 Units: stiffness N m/rad, damping N m s/rad, effort N m, velocity rad/s, armature kg m^2.
 """
 
 import math
 
-from isaaclab.actuators import ImplicitActuatorCfg
+from isaaclab.actuators import DCMotorCfg, ImplicitActuatorCfg
 
 # CubeMars AK10-9 V2.0 KV60, 48 V supply.
 # https://www.cubemars.com/product/ak10-9-v2-0-kv60-robotic-actuator.html
@@ -37,13 +39,18 @@ AK10_9 = ImplicitActuatorCfg(
 #   peak torque 24.8 N m, rated torque 8.3 N m,
 #   rated speed 310 rpm, no-load speed 480 rpm, reduction ratio 10:1,
 #   rated current 7.2 A, peak current 23.2 A, rotor inertia 753.4788 g cm^2
-AK70_10 = ImplicitActuatorCfg(
+AK70_10 = DCMotorCfg(
     # drum_robot_RL2 values, kept: with the inertia the shoulders and elbows turn they give
     # 6.5-11 Hz at a damping ratio of 1.0-1.7.
     stiffness=80.0,
     damping=4.0,
-    effort_limit_sim=24.8,  # peak torque
-    velocity_limit_sim=50.2655,  # no-load speed, 480 rpm; no maximum joint speed is published
+    effort_limit=24.8,  # peak torque
+    effort_limit_sim=24.8,
+    # Torque-speed curve: peak torque at zero speed, zero torque at the no-load speed.
+    # It gives 8.8 N m at the rated 310 rpm (datasheet: 8.3 N m rated).
+    saturation_effort=24.8,
+    velocity_limit=50.2655,  # no-load speed, 480 rpm; no maximum joint speed is published
+    velocity_limit_sim=50.2655,
     # Rotor inertia reflected to the output shaft, under the same assumption as above.
     armature=753.4788e-7 * 10**2,
 )
@@ -58,14 +65,20 @@ AK70_10 = ImplicitActuatorCfg(
 # converts its kp and kd, so that the same gains in N m/rad can be set on the real robot.
 # drum_robot_RL2 used 1.4 and 0.14 (controller kp 40 and kd 4, x gear ratio 35 / 1000).
 MAXON_GEAR_RATIO = 4554 / 130
-MAXON_GPX22HP = ImplicitActuatorCfg(
+MAXON_GPX22HP = DCMotorCfg(
     # 10 Hz at a damping ratio of 1 for the 2.7e-3 kg m^2 the wrist turns (link + armature).
     # Settles in 0.09 s and sags 0.5 degrees under the stick's weight; RL2's values took
     # 0.32 s and sagged 3.8 degrees. Steps above 0.28 rad reach the torque limit.
     stiffness=10.6,
     damping=0.34,
-    effort_limit_sim=3.0,  # maximum output torque of the gearhead
-    # Maximum input speed of the gearhead at the output shaft: 29.9 rad/s.
+    effort_limit=3.0,  # maximum output torque of the gearhead
+    effort_limit_sim=3.0,
+    # Torque-speed curve: 3.0 N m at zero speed, zero torque at the maximum input speed of
+    # the gearhead at the output shaft (29.9 rad/s).
+    # TODO: check the motor's no-load speed in the datasheet; if it is below 10000 rpm,
+    # the curve has to end there instead.
+    saturation_effort=3.0,
+    velocity_limit=10000 * 2 * math.pi / 60 / MAXON_GEAR_RATIO,
     velocity_limit_sim=10000 * 2 * math.pi / 60 / MAXON_GEAR_RATIO,
     # Motor, gearhead and encoder inertia reflected to the output shaft: 1.25e-3 kg m^2.
     # Assumes all three are given at the motor shaft. 1 g cm^2 = 1e-7 kg m^2.

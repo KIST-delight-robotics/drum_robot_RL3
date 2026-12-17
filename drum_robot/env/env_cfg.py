@@ -43,10 +43,14 @@ class DrumEnvCfg:
     ]
 
     # Joint target = start pose (robot_cfg.py) + action_scale * action, then kept within
-    # effort limit / stiffness of the measured angle (so that the position error alone never
-    # asks for more than the motor's torque limit; from drum_robot_RL2), then within the
+    # target_lead_scale * effort limit / stiffness of the measured angle, then within the
     # joint limits. The action itself is not clipped: the joint limits set the range.
     action_scale: float = 1.0  # [rad] per unit of action, every joint
+    # Per motor group of robot_cfg.py, 1 for a group not listed. At 1 the position error
+    # alone asks for no more than the peak torque (drum_robot_RL2), but once the joint moves
+    # the damping takes that torque back: the joint stops speeding up at effort / damping.
+    # At 3 the arm and wrist are held back by their torque-speed curves instead.
+    target_lead_scale: dict[str, float] = {"arm": 3.0, "wrist": 3.0}
 
     # True: the waist is not the policy's. It turns to the angle of the reward's waist mode
     # (Reward.waist.goal), at no more than waist_follow_rate. The action keeps its size; its

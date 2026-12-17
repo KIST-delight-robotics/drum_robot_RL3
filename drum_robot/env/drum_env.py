@@ -83,11 +83,16 @@ class DrumEnv:
         # Start pose of all joints; target lead and limits of the controlled ones.
         self.default_joint_pos = self.robot.data.default_joint_pos.clone()
         self.action_scale = cfg.action_scale  # [rad]
-        # Largest distance of a target from the measured angle: effort limit / stiffness of the motor.
+        # Largest distance of a target from the measured angle:
+        # target_lead_scale of the motor group * effort limit / stiffness.
+        unknown = set(cfg.target_lead_scale) - set(self.robot.actuators)
+        if unknown:
+            raise ValueError(f"target_lead_scale: no motor group {sorted(unknown)} in {sorted(self.robot.actuators)}")
         lead = torch.zeros(self.robot.num_joints, device=self.device)
-        for actuator in self.robot.actuators.values():
+        for group, actuator in self.robot.actuators.items():
             if set(actuator.joint_names) & set(self.joint_names):
-                lead[actuator.joint_indices] = actuator.cfg.effort_limit_sim / actuator.cfg.stiffness
+                scale = cfg.target_lead_scale.get(group, 1.0)
+                lead[actuator.joint_indices] = scale * actuator.cfg.effort_limit_sim / actuator.cfg.stiffness
         self.max_lead = lead[self.joint_ids]  # (A,) [rad]
         # The observation keeps scaling the joint angles by the ranges of the USD file, so that
         # a policy trained before the narrower limits reads the same; the targets and the

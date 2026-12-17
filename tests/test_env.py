@@ -54,8 +54,17 @@ def test_sizes(env):
 
 def test_target_lead_from_the_motors(env):
     for i, name in enumerate(env.joint_names):
-        actuator = next(a for a in env.robot.actuators.values() if name in a.joint_names)
-        assert env.max_lead[i].item() == pytest.approx(actuator.cfg.effort_limit_sim / actuator.cfg.stiffness)
+        group, actuator = next((g, a) for g, a in env.robot.actuators.items() if name in a.joint_names)
+        scale = env.cfg.target_lead_scale.get(group, 1.0)
+        assert env.max_lead[i].item() == pytest.approx(scale * actuator.cfg.effort_limit_sim / actuator.cfg.stiffness)
+
+
+def test_arm_and_wrist_follow_a_torque_speed_curve(env):
+    from isaaclab.actuators import DCMotor, ImplicitActuator
+    assert isinstance(env.robot.actuators["arm"], DCMotor)
+    assert isinstance(env.robot.actuators["wrist"], DCMotor)
+    assert isinstance(env.robot.actuators["waist"], ImplicitActuator)
+    assert env.cfg.target_lead_scale == {"arm": 3.0, "wrist": 3.0}
 
 
 def test_wrists_do_not_bend_the_stick_down(env):
