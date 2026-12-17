@@ -1,13 +1,13 @@
-"""How each stroke was made, over the last SWING_WINDOW_S before its hit: for the evaluation
-only, no reward. Per correct hit of a hand, from the policy steps in which that target was the
-hand's next one and at most SWING_WINDOW_S away:
+"""각 스트로크가 히트 전 마지막 SWING_WINDOW_S 동안 어떻게 만들어졌나: 평가 전용,
+보상 없음. 손의 올바른 히트마다, 그 타깃이 손의 다음 타깃이고 SWING_WINDOW_S 이내였던
+정책 스텝들에서:
 
-    peak height of the tip centre above the surface of the drum (as proximity measures it), and how long before the hit
-    peak angle of the stick to the surface (up positive: tip above the wrist joint), and when
-    mean speed of the tip along the drum's normal and along its surface
+    드럼 표면 위 팁 중심의 최고 높이 (표면 법선 방향), 그리고 히트 얼마 전이었는지
+    표면에 대한 스틱의 최대 각도 (위쪽 양수: 팁이 손목 관절보다 위), 그리고 그 시점
+    드럼 법선 방향과 표면 방향의 팁 평균 속도
 
-The share of the hit speed that the wrist made is stroke_rotation_ratio (stroke.py).
-Sampled once per policy step (10 ms).
+히트 속도 중 손목이 만든 몫은 stroke_rotation_ratio (stroke.py).
+정책 스텝마다 한 번 샘플링 (10 ms).
 """
 
 import torch
@@ -16,24 +16,24 @@ from drum_robot.tasks.score.score import Score
 
 TERMS = []
 SWING_WINDOW_S = 0.3
-# Sums over the correct hits that had a window: their number, the peak height [m] and its
-# time before the hit [s], the peak angle [rad] and its time, the mean speeds [m/s].
+# 윈도우가 있었던 올바른 히트에 대한 합: 그 수, 최고 높이 [m]와 그 시점의 히트 전
+# 시간 [s], 최대 각도 [rad]와 그 시간, 평균 속도 [m/s].
 STATS = {"swing_hits": "env", "swing_height": "env", "swing_height_time": "env", "swing_angle": "env",
          "swing_angle_time": "env", "swing_normal_speed": "env", "swing_tangent_speed": "env"}
 _NONE = -1e9
 
 
-class Swing:
+class StrokeShape:
     def __init__(self, num_envs: int, device):
         shape = (num_envs, 2)
-        self.height = torch.full(shape, _NONE, device=device)  # peak so far, per hand
+        self.height = torch.full(shape, _NONE, device=device)  # 지금까지의 최고값, 손별
         self.height_time = torch.zeros(shape, device=device)
         self.angle = torch.full(shape, _NONE, device=device)
         self.angle_time = torch.zeros(shape, device=device)
-        self.normal_speed = torch.zeros(shape, device=device)  # sums over the window
+        self.normal_speed = torch.zeros(shape, device=device)  # 윈도우에 대한 합
         self.tangent_speed = torch.zeros(shape, device=device)
         self.steps = torch.zeros(shape, device=device)
-        self.last_time = torch.full(shape, float("inf"), device=device)  # time to the hand's next hit, last step
+        self.last_time = torch.full(shape, float("inf"), device=device)  # 직전 스텝에서 손의 다음 히트까지 시간
 
     def _clear(self, mask: torch.Tensor):
         for value, empty in ((self.height, _NONE), (self.angle, _NONE), (self.height_time, 0.0), (self.angle_time, 0.0),
@@ -48,10 +48,10 @@ class Swing:
 
     def compute(self, score: Score, hit: torch.Tensor, tip_pos: torch.Tensor, tip_vel: torch.Tensor, wrist_pos: torch.Tensor,
                 drum_pos: torch.Tensor, drum_normal: torch.Tensor, stats: dict):
-        """hit: (N, S, 2) correct hits of this policy step per target, `hits.compute`. tip_pos,
-        tip_vel, wrist_pos: (N, 2, 3) now. drum_pos: (N, M, 3), drum_normal: (M, 3)."""
-        # A correct hit of a hand: what its window held. The window then starts over for the
-        # hand's next target; also when the target changed without a hit (missed, or answered by none).
+        """hit: (N, S, 2) 이번 정책 스텝의 타깃별 올바른 히트, `hits.compute`. tip_pos,
+        tip_vel, wrist_pos: (N, 2, 3) 현재. drum_pos: (N, M, 3), drum_normal: (M, 3)."""
+        # 손의 올바른 히트: 그 윈도우에 담긴 것. 그 뒤 윈도우는 손의 다음 타깃을 위해 새로
+        # 시작한다; 히트 없이 타깃이 바뀐 때도 (놓쳤거나, 아무도 응답하지 않음) 마찬가지.
         struck = hit.any(dim=1) & (self.steps > 0)  # (N, 2)
         stats["swing_hits"] = struck.sum(dim=1).float()
         for name, value in (("swing_height", self.height), ("swing_height_time", self.height_time), ("swing_angle", self.angle),

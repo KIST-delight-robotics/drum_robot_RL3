@@ -1,228 +1,140 @@
-"""Settings of the reward. A plain dataclass, so that the reward and its tests do not need
-the simulator. First settings for the first training, not tuned ones."""
+"""보상 설정. 보상과 그 테스트가 시뮬레이터 없이 돌도록 평범한 dataclass로 둔다.
+첫 학습을 위한 첫 설정이며, 튜닝된 값이 아니다."""
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, field, is_dataclass
+
+from drum_robot.rewards.shaping.phase import PhaseCfg
 
 
 @dataclass
 class RewardCfg:
-    # What an intensity of the score means: the speed of the tip towards the surface just
-    # before the hit, min_speed at intensity 0 and max_speed at 1, linear between [m/s].
-    # min_speed is the lowest speed that counts as a hit (HitMatcherCfg.min_hit_speed).
-    # max_speed is a chosen goal that assumes a stroke of the whole arm, NOT a measured
-    # limit: the wrist alone reached 2.5 to 2.65 m/s (scripts/checks/measure_hits.py). A target
-    # above what the robot can do makes the policy hit as fast as it can.
+    # 악보의 세기(intensity)가 뜻하는 것: 타격 직전 팁이 표면을 향하는 속도. 세기 0에서
+    # min_speed, 1에서 max_speed, 그 사이는 선형 [m/s].
+    # min_speed는 타격으로 인정되는 가장 낮은 속도다 (HitMatcherCfg.min_hit_speed).
+    # max_speed는 정한 목표이며, 측정한 한계가 아니다. 지금 제어(DC 모터 모델)에서 왼손 스네어를
+    # 고정 목표각으로 내려칠 때, 팔꿈치 + 손목은 높이 19 ~ 50 cm에서 7.3 ~ 8.5 m/s, 어깨까지
+    # 쓰면 10 cm에서 7.9 m/s였다 (docs/measurements/2026-12-17_control_dc_lead). 5 m/s는 그
+    # 안이다.
     min_speed: float = 0.5
     max_speed: float = 5.0
 
-    # A correct hit earns  hit + timing * Qt + speed * Qv,  2.0 at most:
+    # 올바른 타격은  hit + timing * Qt + speed * Qv,  최대 2.0을 얻는다:
     #   Qt = exp(-0.5 * (timing error / timing_sigma_s)^2)
-    #   Qv = 1 / (1 + (speed error / speed_scale)^2)   long tails: a hit far from the
-    #        target speed still gains from getting closer
+    #   Qv = 1 / (1 + (speed error / speed_scale)^2)   꼬리가 길다: 목표 속도에서 먼 타격도
+    #        가까워지면 여전히 이득을 본다
     hit: float = 1.0
     timing: float = 0.5
     timing_sigma_s: float = 0.02
     speed: float = 0.5
     speed_scale: float = 0.5  # [m/s]
 
-    # Per event. A stick left to bounce hits again, which is a wrong hit: a policy that has
-    # not learned to lift it gets one or two per correct hit. First -0.25 and -1.0; made
-    # stronger on 2026-12-11, before any training with the hands in the score, against
-    # hitting again and again and against not hitting at all. With two bounces a correct
-    # hit of 1.0 to 2.0 now loses 1.0: watch wrong_hits against correct_hits.
+    # 이벤트당. 튀도록 놔둔 스틱은 다시 치고, 이는 잘못된 타격이다: 스틱을 들어 올리는 법을
+    # 배우지 못한 정책은 올바른 타격 하나당 한두 개를 얻는다. 거듭 치는 것과 아예 치지 않는
+    # 것을 막는 값이다. 두 번 튀면 1.0~2.0의 올바른 타격이 1.0을 잃는다: wrong_hits를
+    # correct_hits와 비교해 지켜볼 것.
     wrong: float = -0.50
     missed: float = -2.0
 
-    # For each hand, over the drum of its next open hit, per second:
-    #   0.5 * proximity * (wr * Qs + ws * Qc)    both hands: `proximity` per second
-    # By the time t to the hit (smoothstep S between the times given):
-    #   more than ready_time_full       ready, all of it
-    #   ready_time_full .. ready_time_free   ready fades out
-    #   ready_time_free .. strike_time_start nothing: room for the backswing
-    #   strike_time_start .. strike_time_full  over the centre, fading in
-    #   strike_time_full .. strike_time_end    over the centre, all of it
-    #   strike_time_end .. strike_time_free    fading out; nothing after
-    # The gap is there because a stick cocked up by the wrist pulls its tip back towards the
-    # robot (5 cm at 40 deg, 18 cm at 70 deg, for a stroke ending 19 deg down), out of the
-    # centre zone: with the centre asked for from 200 ms on, only a stroke of the arm with a
-    # flat stick was free (2026-12-15). At 50 ms the trained policy's stick already pointed down.
-    # Ready (Qs, wr):
-    # Ready is anywhere in a cylinder over the playing surface, along its normal: from
-    # ready_height_min to ready_height_max above it, within ready_radius_ratio of the
-    # playing radius from its axis. No pose is asked for; inside, Qs = 1 everywhere.
-    #   Qs = 1 / (1 + (eh / ready_sigma_height)^2 + (er / ready_sigma_radius)^2)
-    #        eh, er: how far the tip is outside the cylinder in height and in radius.
-    #        Long tails: at the start pose, 0.4 m above the cylinder, Qs is still 0.03 and
-    #        grows on the way (a Gaussian would give 4e-7 there).
-    #   wr = S((t - ready_time_free) / (ready_time_full - ready_time_free))
-    #        Staying long before a hit is paid in full, so that a hand can go to its next
-    #        drum while the other plays.
-    # Before the strike (Qc, ws): over the centre, at any height.
-    #   Qc = 1 / (1 + (ec / strike_sigma_radius)^2)
-    #        ec: how far the tip is outside strike_radius_ratio of the playing radius.
-    #   ws = S((strike_time_start - t) / (strike_time_start - strike_time_full))
-    #        * S((t - strike_time_free) / (strike_time_end - strike_time_free))
-    #        nothing from strike_time_free before the hit on: the hit itself is paid by `hit`.
-    # No height, no angle of the stick and no path is asked for on the way down: the trained
-    # policy came in from the side (0.97 of the radius out 0.1 s before the hit, as fast
-    # along the surface as towards it at the hit, 2026-12-15); this draws it over the centre.
-    # 2.0 per second: the training with 0.5 never hit, the one with 2.0 did (2026-12-10).
-    proximity: float = 2.0
-    ready_height_min: float = 0.05  # [m]
-    ready_height_max: float = 0.20  # [m]
-    ready_radius_ratio: float = 0.75
-    ready_sigma_height: float = 0.08  # [m]
-    ready_sigma_radius: float = 0.10  # [m]
-    ready_time_full: float = 0.20  # [s]
-    ready_time_free: float = 0.12  # [s]
-    strike_radius_ratio: float = 0.30
-    strike_sigma_radius: float = 0.03  # [m]
-    strike_time_start: float = 0.06  # [s]
-    strike_time_full: float = 0.04  # [s]
-    strike_time_end: float = 0.03  # [s]
-    strike_time_free: float = 0.01  # [s]
-    # A cymbal is struck at its edge, from the side (the wrists may not bend the stick down,
-    # robot_cfg.JOINT_LIMITS_DEG: from above the hi-hat, the ride and the left crash are out of
-    # reach). Its point is the near edge, towards the robot (Reward's cymbal_side); ready is
-    # within cymbal_ready_radius of a point cymbal_ready_out further out, before the strike
-    # within cymbal_strike_radius of the edge, with the sigmas of the pads. ESTIMATES.
-    cymbal_ready_out: float = 0.10  # [m]
-    cymbal_ready_radius: float = 0.08  # [m]
-    cymbal_strike_radius: float = 0.03  # [m]
+    # Weights of the phases of r_phase (rewards/shaping/phase/phase.py), both hands together.
+    # Where and when each asks is in `phase` (PhaseCfg), changed in the code only.
+    r_idle: float = 1.0      # per second, over the snare with nothing to play soon
+    r_approach: float = 2.0  # per metre the tip comes closer to the sphere over its next drum
+    r_strike: float = 2.0    # per second, heading for the valid contact region of the next hit
+    # Per hit on a pad, not halved per hand; together at most 0.3 a hit.
+    r_backswing: float = 0.15   # for the highest point reaching the intensity's height range, as progress
+    r_downstroke: float = 0.15  # per correct hit on a pad, for keeping the speed built on the way down
+    phase: PhaseCfg = field(default_factory=PhaseCfg)
 
-    # For each hand with nothing in its window, over its half of the snare, per second:
-    #   0.5 * idle_pose * Q        both hands: `idle_pose` per second
-    # The window is empty before the score shows its hits (ScoreCfg.reveal_s) and once the
-    # hand has nothing left to play; the waist is then asked for mode 0 too. Between the
-    # hits of a score a hand does not go back to the snare, however long the wait.
-    # The zone of each hand: a cylinder along the head's normal, idle_height_min to
-    # idle_height_max above the head, of idle_radius_ratio of the head radius, its axis
-    # idle_offset_ratio of the head radius to that hand's side of the line from the waist
-    # to the centre (rewards/idle.py). The zones are 0.2 of the radius (3 cm) apart at
-    # their nearest, 1.5 cm between the sticks: with each tip on its own side they do not cross. Long tails as in
-    # proximity: Q = 1 / (1 + (eh / idle_sigma_height)^2 + (er / idle_sigma_radius)^2).
-    # Half of proximity: waiting comes after playing. Every hand reaches the middle of its
-    # zone at every waist mode, at 8, 14 and 20 cm (least margin to a joint limit 0.05 of
-    # its range, mode 2; 2026-12-15).
-    idle_pose: float = 1.0
-    idle_offset_ratio: float = 0.4
-    idle_radius_ratio: float = 0.3
-    idle_height_min: float = 0.08  # [m]
-    idle_height_max: float = 0.20  # [m]
-    idle_sigma_height: float = 0.08  # [m]
-    idle_sigma_radius: float = 0.05  # [m]
-    # While the left hand's next hit is on the mid or the floor tom (idle.OUTER_DRUMS), the
-    # right hand waits over the floor tom instead (idle.outer_centre), out of the left arm's
-    # way: the zone of the snare's, its centre idle_outer_offset_ratio of the floor tom's
-    # radius from its centre, on the far side from the snare (0.4: 1.5 to 10.7 cm from its
-    # centre; with the left hand on the floor tom both sticks are then over it, the right
-    # 8 to 20 cm up: to be watched in play, 0.8 moves it over the far rim). The left hand
-    # always waits over the snare: when the right one plays the hi-hat it crosses over it.
-    # User, 2026-12-16; reach checked that day.
-    idle_outer_offset_ratio: float = 0.4
-
-    # Per second that a stick rests on the drums (its tip or body on them for longer than
-    # REST_TIME of the hit detector), each stick counted by itself.
+    # 스틱이 드럼 위에 얹혀 있는 초당 (팁이나 몸체가 타격 감지기의 REST_TIME보다 오래
+    # 닿아 있음), 스틱마다 따로 센다.
     resting: float = -1.0
-    # Times the squared change of the action from the last policy step, summed over the joints.
-    action_rate: float = -0.01
-    # Per joule of mechanical work of the joints of the action, |torque * joint velocity|
-    # added up over the physics steps (state/joint_work.py: an estimate of the torque, and
-    # the work of moving, not the power the motors draw). The trained policy spent 64 W,
-    # 35 J per hit, 77 % of it with no hit within 0.3 s (2026-12-15): -0.32 per second at
-    # this weight, 9 % of what its hits earn. The stroke itself costs about 0.03, a hit pays 2.
-    energy: float = -0.005
+    # 직전 정책 스텝 대비 행동 변화의 제곱에 곱하며, 관절마다 (posture.py):
+    #   action_rate + (action_rate_waiting - action_rate) * w_idle
+    # w_idle은 그 팔 손의 idle 가중치 (phase.py): 쉬는 손은 가만히, approach부터는 약하게.
+    # 허리는 덜 쉬는 팔을 따른다. -0.01은 추정.
+    action_rate: float = -0.002
+    action_rate_waiting: float = -0.01
+    # 행동 관절의 기계적 일 1 J당, |torque * joint velocity|를 물리 스텝에 걸쳐 합한 것
+    # (state/joint_work.py: 토크는 추정치이고, 움직임의 일이지 모터가 끌어 쓰는 전력이 아니다).
+    # 학습된 정책은 약 64 W, 타격당 35 J를 썼고, 대부분이 0.3 s 안에 타격이 없을 때였다.
+    # 기다리는 팔이 칠 때만큼(약 66 W) 써서 이 값으로 했다. 스트로크 하나는 약 0.03이 들고,
+    # 타격 하나는 2를 준다.
+    energy: float = -0.015
 
-    # For the two sticks close to each other, per second:
+    # 두 스틱이 서로 가까울 때, 초당:
     #   stick_collision * clip((stick_distance - gap) / stick_distance, 0, 1)^2
-    # gap: between the surfaces of the sticks, capsules of 7.5 mm radius (stick_state.py),
-    # at every physics step. Nothing beyond stick_distance, the whole when they touch.
-    # 1 cm: to keep them from striking each other, not to keep the hands apart; they do
-    # collide in the simulation.
-    stick_collision: float = -5.0
-    stick_distance: float = 0.01  # [m]
-    # Per bad contact that begins: the body of a stick on a pad's rim or shell or a cymbal's
-    # bow (hit_detector.BODY_BAD_ZONES; not on a cymbal's edge or the ride's bell, struck with
-    # the shoulder of the stick), or its tip on a zone that is not played (a pad's rim, shell).
-    # Not a hit, so never a wrong hit as well; as much as one. Before 2026-12-15 every body
-    # contact counted: 80 % of those of the trained policy were on the edges of the cymbals.
+    # gap: 스틱 표면 사이 거리, 스틱은 반지름 7.5 mm의 캡슐 (stick_state.py),
+    # 매 물리 스텝마다. stick_distance 너머에서는 0, 닿으면 전부.
+    # 스틱끼리 치지 않게 하려는 것이지 손을 떨어뜨려 두려는 것이 아니다; 시뮬레이션에서 실제로
+    # 충돌한다. 왼손이 스네어를 치는 동안 오른손이 하이햇으로 넘어가는 곳에서 스틱이 만나기
+    # 쉽다.
+    stick_collision: float = -30.0
+    stick_distance: float = 0.03  # [m]
+    # 시작되는 나쁜 접촉마다: 스틱 몸체가 패드의 림이나 셸, 또는 심벌의 보우에 닿는 것
+    # (hit_detector.BODY_BAD_ZONES; 스틱의 숄더로 치는 심벌의 에지나 라이드의 벨은 제외), 또는
+    # 팁이 연주하지 않는 영역(패드의 림, 셸)에 닿는 것. 타격이 아니므로 잘못된 타격으로 함께
+    # 세지 않는다; 그 하나만큼. 심벌 가장자리를 몸체로 치는 것은 정상 타격이라 세지 않는다.
     bad_contact: float = -0.50
 
-    # Not a reward: a correct hit this close to its target is a full success.
+    # 보상이 아님: 목표에 이만큼 가까운 올바른 타격은 완전한 성공이다.
     success_timing_s: float = 0.02
     success_speed: float = 0.3  # [m/s]
 
-    # For the waist joint not at the angle of its mode, per second:
+    # 허리 관절이 모드의 각도에 있지 않을 때, 초당:
     #   waist * min(1, max(0, |angle - angle of the mode| - waist_angle_allow) / waist_angle_scale)^2
-    # Three modes with a fixed angle each (waist.py: waist_modes), to give the arms room:
-    # 0 towards the snare, 1 and 2 turned to the right. A hand's next open hit asks for the
-    # mode of its drum; the earlier of the two hands' hits decides, the larger mode if they
-    # are at the same time, mode 0 with nothing left to play. Nothing within
-    # waist_angle_allow, the whole from waist_angle_allow + waist_angle_scale on.
-    # -2.0, 3 deg, 15 deg since 2026-12-15 (before: -0.30, 15 deg, 45 deg towards the drums,
-    # which the policy did not follow); modes 1 and 2 are 9 deg apart.
+    # 각각 고정 각도를 가진 세 모드 (waist.py: waist_modes), 팔에 공간을 주기 위함:
+    # 0은 스네어 쪽, 1과 2는 오른쪽으로 돈 것. 손의 다음 열린 타격은 그 드럼의 모드를
+    # 요구한다; 두 손의 타격 중 더 이른 것이 정하고, 동시라면 더 큰 모드, 더 칠 것이 없으면
+    # 모드 0. waist_angle_allow 안에서는 0, waist_angle_allow + waist_angle_scale부터는 전부.
+    # 약한 벌점은 정책이 따르지 않았다. 모드 1과 2는 9 deg 떨어져 있다.
     waist: float = -2.0
     waist_angle_allow: float = math.radians(3.0)  # [rad]
     waist_angle_scale: float = math.radians(15.0)  # [rad]
-    # For turning the waist, per second: waist_motion * (speed of the waist joint [rad/s])^2,
-    # at any time, also while it turns to another mode. `waist` asks for the angle, this for
-    # a quiet waist.
+    # 허리를 돌리는 것에 대해, 초당: waist_motion * (speed of the waist joint [rad/s])^2,
+    # 언제나, 다른 모드로 돌아가는 동안에도. `waist`는 각도를, 이것은 조용한 허리를
+    # 요구한다.
     waist_motion: float = -0.2
 
-    # For a correct hit that the wrist and the elbow took part in, on top of `hit`:
+    # 손목과 팔꿈치가 참여한 올바른 타격에 대해, `hit`에 더해:
     #   stroke_quality * (Qwrist + Qelbow) / 2 * Qv
-    #   The speed of the tip towards the surface before the hit is v = v_wrist + v_elbow + v_rest:
-    #   what the wrist joint turning adds, what the elbow joint turning adds (each its joint
-    #   velocity x the lever to the tip, stick_state), and what the shoulders and the waist do.
+    #   타격 전 팁이 표면을 향하는 속도는 v = v_wrist + v_elbow + v_rest:
+    #   손목 관절의 회전이 더하는 것, 팔꿈치 관절의 회전이 더하는 것 (각각 관절 속도
+    #   x 팁까지의 지렛대, stick_state), 그리고 어깨와 허리가 하는 것.
     #   share_j = max(0, v_j) / (|v_wrist| + |v_elbow| + |v_rest|)
     #   Qwrist  = min(1, share_wrist / stroke_wrist_share)
     #   Qelbow  = min(1, share_elbow / stroke_elbow_share)
-    #   Qv      as in `hit`: the speed is the one asked for
-    # Full when the wrist and the elbow each make at least their share; how the rest is shared
-    # is the policy's. A stick pushed down by the shoulders gets nothing; one swung from the
-    # elbow with the wrist held, half. The angle of the stick is recorded and not rewarded.
-    # 2026-12-16: the wrists may no longer bend the stick down (robot_cfg.JOINT_LIMITS_DEG);
-    # after it the policy's wrist made 0.33 of the speed (0.62 before) and wrist + elbow
-    # replaced the wrist alone at 0.5 (since 2026-12-15). 0.3 and 0.3 are choices, not measured.
+    #   Qv      `hit`에서와 같음: 기준은 요구된 속도
+    # 손목과 팔꿈치가 각자 최소한 제 몫을 하면 전부; 나머지를 어떻게 나눌지는 정책의 몫이다.
+    # 어깨로 눌러 내린 스틱은 아무것도 얻지 못하고; 손목을 고정한 채 팔꿈치로 휘두른 스틱은
+    # 절반. 스틱의 각도는 기록만 하고 보상하지 않는다.
+    # 손목은 스틱을 아래로 꺾을 수 없다 (robot_cfg.JOINT_LIMITS_DEG). 손목만 보상하면 정책의
+    # 손목 몫이 약 0.33에 머물러 팔꿈치도 함께 본다. 0.3과 0.3은 정한 값이며, 측정한 것이 아니다.
     stroke_quality: float = 0.50
     stroke_wrist_share: float = 0.3
     stroke_elbow_share: float = 0.3
 
-    # For joints near the end of their range, per second and joint:
+    # 범위 끝 가까이의 관절에 대해, 초당 관절마다:
     #   joint_limit * (max(0, |p| - joint_limit_ratio) / (1 - joint_limit_ratio))^2
-    # p: the joint position, -1 at its lower limit and +1 at its upper one. Nothing within
-    # joint_limit_ratio of the range from its middle, the whole at the limit. The limits
-    # themselves and the range of the action stay as they are.
+    # p: 관절 위치, 하한에서 -1, 상한에서 +1. 범위 중앙에서 joint_limit_ratio 안쪽은 0,
+    # 한계에서 전부. 한계 자체와 행동의 범위는 그대로 둔다.
     joint_limit: float = -0.50
     joint_limit_ratio: float = 0.95
 
     def __post_init__(self):
         for name, value in vars(self).items():
+            if is_dataclass(value):
+                continue  # 스스로 검사한다
             if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
                 raise ValueError(f"RewardCfg.{name} = {value!r}: expected a number")
-        for name in ("cymbal_ready_out", "cymbal_ready_radius", "cymbal_strike_radius"):
-            if not getattr(self, name) >= 0:
-                raise ValueError(f"RewardCfg.{name} has to be at least 0")
-        for name in ("timing_sigma_s", "speed_scale", "ready_sigma_height", "ready_sigma_radius", "ready_radius_ratio",
-                     "strike_radius_ratio", "strike_sigma_radius", "stroke_wrist_share", "stroke_elbow_share", "stick_distance",
-                     "idle_radius_ratio", "idle_sigma_height", "idle_sigma_radius",
+        for name in ("timing_sigma_s", "speed_scale", "stroke_wrist_share", "stroke_elbow_share", "stick_distance",
                      "waist_angle_scale"):
             if getattr(self, name) <= 0:
                 raise ValueError(f"RewardCfg.{name} = {getattr(self, name)!r}: expected a value above 0")
-        for name in ("min_speed", "idle_height_min", "idle_offset_ratio", "idle_outer_offset_ratio", "ready_height_min", "ready_time_free",
-                     "success_timing_s", "success_speed",
+        for name in ("min_speed", "success_timing_s", "success_speed",
                      "waist_angle_allow"):
             if getattr(self, name) < 0:
                 raise ValueError(f"RewardCfg.{name} = {getattr(self, name)!r}: expected a value of at least 0")
-        if self.ready_height_max < self.ready_height_min or self.ready_time_full <= self.ready_time_free:
-            raise ValueError("RewardCfg: ready_height_max has to be at least ready_height_min, ready_time_full above ready_time_free")
-        if self.idle_height_max < self.idle_height_min or self.idle_offset_ratio < self.idle_radius_ratio:
-            raise ValueError("RewardCfg: idle_height_max has to be at least idle_height_min, and idle_offset_ratio at "
-                             "least idle_radius_ratio, so that the idle zones of the two hands do not overlap")
-        if not 0 <= self.strike_time_free < self.strike_time_end <= self.strike_time_full < self.strike_time_start <= self.ready_time_free:
-            raise ValueError("RewardCfg: expected 0 <= strike_time_free < strike_time_end <= strike_time_full "
-                             "< strike_time_start <= ready_time_free")
         if not 0 <= self.joint_limit_ratio < 1:
             raise ValueError("RewardCfg.joint_limit_ratio has to be at least 0 and below 1")
         if self.max_speed <= self.min_speed:

@@ -1,7 +1,7 @@
-"""stick_collision, bad_contact: contacts that are not a stroke (RewardCfg).
+"""stick_collision, bad_contact: 스트로크가 아닌 접촉 (RewardCfg).
 
-    stick_collision  the two sticks within stick_distance of each other
-    bad_contact      a stick's body on a drum, or its tip on a zone that is not played
+    stick_collision  두 스틱이 서로 stick_distance 이내
+    bad_contact      스틱 몸통이 드럼에 닿거나, 팁이 연주하지 않는 영역에 닿음
 """
 
 import torch
@@ -9,16 +9,16 @@ import torch
 from drum_robot.rewards.reward_cfg import RewardCfg
 
 TERMS = ["stick_collision", "bad_contact"]
-# Time the sticks were within stick_distance of each other, and time they touched [s].
-# Bad contacts that began.
+# 스틱이 서로 stick_distance 이내에 있던 시간과 서로 닿아 있던 시간 [s].
+# 시작된 잘못된 접촉 수.
 STATS = {"stick_close_time": "env", "stick_touch_time": "env", "bad_contacts": "env"}
 
 
 def compute(cfg: RewardCfg, stick_near: torch.Tensor, bad_contact: torch.Tensor, physics_dt: float, terms: dict, stats: dict):
-    """stick_near: (N, 3) sums over the physics steps of the policy step: the squared
-    closeness clip((stick_distance - gap) / stick_distance, 0, 1)^2, steps with the gap
-    below stick_distance, steps with the sticks touching (DrumEnv._detect). bad_contact:
-    (D, N, 2) bad contacts of each stick that began at each physics step."""
+    """stick_near: (N, 3) 정책 스텝의 물리 스텝에 대한 합: 근접도의 제곱
+    clip((stick_distance - gap) / stick_distance, 0, 1)^2, 간격이 stick_distance 미만인
+    스텝 수, 스틱이 닿아 있던 스텝 수 (DrumEnv._detect). bad_contact:
+    (D, N, 2) 각 물리 스텝에서 시작된 스틱별 잘못된 접촉."""
     terms["stick_collision"] = cfg.stick_collision * physics_dt * stick_near[:, 0]
     count = bad_contact.sum(dim=(0, 2))
     terms["bad_contact"] = cfg.bad_contact * count

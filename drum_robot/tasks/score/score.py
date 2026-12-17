@@ -229,6 +229,7 @@ class Score:
         self.time_to_hit = torch.zeros(num_envs, window, 2, device=device)  # [s]
         self.target_intensity = torch.zeros(num_envs, window, 2, device=device)
         self.next_drum = torch.full((num_envs, window, 2), -1, dtype=torch.int64, device=device)  # the drums of goal_drum
+        self.next_tick = torch.full((num_envs, window, 2), -1, dtype=torch.int64, device=device)  # their hit ticks: which hit
 
     # -- writing -------------------------------------------------------------------------------
 
@@ -320,7 +321,8 @@ class Score:
         the drum, time_to_hit (N, W, 2) [s] and target_intensity (N, W, 2). All zero where a
         hand has no open hit left; whether an entry is a hit is told by goal_drum, as the
         time to a hit can be 0. `next_drum` (N, W, 2) holds the same drums as indices, -1 =
-        none. Before ScoreCfg.reveal_s ahead of the first hit of a score, every window is
+        none; `next_tick` (N, W, 2) their hit ticks, -1 = none, which tells one hit from the next
+        on the same drum. Before ScoreCfg.reveal_s ahead of the first hit of a score, every window is
         empty. This is the one place where the next hits are chosen: the observation and the
         reward both read these tensors. They are reused: the next call overwrites them.
         """
@@ -333,6 +335,7 @@ class Score:
         drum = self.drum_ids.gather(1, index)
 
         self.next_drum.copy_(torch.where(used, drum, -1))
+        self.next_tick.copy_(torch.where(used, when, -1))
         self.time_to_hit.copy_(torch.where(used, (when - tick[:, None, None]) * self.physics_dt, 0.0))
         self.goal_drum.zero_()
         self.goal_drum.scatter_(3, drum.clamp(min=0)[..., None], used[..., None].float())

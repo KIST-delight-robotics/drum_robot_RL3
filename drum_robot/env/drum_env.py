@@ -146,6 +146,9 @@ class DrumEnv:
         self.events["tip_resting"] = torch.zeros(decimation, self.num_envs, 2, dtype=torch.bool, device=self.device)
         self.events["body_resting"] = torch.zeros_like(self.events["tip_resting"])
         self.events["bad_contact"] = torch.zeros(decimation, self.num_envs, 2, device=self.device)
+        # Tip centre and its velocity after each physics step, world frame (backswing, downstroke).
+        self.events["tip_pos"] = torch.zeros(decimation, self.num_envs, 2, 3, device=self.device)
+        self.events["tip_vel"] = torch.zeros_like(self.events["tip_pos"])
         # Sums over the physics steps of the policy step, of how close the two sticks are
         # (rewards/contact.py): squared closeness, steps within stick_distance, steps touching.
         self.stick_near = torch.zeros(self.num_envs, 3, device=self.device)
@@ -202,8 +205,7 @@ class DrumEnv:
         self.reward = Reward(cfg.reward, self.score, self.matcher, self.detector.drum_pos, self.detector.drum_normal,
                              self.detector.drum_radius, waist_angles, waist_mode, hand_joints,
                              drum_names.index("snare"), self.scene.env_origins + waist_joint,
-                             self.physics_dt, self.policy_dt, waist_reach=waist_reach, cymbal_side=self._cymbal_side(drum_names, drum_pos),
-                             drum_names=drum_names)
+                             self.physics_dt, self.policy_dt, waist_reach=waist_reach, cymbal_side=self._cymbal_side(drum_names, drum_pos))
         self.rew = self.reward.total  # (N,) reward of the last policy step, refreshed by step
         # Sums over the running episode of every environment: the reward and its terms, what
         # the reward counts, and what only the environment sees. `finished` adds up the
@@ -262,7 +264,8 @@ class DrumEnv:
                             self.robot.data.joint_vel[:, self.waist_joint], self.joint_range_pos(),
                             events["tip_resting"] | events["body_resting"], self.actions, self.last_actions,
                             self.joint_work.work, self.joint_work.limited, self.stick_near, events["bad_contact"],
-                            self.sticks.tip_velocity(), self.sticks.link_pos[:, 2:4])
+                            self.sticks.tip_velocity(), self.sticks.link_pos[:, 2:4],
+                            {"tip_pos": events["tip_pos"], "tip_vel": events["tip_vel"], "tip_onset": events["tip_onset"].any(dim=-1)})
         sums = self.episode_sums
         for name, value in self.reward.terms.items():
             sums[name] += value
@@ -316,6 +319,8 @@ class DrumEnv:
         self.matcher.step(hits.physics_step, hits.hit, hits.speed, hits.distance, hits.swing_speed, hits.angle, hits.elbow_speed)
         for name, field in EVENT_FIELDS.items():
             self.events[name][k] = getattr(hits, field)
+        self.events["tip_pos"][k] = sticks.tip_position()
+        self.events["tip_vel"][k] = sticks.tip_velocity()
 
     def reset(self, env_ids: torch.Tensor | None = None):
         """Put the given environments (all if None) back at the start pose, at rest.
@@ -429,16 +434,23 @@ class DrumEnv:
             "stroke_normal_speed": ratio(total["stroke_wrist_speed"] + total["stroke_elbow_speed"] + total["stroke_other_speed"], correct),
             "stroke_angle_deg": math.degrees(ratio(total["stroke_angle"], correct)),
             "resting": ratio(total["resting_time"], 2 * total["steps"] * self.policy_dt),  # share of the time, per stick
-            # Of the policy steps in which the hand was to be ready (its next hit at least
-            # ready_time_full ahead): the share inside the ready cylinder.
-            "ready/left": ratio(total["ready_left"], total["ready_steps_left"]),
-            "ready/right": ratio(total["ready_right"], total["ready_steps_right"]),
-            # Mean of Qs * Qt of the proximity reward over all policy steps, 0 to 1.
-            "proximity/left": ratio(total["proximity_left"], total["steps"]),
-            "proximity/right": ratio(total["proximity_right"], total["steps"]),
-            # Mean distance outside the cylinder in those steps, both hands [m].
-            "ready_height_error": ratio(total["ready_height_error"], total["ready_steps_left"] + total["ready_steps_right"]),
-            "ready_radius_error": ratio(total["ready_radius_error"], total["ready_steps_left"] + total["ready_steps_right"]),
+            # r_phase (rewards/shaping/phase/phase.py). Of the approaches that ended (the hand went
+            # on to its stroke): the share inside the target sphere, and the mean distance to its
+            # centre [m]. Mean of w * Q_strike over all policy steps, 0 to 1. Each phase's part
+            # of r_phase, per episode.
+            "approach/left": ratio(total["approach_arrived_left"], total["approach_ends_left"]),
+            "approach/right": ratio(total["approach_arrived_right"], total["approach_ends_right"]),
+            "approach_centre": ratio(total["approach_centre"], total["approach_ends_left"] + total["approach_ends_right"]),
+            "phase/strike_left": ratio(total["strike_q_left"], total["steps"]),
+            "phase/strike_right": ratio(total["strike_q_right"], total["steps"]),
+            "phase/idle": ratio(total["phase_idle"], episodes),
+            "phase/approach": ratio(total["phase_approach"], episodes),
+            "phase/strike": ratio(total["phase_strike"], episodes),
+            "phase/backswing": ratio(total["phase_backswing"], episodes),
+            "phase/downstroke": ratio(total["phase_downstroke"], episodes),
+            # Mean phase weight per hand and policy step (phase.py weights).
+            **{f"phase_weight/{name}": ratio(total[f"weight_{name}"], 2 * total["steps"])
+               for name in ("idle", "approach", "backswing", "downstroke", "strike")},
             "saturation": ratio(total["saturation"], total["steps"]),  # share of the joint targets that were cut
             "off_center": ratio(total["off_center"], episodes),  # per episode
             "tip_bad_zone": ratio(total["tip_bad_zone"], episodes),
@@ -447,23 +459,23 @@ class DrumEnv:
             # Bad contacts that began, per episode; share of the time the sticks were within
             # RewardCfg.stick_distance of each other, and touched.
             "bad_contacts": ratio(total["bad_contacts"], episodes),
-            # Of the policy steps in which a hand had nothing left to play: the share inside
-            # its idle zone over the snare, and the mean Q of the idle_pose reward.
+            # Over the policy steps weighted by w_idle (phase.py): the share within IdleCfg.radius
+            # of its idle point, and the mean Q_idle.
             "idle/left": ratio(total["idle_inside_left"], total["idle_steps_left"]),
             "idle/right": ratio(total["idle_inside_right"], total["idle_steps_right"]),
             "idle_quality": ratio(total["idle_q_left"] + total["idle_q_right"], total["idle_steps_left"] + total["idle_steps_right"]),
             "stick_close": ratio(total["stick_close_time"], seconds),
             "stick_touch": ratio(total["stick_touch_time"], seconds),
             # How the strokes were made, per correct hit, over the last 0.3 s before it
-            # (rewards/swing.py): peak height of the tip centre above the surface [m] and its time before the
+            # (rewards/stroke_shape.py): peak height of the tip centre above the surface [m] and its time before the
             # hit [s], peak stick angle (up positive) [deg] and its time, mean tip speed along
             # the normal and along the surface [m/s].
-            "swing/height": ratio(total["swing_height"], total["swing_hits"]),
-            "swing/height_time": ratio(total["swing_height_time"], total["swing_hits"]),
-            "swing/angle_deg": math.degrees(ratio(total["swing_angle"], total["swing_hits"])),
-            "swing/angle_time": ratio(total["swing_angle_time"], total["swing_hits"]),
-            "swing/normal_speed": ratio(total["swing_normal_speed"], total["swing_hits"]),
-            "swing/tangent_speed": ratio(total["swing_tangent_speed"], total["swing_hits"]),
+            "stroke_shape/height": ratio(total["swing_height"], total["swing_hits"]),
+            "stroke_shape/height_time": ratio(total["swing_height_time"], total["swing_hits"]),
+            "stroke_shape/angle_deg": math.degrees(ratio(total["swing_angle"], total["swing_hits"])),
+            "stroke_shape/angle_time": ratio(total["swing_angle_time"], total["swing_hits"]),
+            "stroke_shape/normal_speed": ratio(total["swing_normal_speed"], total["swing_hits"]),
+            "stroke_shape/tangent_speed": ratio(total["swing_tangent_speed"], total["swing_hits"]),
             # Mechanical work of the joints (state/joint_work.py): mean power of the robot [W]
             # and work per correct hit [J].
             "power/total": ratio(sum(total["joint_work"]), seconds),
@@ -488,6 +500,33 @@ class DrumEnv:
             out[f"near_limit/{joint}"] = ratio(near, total["steps"])  # share of the policy steps beyond RewardCfg.joint_limit_ratio
         for drum, hit, asked in zip(DRUMS, total["drum_correct"], total["drum_targets"]):
             out[f"recall/{drum}"] = ratio(hit, asked)
+        # Backswing and downstroke (rewards/shaping/phase/backswing.py, downstroke.py), over
+        # correct hits on pads. Backswing: H [m], Q_back(H), share with H in [h_low, h_high], mean
+        # shortfall below h_low and excess above h_high [m], apex time before the hit [s], time
+        # from the start of tracking to the apex [s], progress paid per hit (unweighted), share
+        # that started within the range (nothing left to pay), start height [m]. Downstroke:
+        # v_contact, v_peak [m/s], v_contact / v_peak, Q_down, v_peak time before the hit [s],
+        # time from the apex to the hit [s], shares of the physics steps moving down that sped up
+        # and slowed down.
+        n = total["stroke_hits"]
+        stroke = {"backswing/h": "back_h", "backswing/q": "back_q", "backswing/in_range": "back_in_range",
+                  "backswing/below": "back_below", "backswing/above": "back_above", "backswing/apex_time": "back_apex_time",
+                  "backswing/time": "back_time", "backswing/paid": "back_paid", "backswing/start_in_range": "back_start_in_range",
+                  "backswing/start_h": "back_start_h", "downstroke/contact_speed": "down_contact", "downstroke/peak_speed": "down_peak",
+                  "downstroke/eta": "down_eta", "downstroke/q": "down_q", "downstroke/peak_time": "down_peak_time",
+                  "downstroke/time": "back_apex_time"}
+        out.update({key: ratio(total[f"stroke_{name}"], n) for key, name in stroke.items()})
+        out["downstroke/faster"] = ratio(total["stroke_down_faster"], total["stroke_down_moving"])
+        out["downstroke/slower"] = ratio(total["stroke_down_slower"], total["stroke_down_moving"])
+        out["stroke/hits"] = n
+        edges = (0.0, *self.cfg.reward.phase.metric_bins, 1.0)
+        for i, (lo, hi) in enumerate(zip(edges[:-1], edges[1:])):  # by intensity
+            n = total["stroke_hits_bin"][i]
+            tag = f"stroke_i{lo:.3f}-{hi:.3f}"
+            out[f"{tag}/hits"] = n
+            for key, name in (("h", "back_h"), ("in_range", "back_in_range"), ("back_q", "back_q"), ("eta", "down_eta"),
+                              ("down_q", "down_q")):
+                out[f"{tag}/{key}"] = ratio(total[f"stroke_{name}_bin"][i], n)
         return out
 
     def _cymbal_side(self, drum_names: list[str], drum_pos: torch.Tensor) -> torch.Tensor:

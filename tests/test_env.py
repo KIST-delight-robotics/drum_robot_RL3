@@ -360,20 +360,24 @@ def test_reward_and_metrics(env):
         assert env.rew.shape == (NUM_ENVS,) and torch.allclose(env.rew, sum(env.reward.terms.values()))
         total += env.rew
         if step == 0:
-            assert torch.allclose(env.reward.terms["action_rate"], torch.full((NUM_ENVS,), -0.01 * 9 * 0.01, device=env.device))
-            assert (env.reward.terms["proximity"] > 0).all()  # a target is pending from the start
+            # Each joint at -0.002 to -0.01 by its hand's w_idle (the waist by the less idle hand); every action changed by 0.1.
+            w_idle, hands = env.reward.phase.weights["idle"], env.reward.hand_joints.float()
+            idle = w_idle @ hands + w_idle.amin(dim=1, keepdim=True) * (hands.sum(dim=0) == 0)
+            expected = ((-0.002 - 0.008 * idle) * 0.01).sum(dim=1)
+            assert torch.allclose(env.reward.terms["action_rate"], expected) and (expected < -0.002 * 9 * 0.01 + 1e-9).all()
+            assert (env.score.next_drum[:, 0] >= 0).any(dim=-1).all()  # a target is pending from the start
     # The time limit ended every episode at the last step: they are in the metrics now.
     assert (env.episode_step == 0).all() and all((value == 0).all() for value in env.episode_sums.values())
     metrics = env.metrics()
     assert metrics["episodes"] == NUM_ENVS and metrics["reward/total"] == pytest.approx(total.mean().item(), rel=1e-4)
     assert metrics["reward/total"] == pytest.approx(sum(metrics[f"reward/{name}"] for name in env.reward.terms), rel=1e-4)
     assert metrics["shaping_scale"] == 1.0 and metrics["reward/total"] == pytest.approx(metrics["reward/task"] + metrics["reward/shaping"], rel=1e-4)
-    assert metrics["reward/shaping"] == pytest.approx(sum(metrics[f"reward/{name}"] for name in ("proximity", "waist", "stroke_quality")), rel=1e-4)
+    assert metrics["reward/shaping"] == pytest.approx(sum(metrics[f"reward/{name}"] for name in ("r_phase", "waist", "stroke_quality")), rel=1e-4)
     assert metrics["recall"] == 0.0 and math.isnan(metrics["timing_mae_ms"])  # the first target was missed, none hit
     assert 0.0 <= metrics["saturation"] <= 1.0 and metrics["resting"] == 0.0
-    work = -sum(metrics[f"power/{joint}"] for joint in env.joint_names) * EPISODE_STEPS * env.policy_dt * 0.005
+    work = -sum(metrics[f"power/{joint}"] for joint in env.joint_names) * EPISODE_STEPS * env.policy_dt * 0.015
     assert metrics["reward/energy"] == pytest.approx(work, rel=1e-3) and metrics["power/total"] > 1.0
-    assert 0.0 <= metrics["torque_limit"] <= 1.0 and metrics["arm_power/strike"] > 0 and math.isnan(metrics["work_per_hit"])
+    assert 0.0 <= metrics["torque_limit"] <= 1.0 and any(metrics[f"arm_power/{phase}"] > 0 for phase in ("idle", "approach", "stroke")) and math.isnan(metrics["work_per_hit"])
     assert env.metrics()["episodes"] == 0  # cleared
 
 
@@ -394,7 +398,7 @@ def test_joint_work_adds_up_over_the_physics_steps(env):
             assert len(taken) == env.cfg.decimation
             expected = sum((torque * velocity).abs() for torque, velocity, _, _ in taken) * env.physics_dt
             assert torch.allclose(work.work, expected, rtol=1e-5, atol=1e-9) and (work.work.sum(dim=1) > 0).all()  # this step only
-            assert torch.allclose(env.reward.terms["energy"], -0.005 * expected.sum(dim=1), rtol=1e-5)
+            assert torch.allclose(env.reward.terms["energy"], -0.015 * expected.sum(dim=1), rtol=1e-5)
             limit = data.joint_effort_limits[:, ids]
             at_limit = sum((torque.abs() >= 0.999 * limit).float() for torque, _, _, _ in taken)
             assert torch.equal(work.limited, at_limit) and at_limit.max() <= env.cfg.decimation
@@ -454,10 +458,12 @@ def test_idle_zones_lie_on_the_snare(env):
     assert torch.allclose(centres, centres[:1].expand_as(centres), atol=1e-5)  # the same in every environment
     offset = centres[0] - middle[0]
     radius = env.detector.drum_radius[snare].item()
-    assert torch.allclose(offset.norm(dim=-1), torch.full((2,), 0.4 * radius, device=env.device), atol=1e-5)
-    assert offset[0, 0] < 0 < offset[1, 0] and torch.allclose(offset[0], -offset[1]) and offset[:, 2].abs().max() < 1e-6
-    ahead = middle[0, :2]  # from the waist joint, which is above the origin
-    assert (offset[1, :2] * ahead).sum().abs() < 1e-5  # across the line from the waist to the snare
+    ahead = middle[0, :2] / middle[0, :2].norm()  # from the waist joint, which is above the origin
+    right = torch.stack([ahead[1], -ahead[0]])
+    # 0.4 of the radius to each side of the line from the waist to the snare, 0.2 back along it.
+    assert torch.allclose(offset[:, :2] @ right, torch.tensor([-0.4 * radius, 0.4 * radius], device=env.device), atol=1e-5)
+    assert torch.allclose(offset[:, :2] @ ahead, torch.full((2,), -0.2 * radius, device=env.device), atol=1e-5)
+    assert offset[:, 2].abs().max() < 1e-6
     # A score with one hit, for the left hand: the right one has nothing to play and is paid
     # for where its stick is, the left one is not.
     env.reset()
@@ -472,8 +478,9 @@ def test_idle_zones_lie_on_the_snare(env):
     stats = env.reward.stats
     assert (stats["idle_steps_right"] == 1).all() and (stats["idle_steps_left"] == 0).all() and (stats["idle_q_left"] == 0).all()
     tip = env.sticks.tip_position()[:, 1]  # where the right tip is, at the start pose: far above and aside of its zone
-    assert (stats["idle_q_right"] > 0).all() and (stats["idle_q_right"] < 0.5).all() and (tip[:, 2] > middle[0, 2] + 0.2).all()
-    assert torch.allclose(env.reward.terms["idle_pose"], 0.5 * 1.0 * env.policy_dt * stats["idle_q_right"])
+    assert (stats["idle_q_right"] < -0.9).all() and (stats["idle_q_right"] > -1).all() and (tip[:, 2] > middle[0, 2] + 0.2).all()
+    # The left one approaches (0.59 s ahead) and has no progress in its first step: r_phase is the right's idle part.
+    assert torch.allclose(env.reward.terms["r_phase"], 0.5 * 1.0 * env.policy_dt * stats["idle_q_right"])
     env.reset()
 
 
