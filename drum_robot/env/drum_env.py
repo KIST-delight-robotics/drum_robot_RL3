@@ -16,9 +16,11 @@ from pathlib import Path
 
 import torch
 
+from isaaclab.actuators import DCMotorCfg
 from isaaclab.scene import InteractiveScene
 from isaaclab.sim import SimulationContext
 
+from drum_robot.actuators import dc_motor
 from drum_robot.env.env_cfg import DrumEnvCfg
 from drum_robot.instruments.drum_cfg import CYMBALS, DRUMS
 from drum_robot.env.step_graph import StepGraph
@@ -83,16 +85,24 @@ class DrumEnv:
         # Start pose of all joints; target lead and limits of the controlled ones.
         self.default_joint_pos = self.robot.data.default_joint_pos.clone()
         self.action_scale = cfg.action_scale  # [rad]
-        # Largest distance of a target from the measured angle:
-        # target_lead_scale of the motor group * effort limit / stiffness.
-        unknown = set(cfg.target_lead_scale) - set(self.robot.actuators)
-        if unknown:
-            raise ValueError(f"target_lead_scale: no motor group {sorted(unknown)} in {sorted(self.robot.actuators)}")
+        # Largest distance of a target from the measured angle, per motor group (DrumEnvCfg).
+        groups = set(self.robot.actuators)
+        for name, given in (("target_lead_scale", set(cfg.target_lead_scale)), ("target_lead_full_range", set(cfg.target_lead_full_range))):
+            if given - groups:
+                raise ValueError(f"{name}: no motor group {sorted(given - groups)} in {sorted(groups)}")
+        if set(cfg.target_lead_scale) & set(cfg.target_lead_full_range):
+            raise ValueError(f"motor groups in both target_lead_scale and target_lead_full_range: "
+                             f"{sorted(set(cfg.target_lead_scale) & set(cfg.target_lead_full_range))}")
         lead = torch.zeros(self.robot.num_joints, device=self.device)
         for group, actuator in self.robot.actuators.items():
             if set(actuator.joint_names) & set(self.joint_names):
-                scale = cfg.target_lead_scale.get(group, 1.0)
-                lead[actuator.joint_indices] = scale * actuator.cfg.effort_limit_sim / actuator.cfg.stiffness
+                if group in cfg.target_lead_full_range:
+                    if not isinstance(actuator.cfg, DCMotorCfg):
+                        raise ValueError(f"target_lead_full_range: motor group {group} is not a DC motor model")
+                    lead[actuator.joint_indices] = dc_motor.full_range_lead(actuator.cfg)
+                else:
+                    scale = cfg.target_lead_scale.get(group, 1.0)
+                    lead[actuator.joint_indices] = scale * actuator.cfg.effort_limit_sim / actuator.cfg.stiffness
         self.max_lead = lead[self.joint_ids]  # (A,) [rad]
         # The observation keeps scaling the joint angles by the ranges of the USD file, so that
         # a policy trained before the narrower limits reads the same; the targets and the

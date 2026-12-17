@@ -13,6 +13,11 @@ import math
 import pytest
 import torch
 
+from isaaclab.actuators import DCMotor, ImplicitActuator
+from isaaclab.utils.types import ArticulationActions
+
+from drum_robot.actuators import dc_motor
+from drum_robot.actuators.motor_cfg import MAXON_GPX22HP
 from drum_robot.env.drum_env import DrumEnv
 from drum_robot.env.env_cfg import REPEAT_SCORE_CFG, DrumEnvCfg
 from drum_robot.instruments.drum_cfg import DRUMS
@@ -55,16 +60,76 @@ def test_sizes(env):
 def test_target_lead_from_the_motors(env):
     for i, name in enumerate(env.joint_names):
         group, actuator = next((g, a) for g, a in env.robot.actuators.items() if name in a.joint_names)
-        scale = env.cfg.target_lead_scale.get(group, 1.0)
-        assert env.max_lead[i].item() == pytest.approx(scale * actuator.cfg.effort_limit_sim / actuator.cfg.stiffness)
+        if group in env.cfg.target_lead_full_range:
+            expected = dc_motor.full_range_lead(actuator.cfg)
+        else:
+            expected = env.cfg.target_lead_scale.get(group, 1.0) * actuator.cfg.effort_limit_sim / actuator.cfg.stiffness
+        assert env.max_lead[i].item() == pytest.approx(expected, rel=1e-6)
+    assert env.max_lead[env.joint_names.index("left_wrist")].item() == pytest.approx(0.966, abs=0.005)
+    assert env.max_lead[env.joint_names.index("left_elbow")].item() == pytest.approx(3 * 24.8 / 80)
 
 
-def test_arm_and_wrist_follow_a_torque_speed_curve(env):
-    from isaaclab.actuators import DCMotor, ImplicitActuator
-    assert isinstance(env.robot.actuators["arm"], DCMotor)
-    assert isinstance(env.robot.actuators["wrist"], DCMotor)
+def test_full_range_lead_meets_the_wrist_limit_and_stays_above_it():
+    cfg = MAXON_GPX22HP
+    lead = dc_motor.full_range_lead(cfg)
+    speed = torch.linspace(0.0, cfg.velocity_limit_sim, 3001, dtype=torch.float64)
+    margin = cfg.stiffness * lead - cfg.damping * speed - dc_motor.torque_limit(cfg, speed)
+    assert margin.min().item() == pytest.approx(0.0, abs=1e-6)
+
+
+def test_motor_models(env):
+    assert type(env.robot.actuators["arm"]) is DCMotor
+    assert isinstance(env.robot.actuators["wrist"], dc_motor.PowerLimitedDCMotor)
     assert isinstance(env.robot.actuators["waist"], ImplicitActuator)
-    assert env.cfg.target_lead_scale == {"arm": 3.0, "wrist": 3.0}
+    wrist = env.robot.actuators["wrist"].cfg
+    assert (wrist.effort_limit, wrist.effort_limit_sim, wrist.power_limit) == (2.4, 2.4, 40.0)
+    assert env.cfg.target_lead_scale == {"arm": 3.0} and env.cfg.target_lead_full_range == ["wrist"]
+
+
+def wrist_torque(speeds, targets, model=None):
+    """Torque of a wrist motor of its own, one joint per (speed, target), from angle 0."""
+    cfg = MAXON_GPX22HP.replace(joint_names_expr=[".*"])
+    model = model or dc_motor.PowerLimitedDCMotor
+    n = len(speeds)
+    motor = model(cfg, joint_names=[f"j{i}" for i in range(n)], joint_ids=slice(None), num_envs=1, device="cpu",
+                  stiffness=cfg.stiffness, damping=cfg.damping, armature=cfg.armature,
+                  effort_limit=cfg.effort_limit, velocity_limit=cfg.velocity_limit)
+    zeros = torch.zeros(1, n)
+    action = ArticulationActions(joint_positions=torch.tensor([targets], dtype=torch.float32), joint_velocities=zeros.clone(),
+                                 joint_efforts=zeros.clone())
+    motor.compute(action, zeros.clone(), torch.tensor([speeds], dtype=torch.float32))
+    return motor.applied_effort[0]
+
+
+# speed [rad/s], target [rad] (+-5 asks for far more than the motor gives), torque [N m]
+WRIST_CASES = [
+    (0.0, 5.0, 2.4), (0.0, -5.0, -2.4),  # at rest: the intermittent torque, no division by zero
+    (0.0, 0.1, 1.06),  # at rest, a small ask passes
+    (5.0, 5.0, 2.4), (5.0, -5.0, -2.4),  # slow, driving and braking: the torque limit
+    (20.0, 5.0, 2.0), (20.0, -5.0, -2.0),  # 40 W at 20 rad/s, driving and braking
+    (-20.0, -5.0, -2.0), (-20.0, 5.0, 2.0),  # the other way round
+    (27.0, 5.0, 0.816), (27.0, -5.0, -1.481),  # fast: driving on the curve, braking at 40 W
+    (-27.0, -5.0, -0.816), (-27.0, 5.0, 1.481),
+]
+
+
+def test_wrist_torque_at_rest_slow_and_fast_both_ways():
+    speeds, targets, expected = zip(*WRIST_CASES)
+    torque = wrist_torque(list(speeds), list(targets))
+    assert torque.tolist() == pytest.approx(list(expected), abs=2e-3)
+
+
+def test_wrist_power_cut_keeps_the_dc_motor_limits():
+    speeds = torch.linspace(-29.9, 29.9, 239).tolist()
+    for target in (5.0, -5.0, 0.3, -0.3):
+        powered = wrist_torque(speeds, [target] * len(speeds))
+        plain = wrist_torque(speeds, [target] * len(speeds), model=DCMotor)
+        speed = torch.tensor(speeds)
+        assert ((powered * speed).abs() <= 40.0 + 1e-3).all()
+        assert (powered.abs() <= 2.4 + 1e-6).all() and (powered.abs() <= plain.abs() + 1e-6).all()
+        assert torch.equal(torch.sign(powered[powered != 0]), torch.sign(plain[powered != 0]))
+        within = (plain * speed).abs() <= 40.0
+        assert torch.allclose(powered[within], plain[within])
 
 
 def test_wrists_do_not_bend_the_stick_down(env):
@@ -248,17 +313,32 @@ def test_score_end_at_the_time_limit_is_terminated_only(env):
     assert truncated.tolist() == [False, True, True, True]
 
 
-def test_strike_is_matched_with_the_score(env):
+def first_snare_tick(env, action, snare):
+    """Physics step at which the left stick first hits the snare under `action`, from a reset."""
     env.reset()
+    zones = [z for z, (name, _) in enumerate(ZONES) if name == "snare"]
+    for step in range(STRIKE_STEPS):
+        env.step(action)
+        hit = env.events["hit"][:, :, 0][..., zones].any(dim=-1).any(dim=1)  # (D,) any environment
+        if hit.any():
+            return step * env.cfg.decimation + int(hit.nonzero()[0])
+    raise AssertionError("the left stick did not reach the snare")
+
+
+def test_strike_is_matched_with_the_score(env):
     snare = 0  # index of the snare in DRUMS
     ids = env.all_envs
-    # The left stick reaches the snare about 0.2 s after the start (check_env.py): ask for it then.
-    env.score.set(ids, torch.full((NUM_ENVS, 1), 200, device=env.device), torch.tensor([[[snare, -1]]], device=env.device).repeat(NUM_ENVS, 1, 1),
-                  torch.tensor([[[0.5, 0.0]]], device=env.device).repeat(NUM_ENVS, 1, 1))
     action = zero(env)
     for name, angle in SNARE_STRIKE.items():
         i = env.joint_names.index(name)
         action[:, i] = (angle - env.default_joint_pos[0, env.joint_ids[i]]) / env.action_scale
+    # Ask for the snare when the stick gets there (it depends on the motors), from the start again.
+    # A second hit long after keeps the score from ending during the strike.
+    tick = first_snare_tick(env, action, snare)
+    env.reset()
+    env.score.set(ids, torch.tensor([[tick, 5000]], device=env.device).repeat(NUM_ENVS, 1),
+                  torch.tensor([[[snare, -1], [snare, -1]]], device=env.device).repeat(NUM_ENVS, 1, 1),
+                  torch.tensor([[[0.5, 0.0], [0.5, 0.0]]], device=env.device).repeat(NUM_ENVS, 1, 1))
     correct, wrong, missed = 0, 0, 0
     for _ in range(STRIKE_STEPS):
         terminated, _ = env.step(action)
@@ -318,11 +398,10 @@ def test_joint_work_adds_up_over_the_physics_steps(env):
             limit = data.joint_effort_limits[:, ids]
             at_limit = sum((torque.abs() >= 0.999 * limit).float() for torque, _, _, _ in taken)
             assert torch.equal(work.limited, at_limit) and at_limit.max() <= env.cfg.decimation
-            # The torque is the one of the position control for the velocity taken with it.
-            stiffness, damping = data.joint_stiffness[:, ids], data.joint_damping[:, ids]
+            # The torque is the one of the position control for the velocity taken with it, cut at
+            # the effort limit, and for the DC motor models also at their torque-speed curve and power.
             for torque, velocity, position, target in taken:
-                control = (stiffness * (target - position) - damping * velocity).clamp(-limit, limit)
-                assert torch.allclose(torque, control, rtol=1e-4, atol=1e-4)
+                assert torch.allclose(torque, motor_torque(env, target, position, velocity), rtol=1e-4, atol=1e-4)
     finally:
         work.read = read
     env.reset()
@@ -430,6 +509,31 @@ def moving(env, joint, action):
     return swing[:, 0], stick_state.tip_velocity(env.robot, env.tip_ids)[:, 0], direction[:, 0]
 
 
+def motor_torque(env, target, position, velocity):
+    """Torque of the joints of the action by their motor models, (N, A), written out on its own."""
+    ids = env.joint_ids.tolist()
+    torque = torch.zeros_like(target)
+    for actuator in env.robot.actuators.values():
+        cols = [ids.index(j) for j in actuator.joint_indices.tolist() if j in ids] if isinstance(actuator.joint_indices, torch.Tensor) else []
+        if not cols:
+            continue
+        c = actuator.cfg
+        ask = c.stiffness * (target[:, cols] - position[:, cols]) - c.damping * velocity[:, cols]
+        limit = env.robot.data.joint_effort_limits[:, env.joint_ids[cols]]
+        if isinstance(actuator, DCMotor):
+            v = velocity[:, cols]
+            top = (c.saturation_effort * (1 - v / c.velocity_limit)).clamp(max=c.effort_limit)
+            bottom = (c.saturation_effort * (-1 - v / c.velocity_limit)).clamp(min=-c.effort_limit)
+            ask = torch.minimum(torch.maximum(ask, bottom), top)
+            if isinstance(actuator, dc_motor.PowerLimitedDCMotor):
+                cap = c.power_limit / v.abs().clamp(min=1e-6)
+                ask = torch.minimum(torch.maximum(ask, -cap), cap)
+            torque[:, cols] = ask
+        else:
+            torque[:, cols] = ask.clamp(-limit, limit)
+    return torque
+
+
 def test_elbow_swing_is_what_the_elbow_joint_does(env):
     upper = env.upper_arm_ids.tolist()
 
@@ -437,8 +541,9 @@ def test_elbow_swing_is_what_the_elbow_joint_does(env):
         return stick_state.elbow_swing(env.robot, env.tip_ids, env.elbow_ids, upper)[:, 0]
 
     # The elbow alone: nearly all of the tip velocity is its part, and the reader the
-    # environment steps with gives the same.
-    _, tip_vel, _ = moving(env, "left_elbow", 0.8)
+    # environment steps with gives the same. A small step: a large one swings the elbow so
+    # fast that the wrist motor (10 Hz) lets the stick lag behind.
+    _, tip_vel, _ = moving(env, "left_elbow", 0.3)
     elbow = elbow_part()
     print("elbow alone: tip speed", tip_vel.norm(dim=-1)[0].item(), "elbow part", elbow.norm(dim=-1)[0].item())
     assert tip_vel.norm(dim=-1).min() > 0.3 and ((elbow - tip_vel).norm(dim=-1) < 0.15 * tip_vel.norm(dim=-1)).all()
@@ -470,10 +575,11 @@ def test_wrist_swing_is_what_the_wrist_joint_does(env):
     # The other way round, the tip goes the other way.
     back, _, _ = moving(env, "left_wrist", 0.8)
     assert ((swing * back).sum(dim=-1) < 0).all()
-    # The elbow alone, the wrist held by its motor: the tip is fast and the wrist's part is next to nothing.
-    swing, tip_vel, _ = moving(env, "left_elbow", 0.8)
+    # The elbow alone, the wrist held by its motor: the wrist's part is small. The wrist gives
+    # way by about 12 % of the tip speed (the PD of the DC motor model, 10 Hz), whatever the step.
+    swing, tip_vel, _ = moving(env, "left_elbow", 0.3)
     print("elbow alone: tip speed", tip_vel.norm(dim=-1)[0].item(), "wrist part", swing.norm(dim=-1)[0].item())
-    assert tip_vel.norm(dim=-1).min() > 0.3 and (swing.norm(dim=-1) < 0.1 * tip_vel.norm(dim=-1)).all()
+    assert tip_vel.norm(dim=-1).min() > 0.3 and (swing.norm(dim=-1) < 0.15 * tip_vel.norm(dim=-1)).all()
     # Always: the wrist's part and the rest (the wrist link carried by the arm) add up to the tip velocity.
     torch.manual_seed(0)
     env.reset()
@@ -482,8 +588,10 @@ def test_wrist_swing_is_what_the_wrist_joint_does(env):
     swing, direction = stick_state.wrist_swing(env.robot, env.tip_ids, env.wrist_ids, env.elbow_ids)
     arm = data.body_link_pos_w[:, env.tip_ids] - data.body_link_pos_w[:, env.wrist_ids]
     carried = data.body_link_lin_vel_w[:, env.wrist_ids] + torch.linalg.cross(data.body_link_ang_vel_w[:, env.elbow_ids], arm)
-    # To 0.01 m/s at tip speeds of 3 m/s: the simulator's link velocities agree to 0.005 m/s.
-    assert torch.allclose(stick_state.tip_velocity(env.robot, env.tip_ids), carried + swing, atol=1e-2)
+    # To 0.01 m/s plus 0.3 % of the tip speed (0.012 m/s seen at 5.5 m/s): the simulator's
+    # link velocities do not agree exactly.
+    tip_now = stick_state.tip_velocity(env.robot, env.tip_ids)
+    assert ((tip_now - carried - swing).norm(dim=-1) <= 0.01 + 0.003 * tip_now.norm(dim=-1)).all()
     # The stick points from the wrist joint to the tip.
     assert torch.allclose(direction * arm.norm(dim=-1, keepdim=True), arm, atol=1e-5)
     env.reset()

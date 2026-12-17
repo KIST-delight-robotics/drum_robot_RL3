@@ -3,7 +3,8 @@
     work = sum over the physics steps of |torque * joint velocity| * physics step   [J]
 
 The torque is Isaac Lab's `applied_torque`. For the arm and wrist (explicit DC motor
-models) it is the torque given to PhysX, cut at the torque-speed curve. For the waist
+models) it is the torque given to PhysX, cut at the torque-speed curve (and the wrist's
+power limit). For the waist
 (PhysX solves the position control itself) it is an estimate, stiffness * position error
 + damping * velocity error cut at the effort limit, and not what PhysX applied. It is made in
 `write_data_to_sim` from the joint state before the physics step, so `read` is called
@@ -16,7 +17,7 @@ import torch
 from isaaclab.assets import Articulation
 
 # At or above this share of the effort limit (the peak torque) the torque counts as limited.
-# Below the peak, a DC motor model's torque-speed curve is not counted.
+# Below it, a DC motor model's torque-speed curve and power limit are not counted.
 LIMITED = 0.999
 
 
