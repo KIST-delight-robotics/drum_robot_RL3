@@ -4,10 +4,16 @@
     python scripts/play.py --checkpoint logs/<run>/model_500.pt
     python scripts/play.py --kinds groove                       # only this kind of score
     python scripts/play.py --headless --num_envs 256            # no window, only the results
+    python scripts/play.py --headless --video --score_files scores/<song>.json --whole
+                                                                # a video at the real speed
 
 The policy plays its mean action, without the noise of training. After every episode the
 results of the episodes that ended are printed. With a window the simulation runs slower
-than real time.
+than real time: a physics step of 1 ms takes about 4 ms to compute (2026-12-17), with or
+without the window. To see it at its speed, record a video: --video writes
+logs/<run>/videos/play/<checkpoint>_<time>.mp4, one frame every VIDEO_FRAME_S of simulated
+time from the viewport's camera (looking at environment 0), and stops after --video_length
+policy steps or, if not given, when the first episode ends (with --whole: the whole score).
 
 With a window, the playing surface of a drum changes colour (a thin disc laid over it) to
 show what the score asks and what happened:
@@ -29,6 +35,7 @@ import argparse
 import dataclasses
 import glob
 import os
+import time
 from pathlib import Path
 
 from isaaclab.app import AppLauncher
@@ -52,6 +59,8 @@ parser.add_argument("--quarter_notes", type=float, default=None,
 parser.add_argument("--episodes", type=int, default=None, help="Stop after this many episodes; default: until the window is closed.")
 parser.add_argument("--seed", type=int, default=1)
 parser.add_argument("--waist_follow", action="store_true", help="The waist follows the drums by a rule and is not the policy's (DrumEnvCfg.waist_follow).")
+parser.add_argument("--video", action="store_true", help="Record a video at the real speed (see above); works with --headless.")
+parser.add_argument("--video_length", type=int, default=None, help="Policy steps to record; default: until the first episode ends.")
 AppLauncher.add_app_launcher_args(parser)
 args = parser.parse_args()
 if args.checkpoint is None:
@@ -59,6 +68,8 @@ if args.checkpoint is None:
     if not found:
         parser.error("no logs/*/model_*.pt found; give --checkpoint")
     args.checkpoint = max(found, key=os.path.getmtime)
+if args.video:
+    args.enable_cameras = True  # renders without a window too
 simulation_app = AppLauncher(args).app
 
 import torch
@@ -73,6 +84,12 @@ from drum_robot.tasks.score import stages
 from drum_robot.tasks.score.score import KINDS, NO_TICK, replace_all
 
 LEAD_S = 0.3  # a target is shown this long before its time
+VIDEO_FRAME_S = 0.02  # a video frame every this much simulated time: 50 frames per second
+VIDEO_RESOLUTION = (1280, 720)
+# The camera of the video and of the window, in the frame of environment 0 [m]: in front of
+# the robot and to its right, above the drums, looking at the snare.
+CAMERA_EYE = (1.3, 2.0, 1.6)
+CAMERA_TARGET = (0.05, 0.35, 0.7)
 FLASH_S = 0.1  # a result is shown this long
 PAD_LIFT = 0.003  # of the disc above the head of a pad, along the drum normal [m]
 CYMBAL_LIFT = 0.016  # above the dome centre of a cymbal: clears the bell, which stands 12 mm high [m]
@@ -102,7 +119,9 @@ policy = runner.get_inference_policy(device=str(env.device))
 print(f"policy: {args.checkpoint}", flush=True)
 
 drum_env = env.env
-show_markers = not args.headless
+origin = drum_env.scene.env_origins[0].tolist()
+drum_env.sim.set_camera_view([o + e for o, e in zip(origin, CAMERA_EYE)], [o + t for o, t in zip(origin, CAMERA_TARGET)])
+show_markers = not args.headless or args.video
 if show_markers:
     import isaaclab.sim as sim_utils
     from isaaclab.markers import VisualizationMarkers, VisualizationMarkersCfg
@@ -175,14 +194,47 @@ def update_markers(live: torch.Tensor):
     flash.sub_(1).clamp_(min=0)
 
 
-episodes = 0
+video = None
+if args.video:
+    import imageio
+    import numpy as np
+    import omni.replicator.core as rep
+
+    product = rep.create.render_product("/OmniverseKit_Persp", VIDEO_RESOLUTION)
+    rgb = rep.AnnotatorRegistry.get_annotator("rgb", device="cpu")
+    rgb.attach([product])
+    for _ in range(10):  # the renderer warms up: its first frames are empty
+        drum_env.sim.render()
+    video_dir = Path(args.checkpoint).parent / "videos" / "play"
+    video_dir.mkdir(parents=True, exist_ok=True)
+    video_path = video_dir / f"{Path(args.checkpoint).stem}_{time.strftime('%Y-%m-%d_%H-%M-%S')}.mp4"
+    video = imageio.get_writer(video_path, fps=round(1.0 / VIDEO_FRAME_S), codec="libx264", quality=8, macro_block_size=1)
+    frame_steps = round(VIDEO_FRAME_S / drum_env.policy_dt)  # policy steps per frame
+    if args.video_length is None and args.episodes is None:
+        args.episodes = 1
+
+
+def write_frame():
+    if not drum_env.sim.has_gui():
+        drum_env.sim.render()  # the environment renders only for a window
+    data = rgb.get_data()
+    frame = np.frombuffer(data, dtype=np.uint8).reshape(*data.shape)
+    if frame.size:
+        video.append_data(frame[:, :, :3])
+
+
+episodes = steps = 0
 kinds = drum_env.score.kind.clone()  # of the episodes being played
 obs = env.get_observations()
 with torch.inference_mode():
-    while simulation_app.is_running() and (args.episodes is None or episodes < args.episodes):
+    while simulation_app.is_running() and (args.episodes is None or episodes < args.episodes) \
+            and (args.video_length is None or steps < args.video_length):
         obs, _, dones, extras = env.step(policy(obs))
+        steps += 1
         if show_markers:
             update_markers(dones == 0)
+        if video is not None and steps % frame_steps == 0:
+            write_frame()
         if dones.any():
             ended = dones.nonzero().squeeze(-1)
             episodes += len(ended)
@@ -192,5 +244,8 @@ with torch.inference_mode():
             print(f"[{episodes} episodes] {played}: {text}", flush=True)
             kinds[ended] = drum_env.score.kind[ended]
 
+if video is not None:
+    video.close()
+    print(f"video: {video_path}, {steps * drum_env.policy_dt:.1f} s", flush=True)
 env.close()
 simulation_app.close()
