@@ -100,6 +100,7 @@ class Samples:
     started: torch.Tensor   # (N, 2) tracking started in this step
     first: torch.Tensor     # (N, 2) index of the first used sample, for `started`
     height_max: torch.Tensor  # (N, 2) H after the step
+    radial: torch.Tensor    # tip distance from the drum axis in the head plane / R
 
 
 class StrokeWindow:
@@ -153,7 +154,7 @@ class StrokeWindow:
         new_max = use & (height > before_k)
         self.height_max.copy_(torch.where(use.any(dim=0), running[-1], self.height_max))
         self.active |= started
-        return Samples(use, height, down, time, new_max, started, first, self.height_max.clone())
+        return Samples(use, height, down, time, new_max, started, first, self.height_max.clone(), radial / radius[None])
 
     def advance(self, aim: Aim, intensity: torch.Tensor, start: torch.Tensor) -> torch.Tensor:
         """After the step's payments: follow each hand's next hit. intensity, start: (N, 2) of that hit.

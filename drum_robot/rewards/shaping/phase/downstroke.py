@@ -1,19 +1,20 @@
-"""downstroke: keeping the speed built on the way down, once per correct hit on a pad.
+"""downstroke: building the downward speed towards the hit's target speed, paid as progress.
 
-    eta    = v_contact / (v_peak + eps)
-    Q_down = clip(eta / eta_ref, 0, 1)
-    r_downstroke = RewardCfg.r_downstroke * Q_down     per hand, no 0.5
+    v_t   = min(max(v_down, 0), v_tgt)                 per physics step, in the drive window
+    V_t   = max(V_prev, v_t)                           running top speed of the window
+    r_downstroke = RewardCfg.r_downstroke * (V_t - V_prev) / v_tgt   per hand, no 0.5
 
-    v_contact: HitMatcher.hit_speed, the speed into the head in the physics step before the
-               contact, the same the hit reward reads
-    v_peak:    highest tip speed towards the head along its normal, every physics step from
-               the last apex (common.StrokeWindow) until the step before the contact; at least
-               v_contact, and then its time is that of the last sample before the contact, the
-               physics step v_contact is read from
+    v_down: tip speed towards the head along its normal (common.Samples.down)
+    v_tgt:  min_speed + (max_speed - min_speed) * I, the hit reward's target speed
+    drive window: tracked samples (common.StrokeWindow) with time to the hit <= T_D
+                  (phase.py) and the tip within inside_ratio * R of the drum axis
 
-Speeding past the hit speed and braking before the head costs; the speed itself is the hit
-reward's. eta_ref leaves room for a small slow-down and for noise. Not a demand that the speed
-rises all the way: only the peak and the contact count.
+V starts at the first sample in the window without pay, so a speed brought into the window is
+not paid. Over a window the payments add up to (V_end - V_0) / v_tgt <= 1. Speed past v_tgt
+pays nothing; matching it is the hit reward's. Reaching the head is not demanded: a stroke
+that stops above it is paid all the same.
+
+eta = v_contact / v_peak (keeping the speed to the contact) is a metric only (`quality`).
 """
 
 from __future__ import annotations
@@ -32,11 +33,12 @@ MOVING = 0.2        # [m/s]
 
 @dataclass
 class DownstrokeCfg:
-    eta_ref: float = 0.95  # eta at and above which Q_down is 1
+    eta_ref: float = 0.95  # eta at and above which Q_down is 1 (metric)
+    inside_ratio: float = 0.8  # of R: the drive counts only over the playing area
     eps: float = 1e-3      # [m/s]
 
     def __post_init__(self):
-        check(self, above_zero=("eta_ref", "eps"))
+        check(self, above_zero=("eta_ref", "eps", "inside_ratio"))
         if self.eta_ref > 1:
             raise ValueError("DownstrokeCfg.eta_ref has to be at most 1")
 
@@ -54,11 +56,28 @@ class Downstroke:
         self.faster = torch.zeros(shape, device=device)     # physics steps speeding up, moving down
         self.slower = torch.zeros(shape, device=device)     # physics steps slowing down, moving down
         self.moving = torch.zeros(shape, device=device)     # physics steps moving down
+        self.top = torch.zeros(shape, device=device)        # V: top capped speed of the drive window [m/s]
+        self.driving = torch.zeros(shape, dtype=torch.bool, device=device)  # V has started
 
     def clear(self, mask: torch.Tensor):
-        for value in (self.peak, self.peak_time, self.last, self.last_time, self.faster, self.slower, self.moving):
+        for value in (self.peak, self.peak_time, self.last, self.last_time, self.faster, self.slower, self.moving, self.top):
             value.masked_fill_(mask, 0.0)
         self.has_last.masked_fill_(mask, False)
+        self.driving.masked_fill_(mask, False)
+
+    def drive(self, cfg: DownstrokeCfg, s: Samples, down_start: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
+        """(V_t - V_prev) / v_tgt over this step, (N, 2). down_start: T_D, target: v_tgt, (N, 2)."""
+        inside = s.use & (s.time <= down_start[None] + 1e-6) & (s.radial <= cfg.inside_ratio)
+        capped = torch.minimum(s.down.clamp(min=0.0), target[None])
+        speed = torch.where(inside, capped, -torch.inf)
+        any_ = inside.any(dim=0)
+        first = capped.gather(0, inside.int().argmax(dim=0)[None]).squeeze(0)
+        base = torch.where(self.driving, self.top, first)
+        top = torch.maximum(speed.max(dim=0).values, base)
+        paid = torch.where(any_, (top - base) / target.clamp(min=1e-6), 0.0)
+        self.top.copy_(torch.where(any_, top, self.top))
+        self.driving |= any_
+        return paid
 
     def track(self, s: Samples):
         """Follows v_peak over this step's samples; a new apex starts it again."""

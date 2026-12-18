@@ -863,7 +863,7 @@ def test_backswing_height_range():
         with pytest.raises(ValueError):
             BackswingCfg(**bad)
     cfg = RewardCfg()
-    assert (cfg.r_backswing, cfg.r_downstroke) == (0.15, 0.15) and cfg.phase.downstroke.eta_ref == 0.95
+    assert (cfg.r_backswing, cfg.r_downstroke) == (0.15, 0.3) and cfg.phase.downstroke.eta_ref == 0.95
 
 
 def test_backswing_pays_progress_of_the_highest_point():

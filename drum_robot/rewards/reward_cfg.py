@@ -43,7 +43,7 @@ class RewardCfg:
     r_strike: float = 2.0    # per second, heading for the valid contact region of the next hit
     # Per hit on a pad, not halved per hand; together at most 0.3 a hit.
     r_backswing: float = 0.15   # for the highest point reaching the intensity's height range, as progress
-    r_downstroke: float = 0.15  # per correct hit on a pad, for keeping the speed built on the way down
+    r_downstroke: float = 0.3   # per hit on a pad, for the downward speed reaching the target, as progress
     phase: PhaseCfg = field(default_factory=PhaseCfg)
 
     # 스틱이 드럼 위에 얹혀 있는 초당 (팁이나 몸체가 타격 감지기의 REST_TIME보다 오래

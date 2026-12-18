@@ -12,17 +12,17 @@ Weights per hand (`weights`, S = smoothstep, times in ScheduleCfg):
     w_strike = a * strike.weight (60 to 10 ms)
 
     idle        r_idle * dt * w_idle * Q_idle
-    approach    r_approach * w_approach * (d_prev - d)
+    approach    r_approach * (gamma Phi_t - Phi_(t-1)), Phi = -a d, every step with a hit ahead
     strike      r_strike * dt * w_strike * Q_strike
     backswing   r_backswing * (Q_back(H_t) - Q_back(H_prev)), pads, tracked from T_S       (backswing.py)
-    downstroke  r_downstroke * Q_down, at a correct hit on a pad, once                     (downstroke.py)
+    downstroke  r_downstroke * (V_t - V_prev) / v_tgt, pads, tracked from T_D              (downstroke.py)
 
     r_phase = 0.5 * (idle + approach + strike, over both hands) + backswing + downstroke
         backswing and downstroke are not halved: per hit, like `hit`.
 
-w_backswing and w_downstroke are logged, not applied: backswing is a sum of differences that
-comes to Q_back(H) whenever the tip rises, and downstroke is paid once at the contact, so a
-time weight would pick the time of the lift and add nothing to the timing of the hit. When
+w_backswing and w_downstroke are logged, not applied: both are sums of differences (the
+highest point, the top downward speed) that come to the same total whenever they happen, so a
+time weight would pick the time of the move and add nothing to the timing of the hit. When
 T <= stroke_time the whole interval is the stroke: the backswing is tracked from the step the
 previous hit is resolved, also when it came early (tau > T).
 """
@@ -168,7 +168,9 @@ class Phase:
         w_idle, w_approach, w_strike = w["idle"], w["approach"], w["strike"]
         self.weights = w
         q_idle = idle.quality(c.idle, tip_pos, idle_centres, snare_normal)
-        progress, d, centre, ended = self.approach.progress(c.approach, aim, w_approach > 0)
+        _, d, centre, ended = self.approach.progress(c.approach, aim, w_approach > 0)
+        # potential 형태: 구 근처에서 바로 들어 올려 쳐도 손해가 없고, 떠났다 돌아오기로는 쌓이지 않음.
+        shaped = self.approach.shaping(c.approach, w["a"], d)
         q_strike = strike.quality(c.strike, aim, tip_vel)
 
         # Backswing and downstroke over the step's physics steps, in the window of the hit that
@@ -178,16 +180,19 @@ class Phase:
                               drum_pos, drum_normal, drum_radius)
         lift = self.backswing.progress(c.backswing, samples, win.intensity)
         self.downstroke.track(samples)
+        down_start = torch.minimum(torch.full_like(w["stroke_start"], s.down_time), s.down_ratio * w["stroke_start"])
+        target = cfg.min_speed + (cfg.max_speed - cfg.min_speed) * win.intensity
+        drive = self.downstroke.drive(c.downstroke, samples, down_start, target)
         struck_tick = torch.where(hit, score.hit_ticks[:, :, None], -1).amax(dim=1)
         contact = torch.where(hit, hit_speed, 0.0).amax(dim=1)
         struck = win.active & win.pad & (struck_tick >= 0) & (struck_tick == win.tick)
         q_down, eta, peak, peak_time = self.downstroke.quality(c.downstroke, contact)
 
         part_idle = 0.5 * cfg.r_idle * policy_dt * (w_idle * q_idle).sum(dim=1)
-        part_approach = 0.5 * cfg.r_approach * (w_approach * progress).sum(dim=1)
+        part_approach = 0.5 * cfg.r_approach * shaped.sum(dim=1)
         part_strike = 0.5 * cfg.r_strike * policy_dt * (w_strike * q_strike).sum(dim=1)
         part_backswing = cfg.r_backswing * lift.sum(dim=1)
-        part_downstroke = cfg.r_downstroke * (q_down * struck).sum(dim=1)
+        part_downstroke = cfg.r_downstroke * drive.sum(dim=1)
         terms["r_phase"] = part_idle + part_approach + part_strike + part_backswing + part_downstroke
 
         arrived = ended & (d == 0)

@@ -31,6 +31,7 @@ class ApproachCfg:
     cymbal_offset_ratio: float = 3 / 4  # of R, from a cymbal's centre towards its near edge
     cymbal_height: float = 0.08         # [m] above the cymbal plane
     cymbal_radius: float = 0.06         # [m]
+    gamma: float = 0.995                # PPO의 gamma와 같게 (rl/ppo_cfg.py)
 
     def __post_init__(self):
         check(self, above_zero=("pad_radius", "cymbal_radius"),
@@ -56,9 +57,22 @@ class Approach:
         self.drum_prev = torch.full((num_envs, 2), -1, dtype=torch.long, device=device)
         self.tick_prev = torch.full((num_envs, 2), -1, dtype=torch.long, device=device)
         self.active_prev = torch.zeros(num_envs, 2, dtype=torch.bool, device=device)
+        self.phi_prev = torch.zeros(num_envs, 2, device=device)
+        self.has_phi = torch.zeros(num_envs, 2, dtype=torch.bool, device=device)
 
     def reset(self, env_ids: torch.Tensor):
         self.active_prev[env_ids] = False
+        self.has_phi[env_ids] = False
+
+    def shaping(self, cfg: ApproachCfg, a: torch.Tensor, d: torch.Tensor) -> torch.Tensor:
+        """gamma * Phi_t - Phi_(t-1), Phi = -a d, (N, 2). a: phase.py의 a, d: `distance`.
+        목표가 바뀌는 스텝도 포함: 에피소드 합이 경로와 무관해 왕복으로 쌓을 수 없음 (Ng et al. 1999).
+        리셋 뒤 첫 스텝은 0."""
+        phi = -a * d
+        paid = torch.where(self.has_phi, cfg.gamma * phi - self.phi_prev, 0.0)
+        self.phi_prev.copy_(phi)
+        self.has_phi.fill_(True)
+        return paid
 
     def progress(self, cfg: ApproachCfg, aim: Aim, active: torch.Tensor) -> tuple[torch.Tensor, ...]:
         """active: (N, 2) bool, the hand is in its approach window this step.

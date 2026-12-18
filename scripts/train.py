@@ -149,6 +149,13 @@ env = RslRlEnv(DrumEnv(env_cfg), log_interval=train_cfg["num_steps_per_env"])
 runner = Runner(env, train_cfg, log_dir=log_dir if rank == 0 else None, device=str(env.device))
 if args.resume:
     runner.load(args.resume)
+else:
+    # 새 정책의 첫 행동을 0 근처로: 기본 초기화는 관절마다 최대 0.6 rad 치우친 행동을 내어
+    # 스틱이 몸에 끼인 자세로 시작할 수 있음. 같은 seed라 모든 프로세스가 같은 값.
+    last = [m for m in runner.alg.policy.actor.modules() if isinstance(m, torch.nn.Linear)][-1]
+    with torch.no_grad():
+        last.weight.mul_(0.01)
+        last.bias.zero_()
 if args.shaping_decay:
     env.set_shaping_decay(*args.shaping_decay, runner.current_learning_iteration)
 if rank == 0:
