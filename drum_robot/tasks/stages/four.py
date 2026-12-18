@@ -1,6 +1,6 @@
 """Stage 4: stage 2 with rests. Each sheet of stage 2 (one drum, the hands taking turns, HITS
 notes) three times, each with RESTS of its HITS notes made rests, at places drawn for that
-sheet: 3744 x 3 = 11232 sheets. A rest leaves a gap in the turns: one hand may then play two
+sheet: 2808 x 3 = 8424 sheets. A rest leaves a gap in the turns: one hand may then play two
 notes in a row. The places are drawn once, with a fixed seed.
 """
 

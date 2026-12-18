@@ -1,6 +1,6 @@
 """Stage 3: stage 1 with rests. Each sheet of stage 1 (one drum, one hand, HITS notes) three
-times, each with RESTS of its HITS notes made rests, at places drawn for that sheet: 3744 x 3
-= 11232 sheets. The places are drawn once, with a fixed seed, so the sheets are the same in
+times, each with RESTS of its HITS notes made rests, at places drawn for that sheet: 3276 x 3
+= 9828 sheets. The places are drawn once, with a fixed seed, so the sheets are the same in
 every run.
 """
 
