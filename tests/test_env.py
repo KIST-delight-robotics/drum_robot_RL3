@@ -245,7 +245,7 @@ def test_time_limit_truncates_and_resets(env):
 def test_observation_follows_the_robot(env):
     env.reset()
     s = env.observation.slices
-    assert env.obs.shape == (NUM_ENVS, 398) and env.num_obs == 398
+    assert env.obs.shape == (NUM_ENVS, 478) and env.num_obs == 478
     pose = (env.default_joint_pos[:, env.joint_ids] - env.observation.joint_center) / env.observation.joint_half_range
     assert torch.allclose(env.obs[:, s["joint_pos"]], pose.repeat(1, 10), atol=1e-5)  # the start pose in every frame
     assert not env.obs[:, s["joint_vel"]].any() and not env.obs[:, s["action"]].any()
@@ -263,7 +263,7 @@ def test_observation_shows_the_score(env):
     s = env.observation.slices
     assert int(env.score.score_length.min()) == env.cfg.score.num_hits
     first = env.score.drum_ids[:, 0]  # (N, 2) the drum of each hand at the first hit time, -1 = none
-    goal = env.obs[:, s["goal_drum"]].reshape(NUM_ENVS, 4, 2, 8)
+    goal = env.obs[:, s["goal_drum"]].reshape(NUM_ENVS, 8, 2, 8)
     # A hand that plays the first hit time has it as its first hit.
     assert torch.equal(goal[:, 0].argmax(dim=-1)[first >= 0], first[first >= 0]) and (goal[:, 0].sum(dim=-1)[first >= 0] == 1).all()
     # The score was given the tips of the start pose, for its hand rules.
@@ -275,10 +275,10 @@ def test_observation_shows_the_score(env):
     assert torch.allclose(env.score.hands["distance"], torch.cdist(drums, drums), atol=1e-6)
     assert torch.equal(env.score.hands["x"], drums[:, 0])
     # The first hit of the score is the first hit of one hand at least, 0.5 s ahead.
-    time = env.obs[:, s["time_to_hit"]].reshape(NUM_ENVS, 4, 2)
+    time = env.obs[:, s["time_to_event"]].reshape(NUM_ENVS, 8, 2) * 4  # back to seconds
     assert torch.allclose(time[:, 0][first >= 0], torch.tensor(0.5, device=env.device))
     env.step(zero(env))
-    time = env.obs[:, s["time_to_hit"]].reshape(NUM_ENVS, 4, 2)
+    time = env.obs[:, s["time_to_event"]].reshape(NUM_ENVS, 8, 2) * 4
     assert torch.allclose(time[:, 0][first >= 0], torch.tensor(0.49, device=env.device))
     # A new score for environment 2 only. With hit times at fixed intervals every score has
     # the same times, so the old scores are marked to tell them from a new one.

@@ -41,7 +41,7 @@ def test_shapes_and_types():
     assert score.intensity.shape == (N, 16, 2) and score.intensity.dtype == torch.float32
     assert score.score_length.shape == (N,) and score.score_length.dtype == torch.int64
     goal, time, intensity = future(score, 0)
-    assert goal.shape == (N, 4, 2, 8) and time.shape == (N, 4, 2) and intensity.shape == (N, 4, 2)
+    assert goal.shape == (N, 8, 2, 8) and time.shape == (N, 8, 2) and intensity.shape == (N, 8, 2)
 
 
 def explicit():
@@ -239,15 +239,15 @@ def test_hands_are_stored_as_given():
 def window(score, tick, env=0):
     """What `future` gives an environment, per hand: [(drum, time [ms], intensity), ...] of its hits."""
     goal, time, hard = future(score, tick)
-    out = []
+    size, out = goal.shape[1], []
     for hand in (LEFT, RIGHT):
         hits = [(int(goal[env, k, hand].argmax()), round(time[env, k, hand].item() * 1000), round(hard[env, k, hand].item(), 3))
-                for k in range(4) if goal[env, k, hand].any()]
+                for k in range(size) if goal[env, k, hand].any()]
         used = len(hits)  # the hits come first, then zeros
         assert goal[env, :used, hand].sum() == used and not goal[env, used:, hand].any()
         assert not time[env, used:, hand].any() and not hard[env, used:, hand].any()
         drums = score.next_drum[env, :, hand].tolist()  # the same drums as indices
-        assert drums == [hit[0] for hit in hits] + [-1] * (4 - used)
+        assert drums == [hit[0] for hit in hits] + [-1] * (size - used)
         out.append(hits)
     return out
 
@@ -308,7 +308,7 @@ def test_hit_stays_until_it_is_resolved():
     goal, time, _ = score.future(now, resolved)
     assert goal[0, 0, LEFT].argmax() == 3 and time[0, 0, LEFT].item() == pytest.approx(-0.03)
     assert goal[0, 0, RIGHT].argmax() == 3 and time[0, 0, RIGHT].item() == pytest.approx(0.27)
-    assert score.next_drum[0, :, LEFT].tolist() == [3, 1, 6, -1]
+    assert score.next_drum[0, :, LEFT].tolist() == [3, 1, 6] + [-1] * 5
     # Resolved (answered or missed): the next hit of that hand moves up, the other hand keeps its own.
     resolved[0, 0, LEFT] = True
     goal, time, _ = score.future(now, resolved)
@@ -317,7 +317,7 @@ def test_hit_stays_until_it_is_resolved():
     # A hit resolved ahead of its time (answered early) is gone at once; one hand of two at once.
     resolved[0, 2, RIGHT] = True
     score.future(now, resolved)
-    assert score.next_drum[0, :, LEFT].tolist() == [1, 6, -1, -1] and score.next_drum[0, :, RIGHT].tolist() == [3, 1, -1, -1]
+    assert score.next_drum[0, :, LEFT].tolist() == [1, 6] + [-1] * 6 and score.next_drum[0, :, RIGHT].tolist() == [3, 1] + [-1] * 6
 
 
 def test_windows_are_empty_until_the_score_is_shown():

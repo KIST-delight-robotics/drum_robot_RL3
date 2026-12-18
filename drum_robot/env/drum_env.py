@@ -168,8 +168,8 @@ class DrumEnv:
                                        drum_pos, self.detector.drum_normal, joint_limits=self.usd_joint_limits)
         # What to play: a new score for an environment at each of its resets. The
         # observation gets the next hit times from it as tensors.
-        if parts_of(cfg.score)[0][1].future_hits != cfg.observation.future_hits:
-            raise ValueError("ScoreCfg.future_hits and ObservationCfg.future_hits differ")
+        if parts_of(cfg.score)[0][1].future_hits != cfg.observation.future_events:
+            raise ValueError("ScoreCfg.future_hits and ObservationCfg.future_events differ")
         # The score gives every hit to a hand, by where the drums are and where the sticks
         # start: put the robot at its start pose to read the tips.
         self.robot.write_joint_state_to_sim(self.default_joint_pos, torch.zeros_like(self.default_joint_pos))
