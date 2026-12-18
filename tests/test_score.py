@@ -96,13 +96,14 @@ def test_stages_with_rests(name, base):
 
 def test_stage_five_moves_one_hand_between_two_drums():
     module = StageCfg("five").module
-    assert len(module.VARIATIONS) == 56 * 2 * 13 * 2 * 6 * 2 == 34944
+    assert len(module.VARIATIONS) == (20 + 42) * 13 * 2 * 6 * 2 == 19344  # pairs within each hand's drums
     for v in module.VARIATIONS[::997]:
         notes = [n for _, _, n in module.sheet(v).notes()]
         a, b = v["drums"]
         k = v["every"]
         assert [n.instrument for n in notes] == ([a] * k + [b] * k) * (8 // k)
         assert {n.hand for n in notes} == {v["hand"]} and v["length"] in (Fraction(1), Fraction(1, 2))
+        assert {a, b} <= set(StageCfg("one").module.HAND_DRUMS[v["hand"]])
 
 
 def test_rest_before_each_hit_in_quarter_notes():

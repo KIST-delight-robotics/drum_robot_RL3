@@ -170,7 +170,7 @@ of 5 (13), quarters, eighths or sixteenths, and one intensity of 0.5 to 1.0 in s
 | 2 | One drum, the hands taking turns. The snare and the three toms x either hand first x 13 x 3 x 6 | 1,872 |
 | 3 | Stage 1 with 4 of the 16 notes made rests, at 3 places drawn per sheet (fixed seed) | 8,424 |
 | 4 | Stage 2 with rests, the same way | 5,616 |
-| 5 | One hand moving between two drums, 4 or 2 notes on each in turn; the pairs of the one-hand rule (56) x 2 hands x 13 x quarters and eighths x 6 x 2 | 34,944 |
+| 5 | One hand moving between two drums, 4 or 2 notes on each in turn; the pairs of the one-hand rule within each hand's drums (20 left, 42 right) x 13 x quarters and eighths x 6 x 2 | 19,344 |
 | 6 | Both hands at once, each on its own drum; the two-hand rule but the same drum and the three widest pairs (29) x 13 x 3 x 6 | 6,786 |
 | 7 | The hands taking turns, the right first, each on its own drum; the two-hand rule but the same drum (32) x 13 x 3 x 6 | 7,488 |
 | 8 | fill: 4 drums from left to right, 4 or 2 notes on each, the right hand first on each new drum (32,760); join: the hands on their own drums, then one comes over to the other's drum, and back (29,016) | 61,776 |
