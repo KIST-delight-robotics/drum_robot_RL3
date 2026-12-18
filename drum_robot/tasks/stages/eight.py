@@ -9,14 +9,15 @@ join   the hands on their own drums (as in stage 7), then one hand comes over to
        R hh, L sn, R hh, L sn, R sn, L sn, R sn, L sn, R hh, ...
 
 Every moment has to keep the hands where score.base.TWO_HAND_RULE allows, every move of one hand
-ONE_HAND_RULE, and the left hand may not move while crossed (score.base.CROSSED), nor into or
-out of it. Its variations:
-    fill  FILL drums in order (8 choose 4 = 70) x EVERY (4 or 2) x a tempo of one.TEMPI (13) x
-          a note length of LENGTHS (3) x an intensity of one.INTENSITIES (6): 32760 sheets;
-    join  a pair (left drum, right drum) of TWO_HAND_RULE but the same drum (32) x the hand
-          that moves (2) x EVERY (2) x 13 x 3 x 6, but the left hand moving to or from a crossed
-          pair (2 pairs): 29016 sheets.
-61776 sheets in all. Sixteenths are kept: each hand plays every other note.
+ONE_HAND_RULE, the left hand may not move while crossed (score.base.CROSSED), nor into or
+out of it, and each hand plays only drums of its one.HAND_DRUMS. Its variations:
+    fill  FILL drums in order of LEFT_TO_RIGHT x EVERY (4 or 2) x a tempo of one.TEMPI (13) x
+          a note length of LENGTHS (3) x an intensity of one.INTENSITIES (6). Both hands play
+          every drum of a fill, so only the drums both play are left: snare and the three toms,
+          one fill, 468 sheets;
+    join  a pair (left drum, right drum) of TWO_HAND_RULE but the same drum x the hand that
+          moves (2) x EVERY (2) x 13 x 3 x 6, with the rules above: 29 (pair, hand), 13572 sheets.
+14040 sheets in all. Sixteenths are kept: each hand plays every other note.
 """
 
 import itertools
@@ -42,13 +43,16 @@ def join_events(left: str, right: str, mover: str, every: int) -> tuple:
 
 def allowed(events: tuple) -> bool:
     """Every moment keeps the hands where TWO_HAND_RULE allows, every move of one hand ONE_HAND_RULE;
-    the left hand does not move while crossed, nor into or out of it (CROSSED)."""
+    the left hand does not move while crossed, nor into or out of it (CROSSED); each hand plays
+    only drums of its one.HAND_DRUMS."""
     two, one_hand, crossed = set(TWO_HAND_RULE), set(ONE_HAND_RULE), set(CROSSED)
     at = {"L": None, "R": None}
     for event in events:
         if event is None:
             continue
         hand, drum = event
+        if drum not in one.HAND_DRUMS[hand]:
+            return False
         moves = at[hand] is not None and at[hand] != drum
         if moves and (at[hand], drum) not in one_hand:
             return False
@@ -68,7 +72,7 @@ def events(v: dict) -> tuple:
 
 COMMON = {"every": EVERY, "tempo": one.TEMPI, "length": LENGTHS, "intensity": one.INTENSITIES}
 FILLS = tuple(itertools.combinations(LEFT_TO_RIGHT, FILL))
-PAIRS = tuple((left, right) for left, right in TWO_HAND_RULE if left != right)
+PAIRS = tuple((left, right) for left, right in TWO_HAND_RULE if left != right and one.plays(left, right))
 VARIATIONS = (variations({"kind": ("fill",), "drums": FILLS, **COMMON}, exclude=lambda v: not allowed(events(v)))
               + variations({"kind": ("join",), "drums": PAIRS, "mover": HANDS, **COMMON},
                            exclude=lambda v: not allowed(events(v))))

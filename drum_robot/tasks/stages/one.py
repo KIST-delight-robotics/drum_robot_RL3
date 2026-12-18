@@ -22,6 +22,11 @@ AXES = {"drum": DRUMS, "hand": HANDS, "tempo": TEMPI, "length": LENGTHS, "intens
 VARIATIONS = variations(AXES, exclude=lambda v: v["drum"] not in HAND_DRUMS[v["hand"]])
 
 
+def plays(left: str, right: str) -> bool:
+    """Both hands on drums of their own HAND_DRUMS."""
+    return left in HAND_DRUMS["L"] and right in HAND_DRUMS["R"]
+
+
 def sheet(v: dict) -> Sheet:
     bars = HITS * v["length"] / METER.bar  # 16 notes fill whole bars of 4/4 at every length
     return repeat(v["tempo"], METER, int(bars), v["drum"], v["length"], (v["hand"],), v["intensity"])

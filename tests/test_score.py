@@ -122,9 +122,10 @@ def test_rest_before_each_hit_in_quarter_notes():
 def test_stage_six_plays_both_hands_at_once():
     from drum_robot.tasks.score import sheet2tensor
     module = StageCfg("six").module
-    assert len(module.PAIRS) == 29 and all(left != right for left, right in module.PAIRS)
+    assert len(module.PAIRS) == 22 and all(left != right for left, right in module.PAIRS)
+    assert all(StageCfg("one").module.plays(*p) for p in module.PAIRS)
     assert not module.WIDE & set(module.PAIRS) and module.WIDE <= set(TWO_HAND_RULE)
-    assert len(module.VARIATIONS) == 29 * 13 * 3 * 6 == 6786
+    assert len(module.VARIATIONS) == 22 * 13 * 3 * 6 == 5148
     for v in module.VARIATIONS[::499]:
         ticks, drum, _, lengths, _ = sheet2tensor([module.sheet(v)], list(DRUMS), DT)
         assert lengths.item() == 16  # one hit time per note pair
@@ -134,8 +135,9 @@ def test_stage_six_plays_both_hands_at_once():
 
 def test_stage_seven_takes_turns_on_two_drums():
     module = StageCfg("seven").module
-    assert len(module.PAIRS) == 32 and all(left != right for left, right in module.PAIRS)
-    assert len(module.VARIATIONS) == 32 * 13 * 3 * 6 == 7488
+    assert len(module.PAIRS) == 23 and all(left != right for left, right in module.PAIRS)
+    assert all(StageCfg("one").module.plays(*p) for p in module.PAIRS)
+    assert len(module.VARIATIONS) == 23 * 13 * 3 * 6 == 5382
     for v in module.VARIATIONS[::499]:
         notes = [n for _, _, n in module.sheet(v).notes()]
         left, right = v["drums"]
@@ -147,8 +149,11 @@ def test_stage_eight_fills_and_joins():
     module = StageCfg("eight").module
     fills = [v for v in module.VARIATIONS if v["kind"] == "fill"]
     joins = [v for v in module.VARIATIONS if v["kind"] == "join"]
-    assert len(fills) == 70 * 2 * 13 * 3 * 6 == 32760 and len(joins) == (32 * 2 - 2) * 2 * 13 * 3 * 6 == 29016
-    for v in fills[::997]:
+    assert len(fills) == 1 * 2 * 13 * 3 * 6 == 468 and len(joins) == 29 * 2 * 13 * 3 * 6 == 13572
+    hand_drums = StageCfg("one").module.HAND_DRUMS
+    for v in module.VARIATIONS:
+        assert all(e is None or e[1] in hand_drums[e[0]] for e in module.events(v))
+    for v in fills[::97]:
         notes = [n for _, _, n in module.sheet(v).notes()]
         k = v["every"]
         assert len(notes) == 4 * k and [n.hand for n in notes] == ["R", "L"] * (2 * k)
@@ -156,7 +161,7 @@ def test_stage_eight_fills_and_joins():
         assert [LEFT_TO_RIGHT.index(d) for d in v["drums"]] == sorted(LEFT_TO_RIGHT.index(d) for d in v["drums"])
     from score.base import CROSSED
     assert not [v for v in joins if v["mover"] == "L" and v["drums"] in CROSSED]  # the left would pass under the right arm
-    for v in joins[::997]:
+    for v in joins[::397]:
         notes = [n for _, _, n in module.sheet(v).notes()]
         left, right = v["drums"]
         target = right if v["mover"] == "L" else left
