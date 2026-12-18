@@ -73,7 +73,7 @@ def test_correct_hit():
     # The total also holds r_phase: after the hit both hands are idle, far from the snare.
     idle = reward.terms["r_phase"][0].item()
     far = sum(math.dist(FAR, (x, -0.04, 0.045)) - 0.03 for x in (-0.08, 0.08))
-    assert idle == pytest.approx(-0.5 * 3.0 * POLICY_DT * far, rel=1e-4)
+    assert idle == pytest.approx(-0.5 * 1.0 * POLICY_DT * far, rel=1e-4)
     assert reward.terms["hit"][1:].abs().sum() == 0 and reward.total[0].item() == pytest.approx(2.0 + idle)
 
 
@@ -136,7 +136,7 @@ def test_phase_settings():
     from drum_robot.rewards.phase import ScheduleCfg
     from drum_robot.rewards.phase.strike import StrikeCfg
     cfg = RewardCfg()
-    assert (cfg.phase.r_idle, cfg.phase.r_approach, cfg.phase.r_strike) == (3.0, 10.0, 2.0)
+    assert (cfg.phase.r_idle, cfg.phase.r_approach, cfg.phase.r_strike) == (1.0, 10.0, 2.0)
     s, w = cfg.phase, cfg.phase.strike
     assert (s.idle_rest, s.approach_time, s.idle_blend, s.stroke_time) == (8.0, 0.8, 0.1, 0.24)
     assert (s.down_time, s.down_ratio, s.ab_blend, s.ab_ratio, s.bd_blend, s.bd_ratio, s.min_blend) == \
@@ -373,8 +373,8 @@ def test_stick_collision_and_bad_contact():
 def test_idle_pose():
     cfg = RewardCfg()
     c = cfg.phase.idle
-    assert (cfg.phase.r_idle, c.offset_ratio, c.back_ratio, c.height, c.free_radius) == (3.0, 0.4, 0.2, 0.045, 0.03)
-    per_metre = -0.5 * 3.0 * POLICY_DT  # one idle hand, per metre outside the free sphere, in a policy step
+    assert (cfg.phase.r_idle, c.offset_ratio, c.back_ratio, c.height, c.free_radius) == (1.0, 0.4, 0.2, 0.045, 0.03)
+    per_metre = -0.5 * 1.0 * POLICY_DT  # one idle hand, per metre outside the free sphere, in a policy step
 
     def idle_of(run, **tips):
         return reward_of(run, **tips).stats["phase_idle"][0].item()
@@ -721,7 +721,7 @@ def test_single_hand_idle_leaves_the_phase_weights_and_the_waist():
         assert reward.terms["waist"][0].item() == 0.0  # a hand plays: the waist is free
         out[k] = reward.stats["phase_idle"][0].item()
     assert out[0.0] == pytest.approx(0.0, abs=1e-9)
-    assert out[0.3] == pytest.approx(0.3 * out[1.0]) and out[1.0] == pytest.approx(-0.5 * 3.0 * POLICY_DT * 0.02)
+    assert out[0.3] == pytest.approx(0.3 * out[1.0]) and out[1.0] == pytest.approx(-0.5 * 1.0 * POLICY_DT * 0.02)
 
 
 def test_phase_weights_apply_to_idle_approach_and_strike():
