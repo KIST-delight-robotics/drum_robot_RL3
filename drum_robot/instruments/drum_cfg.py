@@ -21,6 +21,8 @@ from isaaclab.assets import AssetBaseCfg
 
 from drum_robot.robots.robot_cfg import WAIST_JOINT_HEIGHT
 
+from score.base import DRUMS as SCORE_DRUMS
+
 INSTRUMENT_USD_DIR = Path(__file__).resolve().parents[2] / "assets" / "instruments"
 
 # Mesh pads. Trigger zones: center (the drum head, everything inside the rim), rim.
@@ -226,9 +228,9 @@ DRUM_ZONES = {
     "crash_l": CYMBAL_ZONES,
 }
 
-# Scene prim name -> drum, and the radius of its playing surface [m] (pads: the head;
-# cymbals: the whole pad).
-DRUMS = {
+# Scene prim name -> drum, in the order of score.base.DRUMS (the names a score uses), and the
+# radius of its playing surface [m] (pads: the head; cymbals: the whole pad).
+_CFGS = {
     "snare": SNARE,
     "floor": FLOOR_TOM,
     "mid": MID_TOM,
@@ -238,6 +240,9 @@ DRUMS = {
     "crash_r": CRASH_RIGHT,
     "crash_l": CRASH_LEFT,
 }
+if set(_CFGS) != set(SCORE_DRUMS):
+    raise ValueError(f"drum_cfg: the kit {sorted(_CFGS)} is not score.base.DRUMS {sorted(SCORE_DRUMS)}")
+DRUMS = {name: _CFGS[name] for name in SCORE_DRUMS}
 PLAYING_RADIUS = {}
 for _name, _drum in DRUMS.items():
     _asset = Path(_drum.spawn.usd_path).stem

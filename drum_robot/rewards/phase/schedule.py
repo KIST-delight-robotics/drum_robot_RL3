@@ -36,7 +36,7 @@ from dataclasses import dataclass, field
 import torch
 
 from drum_robot.rewards.common import Aim, StrokeWindow, smoothstep, target_speed
-from drum_robot.tasks.score.score import Score
+from drum_robot.tasks.score import Score
 
 from . import approach, backswing, downstroke, idle, strike
 

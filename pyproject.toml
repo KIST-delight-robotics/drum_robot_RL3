@@ -9,4 +9,4 @@ description = "Reinforcement learning for a drum-playing robot on Isaac Lab"
 requires-python = ">=3.11"
 
 [tool.setuptools.packages.find]
-include = ["drum_robot*"]
+include = ["drum_robot*", "score*"]

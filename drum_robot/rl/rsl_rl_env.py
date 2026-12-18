@@ -16,7 +16,6 @@ import math
 
 import torch
 
-from drum_robot.tasks.score.score import max_duration_s
 from rsl_rl.env import VecEnv
 from tensordict import TensorDict
 
@@ -46,10 +45,9 @@ class RslRlEnv(VecEnv):
         # Environment steps with a value clipped, counted on the GPU between two reports.
         self.clipped_obs = torch.zeros((), dtype=torch.int64, device=self.device)
         self.clipped_reward = torch.zeros((), dtype=torch.int64, device=self.device)  # (first iteration with less than all of the shaping, first with none, iteration of step 0)
-        # The longest an episode can last: its score, or the time limit if that is shorter.
-        self.max_episode_length = math.ceil(max_duration_s(env.cfg.score) / env.policy_dt - 1e-9)
-        if env.max_episode_steps is not None:
-            self.max_episode_length = min(self.max_episode_length, env.max_episode_steps)
+        # Asked for by RSL-RL's VecEnv, read only by `init_at_random_ep_len` (kept off). An
+        # episode ends with its score (`end_tick`) or the time limit, not by this.
+        self.max_episode_length = env.max_episode_steps if env.max_episode_steps is not None else torch.iinfo(torch.int32).max
 
     @property
     def episode_length_buf(self) -> torch.Tensor:

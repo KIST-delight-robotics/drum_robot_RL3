@@ -2,10 +2,9 @@
 
     python scripts/play.py                                      # the newest policy under logs/
     python scripts/play.py --checkpoint logs/<run>/model_500.pt
-    python scripts/play.py --kinds groove                       # only this kind of score
+    python scripts/play.py --stage 1                            # only the scores of this stage
     python scripts/play.py --headless --num_envs 256            # no window, only the results
-    python scripts/play.py --headless --video --score_files data/songs/<song>.json --whole
-                                                                # a video at the real speed
+    python scripts/play.py --headless --video                   # a video at the real speed
 
 The policy plays its mean action, without the noise of training. After every episode the
 results of the episodes that ended are printed. With a window the simulation runs slower
@@ -13,7 +12,7 @@ than real time: a physics step of 1 ms takes about 4 ms to compute (2026-12-17),
 without the window. To see it at its speed, record a video: --video writes
 logs/<run>/videos/play/<checkpoint>_<time>.mp4, one frame every VIDEO_FRAME_S of simulated
 time from the viewport's camera (looking at environment 0), and stops after --video_length
-policy steps or, if not given, when the first episode ends (with --whole: the whole score).
+policy steps or, if not given, when the first episode ends.
 
 With a window, the playing surface of a drum changes colour (a thin disc laid over it) to
 show what the score asks and what happened:
@@ -43,19 +42,8 @@ from isaaclab.app import AppLauncher
 parser = argparse.ArgumentParser(description="Watch a trained policy play.")
 parser.add_argument("--checkpoint", type=str, default=None, help="A model_<iteration>.pt; default: the newest under logs/.")
 parser.add_argument("--num_envs", type=int, default=1)
-parser.add_argument("--kinds", type=str, nargs="+", default=None,
-                    help="Kinds of score, with the same share: repeat rudiment groove groove_fill syncopation random. "
-                         "Default: as in training.")
-parser.add_argument("--drums", type=str, nargs="+", default=None,
-                    help="Play these drums only: snare floor mid high hihat ride crash_r crash_l. Default: all.")
-parser.add_argument("--stage", type=int, nargs="+", default=None, help="Play the scores of these stages (tasks/score/stages.py), mixed.")
+parser.add_argument("--stage", type=int, nargs="+", default=None, help="Play the scores of these stages (tasks/stages), mixed; default: stage 1.")
 parser.add_argument("--stage_weights", type=float, nargs="+", default=None, help="Share of each stage of --stage; default: the same.")
-parser.add_argument("--score_files", type=str, nargs="+", default=None,
-                    help="Score files or folders of them (data/songs/, tasks/score/score_file.py), mixed with --stage if given.")
-parser.add_argument("--files_weight", type=float, default=1.0, help="Share of --score_files in the mix with --stage; default 1, as one stage.")
-parser.add_argument("--whole", action="store_true", help="Play each score file whole from its first hit, not in windows of 32 hit times.")
-parser.add_argument("--quarter_notes", type=float, default=None,
-                    help="Share of the repeat and rudiment scores in quarter notes (0.6 s) and not eighths (0.3 s); default: as in env_cfg.py (0.5).")
 parser.add_argument("--episodes", type=int, default=None, help="Stop after this many episodes; default: until the window is closed.")
 parser.add_argument("--seed", type=int, default=1)
 parser.add_argument("--waist_follow", action="store_true", help="The waist follows the drums by a rule and is not the policy's (DrumEnvCfg.waist_follow).")
@@ -80,8 +68,8 @@ from drum_robot.instruments.drum_cfg import DRUMS, PADS, PLAYING_RADIUS
 from drum_robot.rl.ppo_cfg import ppo_cfg
 from drum_robot.rl.rsl_rl_env import RslRlEnv
 from drum_robot.rl.runner import Runner
-from drum_robot.tasks.score import stages
-from drum_robot.tasks.score.score import KINDS, NO_TICK, replace_all
+from drum_robot.tasks import stages
+from drum_robot.tasks.score import NO_TICK
 
 LEAD_S = 0.3  # a target is shown this long before its time
 VIDEO_FRAME_S = 0.02  # a video frame every this much simulated time: 50 frames per second
@@ -103,14 +91,8 @@ SHOWN = ["recall", "precision", "full_success", "timing_mae_ms", "speed_error", 
 env_cfg = DrumEnvCfg(num_envs=args.num_envs)
 env_cfg.sim.device = args.device  # --device of the app launcher, e.g. cuda:1 while a training uses the first GPU
 env_cfg.waist_follow = args.waist_follow
-score = {"seed": args.seed}
-if args.kinds:
-    score["kind_weights"] = {kind: 1.0 for kind in args.kinds}
-if args.drums:
-    score["drums"] = args.drums
-if args.quarter_notes is not None:
-    score["quarter_note_probability"] = args.quarter_notes
-env_cfg.score = replace_all(stages.score_mix(env_cfg.score, args.stage, args.stage_weights, args.score_files, args.files_weight, whole=args.whole), **score)
+env_cfg.score = dataclasses.replace(env_cfg.score, seed=args.seed,
+                                    stages=stages.mix(args.stage, args.stage_weights) if args.stage else env_cfg.score.stages)
 
 env = RslRlEnv(DrumEnv(env_cfg), log_interval=1)
 runner = Runner(env, ppo_cfg(), log_dir=None, device=str(env.device))
@@ -224,7 +206,7 @@ def write_frame():
 
 
 episodes = steps = 0
-kinds = drum_env.score.kind.clone()  # of the episodes being played
+parts = drum_env.score.part.clone()  # the stages of the episodes being played
 obs = env.get_observations()
 with torch.inference_mode():
     while simulation_app.is_running() and (args.episodes is None or episodes < args.episodes) \
@@ -238,11 +220,11 @@ with torch.inference_mode():
         if dones.any():
             ended = dones.nonzero().squeeze(-1)
             episodes += len(ended)
-            played = ", ".join(sorted({KINDS[k] for k in kinds[ended].tolist()}))
+            played = ", ".join(sorted({drum_env.score.stage_names[k] for k in parts[ended].tolist()}))
             log = extras.get("log", {})
             text = "  ".join(f"{name} {log[name]:.2f}" for name in SHOWN if name in log)
             print(f"[{episodes} episodes] {played}: {text}", flush=True)
-            kinds[ended] = drum_env.score.kind[ended]
+            parts[ended] = drum_env.score.part[ended]
 
 if video is not None:
     video.close()

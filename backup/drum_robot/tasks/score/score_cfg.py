@@ -13,6 +13,8 @@ KINDS = ["given", "random", "repeat", "rudiment", "groove", "groove_fill", "sync
 # The grid of the patterns: eighth notes, 4 bars of 4/4.
 STEPS_PER_BAR = 8
 GRID_STEPS = 4 * STEPS_PER_BAR
+# Stage modules of drum_robot/tasks/stage that ScoreCfg.sheets can name.
+SHEET_STAGES = ("zero", "one")
 
 
 @dataclass
@@ -54,6 +56,11 @@ class ScoreCfg:
     # If given, scores without a hit (lowest, highest) [s] long after the lead-in, drawn per
     # score: the hands only wait (stages.py, stage 0). The generators are then not used.
     rest_s: tuple[float, float] | None = None
+    # If given, the scores are Sheets of this stage module (drum_robot/tasks/stage/<name>.py),
+    # pool_size of them made at the start and drawn per episode. The other generators are then
+    # not used; lead_in_s, reveal_s and tail_s are.
+    sheets: str | None = None
+    pool_size: int = 4096
 
     # -- for the random scores (score_random.py), where not said otherwise --
     # Hit times a score can hold: the size of the buffers. A score may use fewer; the
@@ -131,6 +138,13 @@ class ScoreCfg:
             number("rest_s[1]", self.rest_s[1], low=self.rest_s[0])
             if self.files:
                 raise ValueError("ScoreCfg: rest_s and files do not go together")
+        if self.sheets is not None:
+            if self.sheets not in SHEET_STAGES:
+                raise ValueError(f"ScoreCfg.sheets = {self.sheets!r}: expected one of {SHEET_STAGES}")
+            if self.rest_s is not None or self.files:
+                raise ValueError("ScoreCfg: sheets goes with neither rest_s nor files")
+        if isinstance(self.pool_size, bool) or not isinstance(self.pool_size, int) or self.pool_size < 1:
+            raise ValueError(f"ScoreCfg.pool_size = {self.pool_size!r}: expected a whole number of at least 1")
         if sum(self.kind_weights.values()) <= 0:
             raise ValueError("ScoreCfg.kind_weights: at least one share has to be above 0")
         bpm = self.bpm_range
@@ -174,9 +188,11 @@ class ScoreCfg:
         """Longest a generated score can last, the lead-in and the tail included [s]."""
         if self.rest_s is not None:
             return self.lead_in_s + self.rest_s[1] + self.tail_s
+        if self.sheets is not None:
+            import importlib
+            return self.lead_in_s + importlib.import_module(f"drum_robot.tasks.stage.{self.sheets}").longest_s() + self.tail_s
         if self.files:
-            from drum_robot.tasks.score.score_file import longest_window_s
-            return self.lead_in_s + longest_window_s(self.files, self.max_hits) + self.tail_s
+            raise NotImplementedError("Score files are in backup/ until they are read as Sheets")
         kinds = self.kinds_in_use()
         longest = (self.num_hits - 1) * self.interval_s[1] if "random" in kinds else 0.0
         # With note_values, repeats and rudiments are num_hits notes off the grid.

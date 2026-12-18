@@ -9,14 +9,7 @@ from drum_robot.rewards.reward_cfg import RewardCfg
 from drum_robot.simulation.scene_cfg import SCENE_CFG
 from drum_robot.simulation.simulation_cfg import SIMULATION_CFG
 from drum_robot.tasks.hit_matcher_cfg import HitMatcherCfg
-from drum_robot.tasks.score.score import ScoreMix
-from drum_robot.tasks.score.score_cfg import ScoreCfg
-
-
-# One drum per environment (a different one each), 16 quarter notes at 100 BPM: 0.6 s apart
-# from 0.5 s on, 10 s in all. The simplest task, for tests and for comparison; not what the
-# first training plays.
-REPEAT_SCORE_CFG = ScoreCfg(kind_weights={"repeat": 1.0}, bpm_range=(100, 100), quarter_note_probability=1.0)
+from drum_robot.tasks.score import ScoreCfg
 
 
 @configclass
@@ -67,21 +60,8 @@ class DrumEnvCfg:
     cuda_graph: bool = True
 
     observation: ObservationCfg = ObservationCfg()
-    # What to play. Set for the first training: every kind of score with the same share, the
-    # patterns at 100 BPM (an eighth note 0.3 s), the random scores 0.3 to 0.6 s apart,
-    # intensity 0.5. A score lasts 5.5 to 10.3 s. Planned for later:
-    #   ScoreCfg(kind_weights={"repeat": 0.1, "rudiment": 0.1, "groove": 0.3, "groove_fill": 0.1,
-    #                          "syncopation": 0.1, "random": 0.3})   with the default 60 to 120 BPM
-    # One ScoreCfg, or (weight, ScoreCfg) pairs: a mix, e.g. of the stages (tasks/score/stages.py).
-    score: ScoreMix = ScoreCfg(
-        kind_weights={"repeat": 1.0, "rudiment": 1.0, "groove": 1.0, "groove_fill": 1.0, "syncopation": 1.0, "random": 1.0},
-        bpm_range=(100, 100),
-        quarter_note_probability=0.5,
-        intensity_range=(0.5, 0.5),
-        interval_s=(0.3, 0.6),
-        max_hits=32,
-        num_hits=16,
-    )
+    # What to play: the stages of tasks/stages mixed by weight; default stage 1.
+    score: ScoreCfg = ScoreCfg()
     matcher: HitMatcherCfg = HitMatcherCfg()
     reward: RewardCfg = RewardCfg()
 

@@ -35,7 +35,7 @@ from drum_robot.rewards import common, contact, energy, hits, posture, stroke, s
 from drum_robot.rewards import phase
 from drum_robot.rewards.reward_cfg import RewardCfg
 from drum_robot.tasks.hit_matcher import HitMatcher
-from drum_robot.tasks.score.score import Score
+from drum_robot.tasks.score import Score
 
 MODULES = [hits, stroke, phase, waist, posture, energy, contact, stroke_shape]
 # 항들, 보고되는 순서대로.

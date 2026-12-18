@@ -287,11 +287,6 @@ def test_observation_shows_the_score(env):
     assert env.score.hit_ticks[:, 0].tolist() == [7, 7, env.score.parts[0].lead_ticks, 7]
 
 
-def test_default_episode_does_not_cut_the_score():
-    cfg = DrumEnvCfg()
-    assert cfg.episode_length_s is None or cfg.episode_length_s >= cfg.score.max_duration_s()
-
-
 def test_end_of_the_score_terminates_that_environment(env):
     env.reset()
     env.score.end_tick[1] = 3 * env.cfg.decimation  # environment 1: the score is over after 3 policy steps

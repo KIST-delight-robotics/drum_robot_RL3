@@ -8,10 +8,8 @@ import torch
 
 from drum_robot.tasks.hit_matcher import HitMatcher
 from drum_robot.tasks.hit_matcher_cfg import HitMatcherCfg
-from drum_robot.tasks.score.score import Score
-from drum_robot.tasks.score.score_cfg import ScoreCfg
+from drum_robot.tasks.score import Score, ScoreCfg
 
-from test_score import HAND_POS, POS
 
 N = 3
 NAMES = ["snare", "floor", "mid", "high", "hihat", "ride", "crash_r", "crash_l"]
@@ -29,7 +27,7 @@ class Run:
     def __init__(self, targets, tolerance_s=0.05):
         """targets: list of (tick, left drum) or (tick, left drum, right drum), ascending;
         None for a hand that does not play."""
-        self.score = Score(ScoreCfg(), N, NAMES, POS, HAND_POS, DT, "cpu")
+        self.score = Score(ScoreCfg(), N, NAMES, 8, DT, "cpu")
         self.all = torch.arange(N)
         self.matcher = HitMatcher(HitMatcherCfg(timing_tolerance_s=tolerance_s), self.score, DRUM_OF_ZONE, 8, DT)
         self.give(0, targets)
@@ -124,7 +122,7 @@ def test_correct_hit_does_not_end_the_next_target():
 
 
 def test_early_rule_can_be_turned_off():
-    score = Score(ScoreCfg(), N, NAMES, POS, HAND_POS, DT, "cpu")
+    score = Score(ScoreCfg(), N, NAMES, 8, DT, "cpu")
     score.set(torch.tensor([0]), torch.tensor([[1000]]), torch.tensor([[[0, -1]]]), torch.tensor([[[0.3, 0.0]]]))
     matcher = HitMatcher(HitMatcherCfg(early_fail_s=0.0), score, DRUM_OF_ZONE, 8, DT)
     matcher.begin()
@@ -293,8 +291,8 @@ def no_hits(env, stick, drum):
 
 def test_hit_in_the_last_step_of_the_episode():
     run = Run([(1000, 0)])
-    end = int(run.score.end_tick[0])  # 1500: last hit + tail
-    assert end == 1500
+    end = int(run.score.end_tick[0])  # last hit + tail
+    assert end == 1000 + run.score.tail_ticks
     run.play({}, end - 10)
     run.play({end: [hit(LEFT, 0)]}, end)  # the last policy step; the environment resets after it
     assert (run.matcher.correct_count[0], run.matcher.wrong_count[0], run.matcher.missed_count[0]) == (0, 1, 0)
@@ -319,7 +317,7 @@ def test_bad_settings_are_refused():
             HitMatcherCfg(min_hit_speed=value)
         with pytest.raises(ValueError):
             HitMatcherCfg(early_fail_s=value)
-    score = Score(ScoreCfg(), N, NAMES, POS, HAND_POS, DT, "cpu")
+    score = Score(ScoreCfg(), N, NAMES, 8, DT, "cpu")
     for dt in (0.0, -0.001, float("nan")):
         with pytest.raises(ValueError):
             HitMatcher(HitMatcherCfg(), score, DRUM_OF_ZONE, 8, dt)

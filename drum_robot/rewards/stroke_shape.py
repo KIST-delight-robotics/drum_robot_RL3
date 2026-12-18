@@ -12,7 +12,7 @@
 
 import torch
 
-from drum_robot.tasks.score.score import Score
+from drum_robot.tasks.score import Score
 
 TERMS = []
 SWING_WINDOW_S = 0.3

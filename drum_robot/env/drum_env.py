@@ -34,7 +34,7 @@ from drum_robot.state import stick_state
 from drum_robot.state.joint_work import JointWork
 from drum_robot.tasks.hit_detector import HitDetector
 from drum_robot.tasks.hit_matcher import HitMatcher
-from drum_robot.tasks.score.score import Score, parts_of
+from drum_robot.tasks.score import Score
 
 # What is kept of every physics step of a policy step: buffer name -> field of StickHits.
 EVENT_FIELDS = {
@@ -167,24 +167,15 @@ class DrumEnv:
         self.observation = Observation(cfg.observation, self.robot, self.joint_ids, self.num_envs,
                                        drum_pos, self.detector.drum_normal, joint_limits=self.usd_joint_limits)
         # What to play: a new score for an environment at each of its resets. The
-        # observation gets the next hit times from it as tensors.
-        if parts_of(cfg.score)[0][1].future_hits != cfg.observation.future_events:
-            raise ValueError("ScoreCfg.future_hits and ObservationCfg.future_events differ")
-        # The score gives every hit to a hand, by where the drums are and where the sticks
-        # start: put the robot at its start pose to read the tips.
-        self.robot.write_joint_state_to_sim(self.default_joint_pos, torch.zeros_like(self.default_joint_pos))
-        self.sim.forward()
-        origin = self.scene.env_origins[0]
-        start_tips = stick_state.tip_position(self.robot, self.tip_ids)[0] - origin  # (2, 3)
-        self.score = Score(cfg.score, self.num_envs, drum_names, self.detector.drum_pos[0] - origin, start_tips,
-                           self.physics_dt, self.device)
+        # observation gets the next hits of each hand from it as tensors.
+        self.score = Score(cfg.score, self.num_envs, drum_names, cfg.observation.future_events, self.physics_dt, self.device)
         # Which hits answered which targets of the score; `matcher` holds the events of the
         # last policy step (correct, wrong, missed).
         self.matcher = HitMatcher(cfg.matcher, self.score, self.detector.drum_of_zone, len(drum_names), self.physics_dt)
         # The settings of the two have to fit each other.
         tolerance = self.matcher.tolerance_ticks
         if self.score.tail_ticks < tolerance:
-            raise ValueError("ScoreCfg.tail_s is shorter than HitMatcherCfg.timing_tolerance_s: "
+            raise ValueError("StageCfg.tail_s is shorter than HitMatcherCfg.timing_tolerance_s: "
                              "the episode would end before the last target can be answered or missed")
         if self.score.min_interval_ticks <= 2 * tolerance:
             raise ValueError("The shortest interval of the score is not longer than twice HitMatcherCfg.timing_tolerance_s: "

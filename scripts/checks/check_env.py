@@ -22,7 +22,6 @@ import torch
 
 from drum_robot.env.drum_env import EVENT_FIELDS, DrumEnv
 from drum_robot.env.env_cfg import DrumEnvCfg
-from drum_robot.tasks.score.score import replace_all
 from drum_robot.sensors.contact_cfg import STICK_PARTS, ZONES
 from drum_robot.state import stick_state
 
@@ -59,7 +58,7 @@ STRIKE_STEPS = 60  # policy steps: the arms first have to travel there from the 
 def main():
     cfg = DrumEnvCfg(num_envs=args.num_envs, episode_length_s=EPISODE_S)
     if args.max_hits is not None:
-        cfg.score = replace_all(cfg.score, max_hits=args.max_hits)
+        cfg.score = dataclasses.replace(cfg.score, max_hits=args.max_hits)
     env = DrumEnv(cfg)
     n, a, d = env.num_envs, env.num_actions, env.cfg.decimation
     robot = env.robot

@@ -37,24 +37,12 @@ parser.add_argument("--reward", type=str, nargs="+", default=[], metavar="NAME=V
                     help="Settings of RewardCfg to change for this run, e.g. action_rate=-0.001.")
 parser.add_argument("--shaping_decay", type=int, nargs=2, default=None, metavar=("START", "END"),
                     help="Iterations between which the shaping reward goes from all to none; default: all of it throughout.")
-parser.add_argument("--kinds", type=str, nargs="+", default=None,
-                    help="Kinds of score to play, with the same share each; default: as in env_cfg.py.")
-parser.add_argument("--drums", type=str, nargs="+", default=None, help="Play these drums only; default: all.")
-parser.add_argument("--quarter_notes", type=float, default=None,
-                    help="Share of the repeat and rudiment scores in quarter notes (0.6 s) and not eighths; default: as in env_cfg.py.")
-parser.add_argument("--bpm", type=int, nargs="+", default=None, help="Tempi of the patterns, one drawn per score; default: as in ScoreCfg.")
-parser.add_argument("--notes", type=int, nargs="+", default=None,
-                    help="Note values of repeats and rudiments in notes per beat (1 quarter, 2 eighth, 4 sixteenth), one drawn per score.")
 parser.add_argument("--stage", type=int, nargs="+", default=None,
-                    help="Play the scores of these stages (tasks/score/stages.py), mixed; the score options below change them all.")
+                    help="Play the scores of these stages (tasks/stages), mixed; default: stage 1. --lead_in, --reveal, --tail change them all.")
 parser.add_argument("--stage_weights", type=float, nargs="+", default=None, help="Share of each stage of --stage; default: the same.")
-parser.add_argument("--score_files", type=str, nargs="+", default=None,
-                    help="Score files or folders of them (data/songs/, tasks/score/score_file.py), mixed with --stage if given.")
-parser.add_argument("--files_weight", type=float, default=1.0, help="Share of --score_files in the mix with --stage; default 1, as one stage.")
-parser.add_argument("--repeat_hands", type=str, default=None, choices=("turns", "one"), help="Hands of a repeat; default: turns.")
-parser.add_argument("--lead_in", type=float, default=None, help="Time before the first hit of a score [s]; default: as in ScoreCfg.")
-parser.add_argument("--reveal", type=float, default=None, help="Show the hits from this long before the first one [s]; default: from the start.")
-parser.add_argument("--tail", type=float, default=None, help="Time after the last hit of a score [s]; default: as in ScoreCfg.")
+parser.add_argument("--lead_in", type=float, default=None, help="Time before the first hit of a score [s]; default: as in StageCfg.")
+parser.add_argument("--reveal", type=float, default=None, help="Show the hits from this long before the first one [s]; default: as in StageCfg.")
+parser.add_argument("--tail", type=float, default=None, help="Time after the last hit of a score [s]; default: as in StageCfg.")
 parser.add_argument("--learning_rate", type=float, default=None, help="Learning rate at the start; default: as in ppo_cfg.py.")
 parser.add_argument("--entropy_coef", type=float, default=None, help="Weight of the entropy bonus; default: as in ppo_cfg.py.")
 parser.add_argument("--gpus", type=int, nargs="+", default=None, help="GPUs to train on, as nvidia-smi numbers them; default: the one of --device.")
@@ -87,15 +75,12 @@ import torch
 
 from drum_robot.env.drum_env import DrumEnv
 from drum_robot.env.env_cfg import DrumEnvCfg
-from drum_robot.tasks.score import stages
-from drum_robot.tasks.score.score import replace_all
+from drum_robot.tasks import stages
 
 
-def score_settings(mix):
-    """The score settings for settings.json: one ScoreCfg, or its parts with their weights."""
-    if dataclasses.is_dataclass(mix):
-        return dataclasses.asdict(mix)
-    return [{"weight": weight, **dataclasses.asdict(cfg)} for weight, cfg in mix]
+def score_settings(cfg):
+    """The score settings for settings.json: the stages with their weights, and the rest."""
+    return {**dataclasses.asdict(cfg), "stages": [{"weight": weight, **dataclasses.asdict(stage)} for weight, stage in cfg.stages]}
 
 from drum_robot.rl.rsl_rl_env import RslRlEnv
 from drum_robot.rl.runner import Runner
@@ -109,26 +94,15 @@ torch.manual_seed(seed)
 env_cfg = DrumEnvCfg(num_envs=args.num_envs)
 env_cfg.sim.device = args.device  # --device of the app launcher, e.g. cuda:1 for the second GPU
 env_cfg.waist_follow = args.waist_follow
-score = {"seed": seed}
-if args.kinds:
-    score["kind_weights"] = {kind: 1.0 for kind in args.kinds}
-if args.drums:
-    score["drums"] = args.drums
-if args.quarter_notes is not None:
-    score["quarter_note_probability"] = args.quarter_notes
-if args.bpm:
-    score["bpm_values"] = tuple(args.bpm)
-if args.notes:
-    score["note_values"] = tuple(args.notes)
-if args.repeat_hands:
-    score["repeat_hands"] = args.repeat_hands
+score = {}
 if args.lead_in is not None:
     score["lead_in_s"] = args.lead_in
 if args.reveal is not None:
     score["reveal_s"] = args.reveal
 if args.tail is not None:
     score["tail_s"] = args.tail
-env_cfg.score = replace_all(stages.score_mix(env_cfg.score, args.stage, args.stage_weights, args.score_files, args.files_weight), **score)
+mix = stages.mix(args.stage, args.stage_weights) if args.stage else env_cfg.score.stages
+env_cfg.score = dataclasses.replace(env_cfg.score, stages=stages.replace_all(mix, **score), seed=seed)
 env_cfg.reward = dataclasses.replace(env_cfg.reward, **{name: float(value) for name, value in (item.split("=") for item in args.reward)})
 train_cfg = ppo_cfg()
 if args.learning_rate is not None:

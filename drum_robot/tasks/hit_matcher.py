@@ -34,7 +34,7 @@ import math
 import torch
 
 from drum_robot.tasks.hit_matcher_cfg import HitMatcherCfg
-from drum_robot.tasks.score.score import NO_TICK, Score
+from drum_robot.tasks.score import NO_TICK, Score
 
 _NEVER = torch.iinfo(torch.int64).max  # rank of a target that a hit cannot answer
 

@@ -10,9 +10,9 @@ import math
 import torch
 
 from drum_robot.rewards.reward_cfg import RewardCfg
-from drum_robot.tasks.score.common.waist_reach import PREFERRED_MODE, WAIST_REACH
+from drum_robot.tasks.rules import PREFERRED_MODE, WAIST_REACH
 from drum_robot.tasks.hit_matcher import HitMatcher
-from drum_robot.tasks.score.score import Score
+from drum_robot.tasks.score import Score
 
 TERMS = ["waist", "waist_motion"]
 STATS = {

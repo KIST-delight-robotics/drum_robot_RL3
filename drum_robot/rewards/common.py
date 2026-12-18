@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING
 import torch
 
 if TYPE_CHECKING:
-    from drum_robot.tasks.score.score import Score
+    from drum_robot.tasks.score import Score
 
 
 def target_speed(cfg, intensity: torch.Tensor) -> torch.Tensor:
