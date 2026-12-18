@@ -133,7 +133,8 @@ def test_wrist_power_cut_keeps_the_dc_motor_limits():
 
 
 def test_wrists_do_not_bend_the_stick_down(env):
-    for name, (low, high) in {"left_wrist": (-100.0, -10.0), "right_wrist": (10.0, 100.0)}.items():
+    for name, (low, high) in {"left_wrist": (-100.0, -10.0), "right_wrist": (10.0, 100.0),
+                              "left_elbow": (10.0, 140.0), "right_elbow": (-140.0, -10.0)}.items():
         i = env.joint_names.index(name)
         assert env.joint_low[i].item() == pytest.approx(math.radians(low), abs=1e-4)
         assert env.joint_high[i].item() == pytest.approx(math.radians(high), abs=1e-4)

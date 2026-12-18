@@ -54,8 +54,10 @@ WAIST_JOINT_TO_LINK = 0.0755
 # down). Down is + for the left wrist and - for the right (checked in the simulator). With
 # this, the pads are reached from above with the stick at 10 to 30 deg to the head, and the
 # cymbals from the side at their edge; from above, the hi-hat, the ride and the left crash are
-# not (static reach, scripts in docs/robot_physics.md, 2026-12-16).
-JOINT_LIMITS_DEG = {"left_wrist": (-100.0, -10.0), "right_wrist": (10.0, 100.0)}
+# not (static reach, scripts in docs/robot_physics.md, 2026-12-16). The elbows stop 10 deg
+# short of straight (0 deg), so that an arm is never locked out.
+JOINT_LIMITS_DEG = {"left_wrist": (-100.0, -10.0), "right_wrist": (10.0, 100.0),
+                    "left_elbow": (10.0, 140.0), "right_elbow": (-140.0, -10.0)}
 
 DRUM_ROBOT_CFG = ArticulationCfg(
     spawn=sim_utils.UsdFileCfg(
