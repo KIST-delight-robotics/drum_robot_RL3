@@ -46,6 +46,7 @@ class Aim:
     toward: torch.Tensor        # (N, 2, 3) unit, from a pad's centre towards the waist; 0 for a cymbal
     tick: torch.Tensor          # hit tick of the next hit, -1 if none: tells one hit from the next
     interval: torch.Tensor      # T: from the hand's hit before to the next [s], inf if none (Score.interval)
+    rest: torch.Tensor          # how long the hand rests before the next hit [quarter notes], inf if none (Score.rest)
 
 
 def find(score: Score, tip_pos: torch.Tensor, drum_pos: torch.Tensor, drum_normal: torch.Tensor, drum_radius: torch.Tensor,
@@ -68,7 +69,7 @@ def find(score: Score, tip_pos: torch.Tensor, drum_pos: torch.Tensor, drum_norma
         cymbal = side.norm(dim=-1) > 0.5
     toward = torch.zeros_like(tip_pos) if toward is None else toward.gather(1, index)
     return Aim(drum, has_hit, score.time_to_hit[:, 0], radius, cymbal, side, to_centre, normal, toward,
-               score.next_tick[:, 0], score.interval)
+               score.next_tick[:, 0], score.interval, score.rest)
 
 
 def check(cfg, above_zero=(), at_least_zero=()):

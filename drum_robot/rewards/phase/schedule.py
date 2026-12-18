@@ -1,18 +1,20 @@
 """r_phase: what each hand should do, by its phase, weighed by time into one term.
 
-When each phase counts: per hand, by the time tau to its next hit (scheduled) and the interval
-T from its previous hit (Score.interval; infinite for its first). `Schedule.weigh`, S = smoothstep,
-times in ScheduleCfg:
+When each phase counts: per hand, by the time tau to its next hit (scheduled), the interval
+T from its previous hit (Score.interval; infinite for its first) and the rest R before it, in
+quarter notes, whatever the tempo (Score.rest; infinite before its first). `Schedule.weigh`,
+S = smoothstep, times in ScheduleCfg:
     T_S = min(T, stroke_time)                   the stroke begins
     T_D = min(down_time, down_ratio * T_S)      the downstroke takes over
-    a = S((approach_time - tau) / idle_blend)   if T >= idle_interval, else 1; 0 without a hit
+    a = S((approach_time - tau) / idle_blend)   if R >= idle_rest, else 1; 0 without a hit
     b = S((T_S - tau) / ab_blend)               ab_blend = max(min(ab_blend, ab_ratio * T_S), min_blend)
     c = S((T_D - tau) / bd_blend)               bd_blend = max(min(bd_blend, bd_ratio * T_D), min_blend)
     w_idle = 1 - a, w_approach = a (1 - b), w_backswing = a b (1 - c), w_downstroke = a b c
     w_strike = a * Strike.weight (60 to 10 ms)
+    w_idle_eff = w_idle * (k + (1 - k) * w_idle of the other hand)   k = single_hand_idle_scale
 
 What each pays (`Schedule.compute`, weights in ScheduleCfg):
-    idle        -r_idle * dt * w_idle * E_idle
+    idle        -r_idle * dt * w_idle_eff * E_idle
     approach    r_approach * (gamma Phi_t - Phi_(t-1)), Phi = -a d, every step with a hit ahead
     strike      r_strike * dt * w_strike * Q_strike
     backswing   r_backswing * (Q_back(H_t) - Q_back(H_prev)), pads, tracked from T_S
@@ -52,7 +54,9 @@ class ScheduleCfg:
     r_downstroke: float = 0.3   # for the downward speed reaching the target, as progress
 
     # Times [s] of `Schedule.weigh`: tau to the next hit, T between a hand's hits.
-    idle_interval: float = 1.5  # a hand idles only between hits at least this far apart
+    # A hand idles only when it rests at least this long before its next hit [quarter notes,
+    # rests of any length added up], whatever the tempo; shorter rests it waits at the drum.
+    idle_rest: float = 8.0
     approach_time: float = 0.8  # idle hands to approach here
     idle_blend: float = 0.1
     stroke_time: float = 0.24   # longest stroke
@@ -63,6 +67,9 @@ class ScheduleCfg:
     bd_blend: float = 0.04
     bd_ratio: float = 0.4
     min_blend: float = 0.02     # two policy steps
+    # A resting hand's idle penalty and action-rate weight while the other hand plays: k of
+    # them, all while both rest (`effective_idle`). 0 to 1.
+    single_hand_idle_scale: float = 0.3
 
     idle: idle.IdleCfg = field(default_factory=idle.IdleCfg)
     approach: approach.ApproachCfg = field(default_factory=approach.ApproachCfg)
@@ -82,18 +89,20 @@ class ScheduleCfg:
                 raise ValueError(f"ScheduleCfg.{name} = {getattr(self, name)!r}: expected a value above 0")
         if not self.down_time < self.stroke_time < self.approach_time - self.idle_blend:
             raise ValueError("ScheduleCfg: needs down_time < stroke_time < approach_time - idle_blend")
-        if not self.approach_time < self.idle_interval:
-            raise ValueError("ScheduleCfg: approach_time has to be below idle_interval")
+        if isinstance(self.idle_rest, bool) or not isinstance(self.idle_rest, (int, float)) or not self.idle_rest > 0:
+            raise ValueError(f"ScheduleCfg.idle_rest = {self.idle_rest!r}: expected a number of quarter notes above 0")
         if not (self.down_ratio <= 1 and self.ab_ratio <= 1 and self.bd_ratio <= 1):
             raise ValueError("ScheduleCfg: the ratios have to be at most 1")
         if list(self.metric_bins) != sorted(self.metric_bins) or not all(0 < b < 1 for b in self.metric_bins):
             raise ValueError("ScheduleCfg: metric_bins have to ascend, between 0 and 1")
+        if not 0 <= self.single_hand_idle_scale <= 1 or isinstance(self.single_hand_idle_scale, bool):
+            raise ValueError(f"ScheduleCfg.single_hand_idle_scale = {self.single_hand_idle_scale!r}: expected a number from 0 to 1")
         if self.strike.aim_start > self.stroke_time:
             raise ValueError("ScheduleCfg: strike.aim_start has to be at most stroke_time")
 
 
 WEIGHT_NAMES = ("r_idle", "r_approach", "r_strike", "r_backswing", "r_downstroke")
-TIME_NAMES = ("idle_interval", "approach_time", "idle_blend", "stroke_time", "down_time", "down_ratio", "ab_blend",
+TIME_NAMES = ("approach_time", "idle_blend", "stroke_time", "down_time", "down_ratio", "ab_blend",
               "ab_ratio", "bd_blend", "bd_ratio", "min_blend")
 
 
@@ -112,7 +121,7 @@ STATS = {f"{name}_{side}": "env" for side in ("left", "right")
 STATS.update({"approach_centre": "env", "phase_idle": "env", "phase_approach": "env", "phase_strike": "env",
               "phase_backswing": "env", "phase_downstroke": "env"})
 # Sum over both hands of each phase weight (the mean per hand step is this / (2 * steps)).
-WEIGHTS = ("idle", "approach", "backswing", "downstroke", "strike")
+WEIGHTS = ("idle", "idle_effective", "approach", "backswing", "downstroke", "strike")
 STATS.update({f"weight_{name}": "env" for name in WEIGHTS})
 STROKE = ("hits", "back_h", "back_q", "back_in_range", "back_below", "back_above", "back_apex_time", "back_time", "back_paid",
           "back_start_in_range", "back_start_h", "down_contact", "down_peak", "down_eta", "down_q", "down_peak_time",
@@ -120,6 +129,13 @@ STROKE = ("hits", "back_h", "back_q", "back_in_range", "back_below", "back_above
 STROKE_BINS = ("hits", "back_h", "back_in_range", "back_q", "down_eta", "down_q")
 STATS.update({f"stroke_{name}": "env" for name in STROKE})
 STATS.update({f"stroke_{name}_bin": "bin" for name in STROKE_BINS})
+
+
+def effective_idle(w_idle: torch.Tensor, k: float) -> torch.Tensor:
+    """The idle weight the idle penalty and the action rate use, (..., 2) left and right:
+    w_idle * (k + (1 - k) * the other hand's w_idle). Both resting: w_idle; the other hand
+    playing: k * w_idle."""
+    return w_idle * (k + (1.0 - k) * w_idle.flip(dims=(-1,)))
 
 
 # The parts of a hand's time the outside tells apart (Schedule.segments): metrics only.
@@ -142,22 +158,24 @@ class Schedule:
         self.bins = torch.tensor(cfg.metric_bins, device=device)
         self.num_envs = num_envs
         # The weights of the last step, (N, 2) each; outside, read through `segments`.
-        self.weights = self.weigh(torch.full((num_envs, 2), math.inf, device=device),
-                                  torch.zeros(num_envs, 2, device=device), torch.zeros(num_envs, 2, device=device))
+        self.weights = self.weigh(torch.full((num_envs, 2), math.inf, device=device), torch.zeros(num_envs, 2, device=device),
+                                  torch.zeros(num_envs, 2, device=device), torch.full((num_envs, 2), math.inf, device=device))
+        self.weights["idle_effective"] = effective_idle(self.weights["idle"], cfg.single_hand_idle_scale)
 
     def place(self, snare_pos: torch.Tensor, snare_radius: float, snare_normal: torch.Tensor, waist_pos: torch.Tensor):
         """Where the snare and the waist are: the idle points (Idle.place). Once, after building."""
         self.idle.place(snare_pos, snare_radius, snare_normal, waist_pos)
 
-    def weigh(self, interval: torch.Tensor, tau: torch.Tensor, has_hit: torch.Tensor) -> dict:
+    def weigh(self, interval: torch.Tensor, tau: torch.Tensor, has_hit: torch.Tensor, rest: torch.Tensor) -> dict:
         """(N, 2) each: w_idle, w_approach, w_backswing, w_downstroke, and stroke_start (T_S).
-        interval: T [s], inf for a hand's first hit. tau: time to the next hit [s]."""
+        interval: T [s], inf for a hand's first hit. tau: time to the next hit [s]. rest: R
+        [quarter notes], inf for a hand's first hit."""
         s = self.cfg
         t_s = interval.clamp(max=s.stroke_time)
         t_d = torch.minimum(torch.full_like(t_s, s.down_time), s.down_ratio * t_s)
         ab = (s.ab_ratio * t_s).clamp(min=s.min_blend, max=s.ab_blend)
         bd = (s.bd_ratio * t_d).clamp(min=s.min_blend, max=s.bd_blend)
-        a = torch.where(interval >= s.idle_interval, smoothstep((s.approach_time - tau) / s.idle_blend), 1.0) * has_hit
+        a = torch.where(rest >= s.idle_rest, smoothstep((s.approach_time - tau) / s.idle_blend), 1.0) * has_hit
         b = smoothstep((t_s - tau) / ab)
         c = smoothstep((t_d - tau) / bd)
         return {"idle": 1.0 - a, "approach": a * (1.0 - b), "backswing": a * b * (1.0 - c), "downstroke": a * b * c,
@@ -166,9 +184,11 @@ class Schedule:
     @property
     def segments(self) -> dict:
         """What the outside reads of the phases: each hand's weight of each of SEGMENTS in the
-        last step, (N, 2) each, summing to 1."""
+        last step, (N, 2) each, summing to 1; and "idle_effective" (`effective_idle`), not one of
+        them."""
         w = self.weights
-        return {"idle": w["idle"], "approach": w["approach"], "stroke": w["backswing"] + w["downstroke"]}
+        return {"idle": w["idle"], "approach": w["approach"], "stroke": w["backswing"] + w["downstroke"],
+                "idle_effective": w["idle_effective"]}
 
     def reset(self, env_ids: torch.Tensor):
         self.approach.reset(env_ids)
@@ -187,8 +207,9 @@ class Schedule:
         physics steps, "tip_pos", "tip_vel" (D, N, 2, 3) and "tip_onset" (D, N, 2).
         drum_pos: (N, M, 3), drum_normal: (M, 3), drum_radius: (M,)."""
         c = s = self.cfg
-        w = self.weigh(aim.interval, aim.time, aim.has_hit.float())
+        w = self.weigh(aim.interval, aim.time, aim.has_hit.float(), aim.rest)
         w["strike"] = w["a"] * self.strike.weight(aim)
+        w["idle_effective"] = effective_idle(w["idle"], c.single_hand_idle_scale)
         w_idle, w_approach, w_strike = w["idle"], w["approach"], w["strike"]
         self.weights = w
         e_idle = self.idle.excess(tip_pos)
@@ -212,7 +233,7 @@ class Schedule:
         struck = win.active & win.pad & (struck_tick >= 0) & (struck_tick == win.tick)
         q_down, eta, peak, peak_time = self.downstroke.quality(contact)
 
-        part_idle = -0.5 * c.r_idle * policy_dt * (w_idle * e_idle).sum(dim=1)
+        part_idle = -0.5 * c.r_idle * policy_dt * (w["idle_effective"] * e_idle).sum(dim=1)
         part_approach = 0.5 * c.r_approach * shaped.sum(dim=1)
         part_strike = 0.5 * c.r_strike * policy_dt * (w_strike * q_strike).sum(dim=1)
         part_backswing = c.r_backswing * lift.sum(dim=1)

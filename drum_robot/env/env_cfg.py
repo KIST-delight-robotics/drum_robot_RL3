@@ -49,11 +49,6 @@ class DrumEnvCfg:
     target_lead_scale: dict[str, float] = {"arm": 3.0}
     target_lead_full_range: list[str] = ["wrist"]
 
-    # True: the waist is not the policy's. It turns to the angle of the reward's waist mode
-    # (Reward.waist.goal), at no more than waist_follow_rate. The action keeps its size; its
-    # waist entry is not used. A first value, not tuned.
-    waist_follow: bool = False
-    waist_follow_rate: float = 3.0  # [rad/s]
     # What follows each physics step (stick state, hit detector, hit matcher) is recorded as
     # a CUDA graph and replayed (step_graph.py). Same results; off on the CPU. Turn it off to
     # step through that code or to change it while it runs.

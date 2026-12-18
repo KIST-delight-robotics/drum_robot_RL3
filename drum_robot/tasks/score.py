@@ -59,43 +59,50 @@ def sheet2tensor(sheets: list[Sheet], drum_names: list[str], physics_dt: float, 
     every hit time. max_hits: more hit times in one sheet are an error.
 
     Returns ticks (n, K) ascending, NO_TICK after the last; drum (n, K, 2), -1 = none;
-    intensity (n, K, 2); lengths (n,). K: the most hit times of any of the sheets."""
+    intensity (n, K, 2); lengths (n,); rest (n, K, 2): how long the hand rests before the hit, in
+    quarter notes, from the end of its note before (its start plus its written length), inf for
+    its first, 0 where it does not play. K: the most hit times of any of the sheets."""
     if not sheets:
         raise ValueError("sheet2tensor: no sheets")
     index = {name: i for i, name in enumerate(drum_names)}
     rows = []
     for number, sheet in enumerate(sheets):
-        hits = {}  # start -> [drum, drum], [intensity, intensity]
+        hits = {}  # start -> [drum, drum], [intensity, intensity], [rest, rest]
+        free = [None, None]  # where each hand's last note ends, in quarter notes
         for start, track, note in sheet.notes():
             if note.instrument not in index:
                 raise ValueError(f"sheet {number}: track {track!r}: no drum {note.instrument!r}; the drums are {drum_names}")
             if note.hand not in HAND_INDEX:
                 raise ValueError(f"sheet {number}: track {track!r}: a note at {start} has no hand")
-            drum, hard = hits.setdefault(start, ([-1, -1], [0.0, 0.0]))
+            drum, hard, rest = hits.setdefault(start, ([-1, -1], [0.0, 0.0], [0.0, 0.0]))
             hand = HAND_INDEX[note.hand]
             if drum[hand] >= 0:
                 raise ValueError(f"sheet {number}: two notes of hand {note.hand} at {start}")
             drum[hand], hard[hand] = index[note.instrument], float(note.intensity)
+            rest[hand] = math.inf if free[hand] is None else max(0.0, float(start - free[hand]))
+            free[hand] = start + note.length
         if not hits:
-            hits[sheet.length] = ([-1, -1], [0.0, 0.0])
+            hits[sheet.length] = ([-1, -1], [0.0, 0.0], [0.0, 0.0])
         if max_hits is not None and len(hits) > max_hits:
             raise ValueError(f"sheet {number} has {len(hits)} hit times, more than max_hits = {max_hits}")
         starts = sorted(hits)
         ticks = [lead_ticks + round(sheet.tempo.seconds(start) / physics_dt) for start in starts]
         if any(b <= a for a, b in zip(ticks, ticks[1:])):
             raise ValueError(f"sheet {number}: two hit times fall on the same physics tick")
-        rows.append((ticks, [hits[s][0] for s in starts], [hits[s][1] for s in starts]))
+        rows.append((ticks, [hits[s][0] for s in starts], [hits[s][1] for s in starts], [hits[s][2] for s in starts]))
 
     n, size = len(rows), max(len(r[0]) for r in rows)
     ticks = torch.full((n, size), NO_TICK, dtype=torch.int64)
     drum = torch.full((n, size, 2), -1, dtype=torch.int64)
     intensity = torch.zeros(n, size, 2)
+    rest = torch.zeros(n, size, 2)
     lengths = torch.tensor([len(r[0]) for r in rows], dtype=torch.int64)
-    for i, (t, d, h) in enumerate(rows):
+    for i, (t, d, h, r) in enumerate(rows):
         ticks[i, :len(t)] = torch.tensor(t, dtype=torch.int64)
         drum[i, :len(t)] = torch.tensor(d, dtype=torch.int64)
         intensity[i, :len(t)] = torch.tensor(h)
-    return ticks.to(device), drum.to(device), intensity.to(device), lengths.to(device)
+        rest[i, :len(t)] = torch.tensor(r)
+    return ticks.to(device), drum.to(device), intensity.to(device), lengths.to(device), rest.to(device)
 
 
 class Score:
@@ -118,6 +125,7 @@ class Score:
         self.hit_ticks = torch.full((num_envs, size), NO_TICK, dtype=torch.int64, device=device)  # (N, S)
         self.drum_ids = torch.full((num_envs, size, 2), -1, dtype=torch.int64, device=device)  # (N, S, 2)
         self.intensity = torch.zeros(num_envs, size, 2, device=device)  # (N, S, 2)
+        self.rest_before = torch.zeros(num_envs, size, 2, device=device)  # (N, S, 2) quarter notes, sheet2tensor
         self.score_length = torch.zeros(num_envs, dtype=torch.int64, device=device)  # (N,) hit times in use
         self.end_tick = torch.zeros(num_envs, dtype=torch.int64, device=device)  # (N,) last hit + tail
         self.part = torch.zeros(num_envs, dtype=torch.int64, device=device)  # (N,) the stage of the mix, -1 = given
@@ -134,7 +142,7 @@ class Score:
         for index, (weight, stage) in enumerate(cfg.stages):
             pool = sheet2tensor(stage.module.sheets(), drum_names, physics_dt, self.lead_ticks[index], size, device)
             self.pools.append(pool)
-            ticks, _, _, lengths = pool
+            ticks, _, _, lengths, _ = pool
             if weight > 0 and ticks.shape[1] > 1:
                 used = torch.arange(1, ticks.shape[1], device=ticks.device) < lengths[:, None]
                 gaps.append(int(torch.where(used, ticks[:, 1:] - ticks[:, :-1], NO_TICK).min().item()))
@@ -154,6 +162,8 @@ class Score:
         self.next_tick = torch.full((num_envs, window, 2), -1, dtype=torch.int64, device=device)  # their hit ticks: which hit
         # T of each hand: from the hit before its next open hit to that hit [s], inf if none before.
         self.interval = torch.full((num_envs, 2), math.inf, device=device)
+        # How long each hand rests before its next open hit, in quarter notes (rest_before).
+        self.rest = torch.full((num_envs, 2), math.inf, device=device)
 
     # -- writing -------------------------------------------------------------------------------
 
@@ -164,20 +174,23 @@ class Score:
             part = torch.zeros(len(env_ids), dtype=torch.int64, device=self.device)
         else:
             part = torch.multinomial(self.part_weights, len(env_ids), replacement=True, generator=self.generator)
-        for index, (ticks, drum, intensity, lengths) in enumerate(self.pools):
+        for index, (ticks, drum, intensity, lengths, rest) in enumerate(self.pools):
             ids = env_ids if len(self.pools) == 1 else env_ids[part == index]
             if len(ids) == 0:
                 continue
             pick = torch.randint(len(lengths), (len(ids),), generator=self.generator, device=self.device)
-            self._store(ids, ticks[pick], drum[pick], intensity[pick], lengths[pick], part=index)
+            self._store(ids, ticks[pick], drum[pick], intensity[pick], rest[pick], lengths[pick], part=index)
 
-    def set(self, env_ids: torch.Tensor, hit_ticks: torch.Tensor, drum_ids: torch.Tensor, intensity: torch.Tensor):
+    def set(self, env_ids: torch.Tensor, hit_ticks: torch.Tensor, drum_ids: torch.Tensor, intensity: torch.Tensor,
+            rest: torch.Tensor | None = None):
         """Give the given environments this score.
 
         hit_ticks: (n, K) at least 0 and strictly ascending. drum_ids: (n, K, 2), the drum of
         the left and of the right hand, -1 = the hand does not play; at least one hand per
         hit time. intensity: (n, K, 2) from 0 to 1, 0 for a hand that does not play.
-        1 <= K <= ScoreCfg.max_hits. Checked here, as the score comes from outside;
+        rest: (n, K, 2) quarter notes the hand rests before each hit (sheet2tensor), at least 0;
+        None = inf before each hand's first hit and 0 after it, so that a hand idles only before
+        its first hit and after its last. 1 <= K <= ScoreCfg.max_hits. Checked here, as the score comes from outside;
         `generate` builds its own and does not check.
         """
         n = len(env_ids)
@@ -201,10 +214,15 @@ class Score:
             raise ValueError("intensity has to be from 0 to 1")
         if (intensity[drum_ids < 0] != 0).any():
             raise ValueError("the intensity of a hand that does not play has to be 0")
-        self._store(env_ids, hit_ticks, drum_ids, intensity, part=-1)
+        if rest is None:
+            plays = drum_ids >= 0
+            rest = torch.where(plays & (plays.long().cumsum(dim=1) == 1), math.inf, 0.0)
+        elif rest.shape != (n, hits, 2) or rest.isnan().any() or (rest < 0).any():
+            raise ValueError(f"rest {tuple(rest.shape)}: expected ({n}, {hits}, 2), at least 0")
+        self._store(env_ids, hit_ticks, drum_ids, intensity, rest.to(intensity.dtype), part=-1)
 
-    def _store(self, env_ids, ticks, drum, intensity, lengths=None, part=0):
-        """Write scores into the buffers. ticks: (n, K), drum and intensity: (n, K, 2) per
+    def _store(self, env_ids, ticks, drum, intensity, rest, lengths=None, part=0):
+        """Write scores into the buffers. ticks: (n, K), drum, intensity and rest: (n, K, 2) per
         hand, kept in that order, K <= max_hits. lengths: (n,) hit times each environment uses, counted from the
         first, at least 1; None = all K. What lies beyond is ignored and becomes padding:
         no time (NO_TICK), no drum (-1), intensity 0. part: the stage of the mix, whose tail
@@ -220,6 +238,8 @@ class Score:
         self.hit_ticks[env_ids, :hits] = torch.where(used, ticks, NO_TICK)
         self.drum_ids[env_ids, :hits] = drum
         self.intensity[env_ids, :hits] = intensity * (drum >= 0)
+        self.rest_before[env_ids] = 0.0
+        self.rest_before[env_ids, :hits] = torch.where(drum >= 0, rest, 0.0)
         self.score_length[env_ids] = lengths
         settings = max(part, 0)
         self.end_tick[env_ids] = ticks.gather(1, lengths[:, None] - 1).squeeze(1) + self.tail_by_part[settings]
@@ -246,7 +266,9 @@ class Score:
         time to a hit can be 0. `next_drum` (N, W, 2) holds the same drums as indices, -1 =
         none; `next_tick` (N, W, 2) their hit ticks, -1 = none, which tells one hit from the next
         on the same drum. `interval` (N, 2) [s]: from the hand's hit before its next open hit, in
-        the score, to that hit; inf where there is none before or no next hit. Before
+        the score, to that hit; inf where there is none before or no next hit. `rest` (N, 2):
+        how long the hand rests before its next open hit, in quarter notes (rest_before); inf
+        where there is no next hit. Before
         StageCfg.reveal_s ahead of the first hit of a score, every window is empty. This is the one place where the next hits are chosen: the observation and the
         reward both read these tensors. They are reused: the next call overwrites them.
         """
@@ -265,6 +287,7 @@ class Score:
         earlier = (self.drum_ids >= 0) & (self.hit_ticks[:, :, None] < first[:, None])
         before = torch.where(earlier, self.hit_ticks[:, :, None], -1).amax(dim=1)
         self.interval.copy_(torch.where(before >= 0, (first - before).float() * self.physics_dt, math.inf))
+        self.rest.copy_(torch.where(used[:, 0], self.rest_before.gather(1, index[:, :1]).squeeze(1), math.inf))
         self.goal_drum.zero_()
         self.goal_drum.scatter_(3, drum.clamp(min=0)[..., None], used[..., None].float())
         self.target_intensity.copy_(torch.where(used, self.intensity.gather(1, index), 0.0))

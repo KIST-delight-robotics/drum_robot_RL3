@@ -46,7 +46,6 @@ parser.add_argument("--stage", type=int, nargs="+", default=None, help="Play the
 parser.add_argument("--stage_weights", type=float, nargs="+", default=None, help="Share of each stage of --stage; default: the same.")
 parser.add_argument("--episodes", type=int, default=None, help="Stop after this many episodes; default: until the window is closed.")
 parser.add_argument("--seed", type=int, default=1)
-parser.add_argument("--waist_follow", action="store_true", help="The waist follows the drums by a rule and is not the policy's (DrumEnvCfg.waist_follow).")
 parser.add_argument("--video", action="store_true", help="Record a video at the real speed (see above); works with --headless.")
 parser.add_argument("--video_length", type=int, default=None, help="Policy steps to record; default: until the first episode ends.")
 AppLauncher.add_app_launcher_args(parser)
@@ -90,7 +89,6 @@ SHOWN = ["recall", "precision", "full_success", "timing_mae_ms", "speed_error", 
 
 env_cfg = DrumEnvCfg(num_envs=args.num_envs)
 env_cfg.sim.device = args.device  # --device of the app launcher, e.g. cuda:1 while a training uses the first GPU
-env_cfg.waist_follow = args.waist_follow
 env_cfg.score = dataclasses.replace(env_cfg.score, seed=args.seed,
                                     stages=stages.mix(args.stage, args.stage_weights) if args.stage else env_cfg.score.stages)
 

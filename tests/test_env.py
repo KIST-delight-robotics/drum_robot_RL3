@@ -684,21 +684,6 @@ def test_bad_contacts_by_zone(env):
     assert touch((left_tip, "crash_l", "edge")) == 0 and touch() == 0
 
 
-def test_waist_follows_its_mode_by_a_rule(env):
-    """With cfg.waist_follow the waist goes to the angle of the reward's mode, whatever the action asks."""
-    env.cfg.waist_follow = True
-    try:
-        env.reset()
-        action = torch.zeros(env.num_envs, env.num_actions, device=env.device)
-        action[:, env.waist_action] = -1.0  # not used
-        for _ in range(45):  # 0.45 s: before the first hit at 0.5 s, so no episode ends
-            env.step(action)
-        turned = env.robot.data.joint_pos[:, env.waist_joint]
-        assert torch.allclose(env.waist_command, env.reward.waist.goal, atol=1e-4)
-        assert torch.allclose(turned, env.waist_command, atol=0.1)
-        assert set(env.reward.waist.goal.tolist()) <= set(env.reward.waist.angles.tolist())
-        # The angles of the modes, from the drums of the scene [deg]: snare, towards the floor tom, towards the right crash.
-        assert [math.degrees(a) for a in env.reward.waist.angles.tolist()] == pytest.approx([19.10, -8.25, -17.44], abs=0.02)
-    finally:
-        env.cfg.waist_follow = False
-        env.reset()
+def test_waist_target_is_the_snare(env):
+    """The waist's target while both hands rest: the snare's angle, from the drums of the scene."""
+    assert math.degrees(env.reward.waist.angle) == pytest.approx(19.10, abs=0.02)

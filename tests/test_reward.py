@@ -9,7 +9,7 @@ import pytest
 import torch
 
 from drum_robot.rewards.reward import Reward
-from drum_robot.rewards.waist import waist_modes
+from drum_robot.rewards.waist import WaistCfg, snare_angle
 from drum_robot.rewards.reward_cfg import RewardCfg
 from drum_robot.rewards.phase import ScheduleCfg
 from test_hit_matcher import DT, LEFT, N, RIGHT, Run, hit
@@ -22,10 +22,8 @@ DRUM_POS[:, :, 0] = torch.arange(8.0)
 DRUM_NORMAL = torch.tensor([0.0, 0.0, 1.0]).repeat(8, 1)
 DRUM_RADIUS = torch.full((8,), 0.2)
 FAR = [500.0, 0.0, 0.0]
-# Made-up waist modes: angle of the waist joint per mode, and the drums that ask for 1 and 2.
-ANGLES = torch.tensor([0.3, -0.1, -0.3])
-MODES = torch.zeros(2, 8, dtype=torch.long)
-MODES[0, 3], MODES[0, 4], MODES[1, 5], MODES[1, 6] = 1, 2, 1, 2
+# Made-up angle of the waist joint towards the snare [rad].
+SNARE_ANGLE = 0.3
 # Joints of the action: the waist, then left and right in turn, as in the robot.
 # The waist 1 m behind drum 0 (the snare here): the idle points lie at x = -/+0.08 m, y = -0.04 m, 0.045 m up, free within 0.03 m.
 WAIST_POS = torch.tensor([0.0, -1.0, 0.0]).repeat(N, 1)
@@ -34,8 +32,8 @@ HAND_JOINTS = torch.tensor([[j % 2 == 1 for j in range(9)], [j > 0 and j % 2 == 
 
 def reward_of(run, left=FAR, right=FAR, resting=None, actions=None, last_actions=None, cfg=None, waist=0.3, joints=None, waist_vel=0.0, work=None, limited=None, stick_near=None, bad_contact=None):
     """Reward for the policy step `run` just played; tips of environment 0 at left and right.
-    waist: angle of the waist joint [rad]; 0.3 is the angle of mode 0."""
-    reward = Reward(cfg or RewardCfg(), run.score, run.matcher, DRUM_POS, DRUM_NORMAL, DRUM_RADIUS, ANGLES, MODES, HAND_JOINTS, 0, WAIST_POS, DT, POLICY_DT)
+    waist: angle of the waist joint [rad]; 0.3 is the snare's (SNARE_ANGLE)."""
+    reward = Reward(cfg or RewardCfg(), run.score, run.matcher, DRUM_POS, DRUM_NORMAL, DRUM_RADIUS, SNARE_ANGLE, HAND_JOINTS, 0, WAIST_POS, DT, POLICY_DT)
     run.score.future(torch.full((N,), run.tick), run.matcher.resolved())  # the next hits, as the environment does
     tips = torch.tensor(FAR).repeat(N, 2, 1)
     tips[0, 0], tips[0, 1] = torch.tensor(left), torch.tensor(right)
@@ -116,7 +114,7 @@ class Steps:
 
     def __init__(self, targets):
         self.run = Run(targets)
-        self.reward = Reward(RewardCfg(), self.run.score, self.run.matcher, DRUM_POS, DRUM_NORMAL, DRUM_RADIUS, ANGLES, MODES,
+        self.reward = Reward(RewardCfg(), self.run.score, self.run.matcher, DRUM_POS, DRUM_NORMAL, DRUM_RADIUS, SNARE_ANGLE,
                              HAND_JOINTS, 0, WAIST_POS, DT, POLICY_DT)
 
     def step(self, tick, left=FAR, right=FAR, hits=None):
@@ -140,7 +138,7 @@ def test_phase_settings():
     cfg = RewardCfg()
     assert (cfg.phase.r_idle, cfg.phase.r_approach, cfg.phase.r_strike) == (3.0, 10.0, 2.0)
     s, w = cfg.phase, cfg.phase.strike
-    assert (s.idle_interval, s.approach_time, s.idle_blend, s.stroke_time) == (1.5, 0.8, 0.1, 0.24)
+    assert (s.idle_rest, s.approach_time, s.idle_blend, s.stroke_time) == (8.0, 0.8, 0.1, 0.24)
     assert (s.down_time, s.down_ratio, s.ab_blend, s.ab_ratio, s.bd_blend, s.bd_ratio, s.min_blend) == \
         (0.12, 0.6, 0.08, 0.4, 0.04, 0.4, 0.02)
     assert (w.aim_start, w.aim_full, w.aim_end, w.aim_free) == (0.06, 0.04, 0.03, 0.01)
@@ -153,7 +151,7 @@ def test_phase_settings():
         dataclasses.replace(cfg, r_strike=6.0)
     with pytest.raises(ValueError):
         ScheduleCfg(r_approach=-1.0)
-    for bad in (dict(stroke_time=2.0), dict(min_blend=0.0), dict(down_time=0.3), dict(idle_interval=0.5), dict(ab_ratio=1.5)):
+    for bad in (dict(stroke_time=2.0), dict(min_blend=0.0), dict(down_time=0.3), dict(idle_rest=0.0), dict(ab_ratio=1.5)):
         with pytest.raises(ValueError):
             ScheduleCfg(**bad)
     for bad in (dict(aim_free=0.05), dict(v_min=0.0), dict(cymbal_margin=-0.01)):
@@ -193,7 +191,8 @@ def strike_aim(to_centre, cymbal=False, radius=0.2):
     return Aim(drum=torch.zeros(N, 2, dtype=torch.long), has_hit=torch.ones(N, 2, dtype=torch.bool), time=torch.full((N, 2), 0.035),
                radius=torch.full((N, 2), radius), cymbal=torch.full((N, 2), cymbal), side=torch.zeros(N, 2, 3), to_centre=tip,
                normal=torch.tensor([0.0, 0.0, 1.0]).repeat(N, 2, 1), toward=torch.zeros(N, 2, 3),
-               tick=torch.full((N, 2), 1000, dtype=torch.long), interval=torch.full((N, 2), math.inf))
+               tick=torch.full((N, 2), 1000, dtype=torch.long), interval=torch.full((N, 2), math.inf),
+              rest=torch.full((N, 2), math.inf))
 
 
 def test_strike_quality_in_the_region():
@@ -315,19 +314,21 @@ def test_resting_and_action_rate():
     # The left's first hit 0.99 s ahead (idle), the right with none: both at -0.01.
     assert (RewardCfg().action_rate, RewardCfg().action_rate_waiting) == (-0.002, -0.01)
     assert reward.terms["action_rate"][0].item() == pytest.approx(-0.01 * (0.01 + 0.04))
-    # 0.3 s before the left's hit it approaches (w_idle 0): its joint (5) at -0.002, the right's (2)
-    # still -0.01, and the waist (0) follows the left.
+    # 0.3 s before the left's hit it approaches (w_idle 0): its joint (5) at -0.002; the right (2)
+    # rests while the left plays, at 0.3 of the way to -0.01 (single_hand_idle_scale): -0.0044;
+    # the waist (0) follows the less resting arm, the left.
     run.play({}, 700)
     actions[0, 0] = 0.2
     actions[1], last[1] = actions[0], last[0]
     reward = reward_of(run, actions=actions, last_actions=last)
-    assert reward.terms["action_rate"][0].item() == pytest.approx(-0.002 * (0.04 + 0.04) - 0.01 * 0.01)
+    assert reward.terms["action_rate"][0].item() == pytest.approx(-0.002 * (0.04 + 0.04) - 0.0044 * 0.01)
     # Environments without a score: all wait.
     assert reward.terms["action_rate"][1].item() == pytest.approx(-0.01 * (0.04 + 0.01 + 0.04))
-    # Half way from idle to approach (0.75 s ahead): half way between the weights.
+    # Half way from idle to approach (0.75 s ahead): the left's w_idle 0.5, effective 0.5 * (0.3 +
+    # 0.7 * 1) = 0.5, -0.006; the right's effective 0.3 + 0.7 * 0.5 = 0.65, -0.0072.
     run = Run([(1000, 0)]).play({}, 250)
     reward = reward_of(run, actions=actions, last_actions=last)
-    assert reward.terms["action_rate"][0].item() == pytest.approx(-0.006 * (0.04 + 0.04) - 0.01 * 0.01, rel=1e-4)
+    assert reward.terms["action_rate"][0].item() == pytest.approx(-0.006 * (0.04 + 0.04) - 0.0072 * 0.01, rel=1e-4)
 
 
 def test_energy():
@@ -378,13 +379,15 @@ def test_idle_pose():
     def idle_of(run, **tips):
         return reward_of(run, **tips).stats["phase_idle"][0].item()
 
-    # The right hand's idle point: (0.08, -0.04, 0.045), free within 0.03 m.
+    # The right hand's idle point: (0.08, -0.04, 0.045), free within 0.03 m. The left plays, so
+    # the right's penalty is single_hand_idle_scale (0.3) of the whole.
+    one = 0.3 * per_metre
     run = Run([(1000, 0)]).play({}, 300)  # the left hand has a hit 0.7 s ahead (approach), the right nothing
     for tip in ([0.08, -0.04, 0.045], [0.08, -0.04, 0.02], [0.08, -0.04, 0.07], [0.105, -0.04, 0.045]):  # inside: 0
         assert idle_of(run, right=tip) == pytest.approx(0.0, abs=1e-9)
-    assert idle_of(run, right=[0.13, -0.04, 0.045]) == pytest.approx(0.02 * per_metre)  # 2 cm outside
-    assert idle_of(run, right=[0.08, -0.04, 0.345]) == pytest.approx(0.27 * per_metre)  # 27 cm outside: no flattening
-    assert idle_of(run, right=[-0.08, -0.04, 0.045]) == pytest.approx(0.13 * per_metre)  # the other side
+    assert idle_of(run, right=[0.13, -0.04, 0.045]) == pytest.approx(0.02 * one)  # 2 cm outside
+    assert idle_of(run, right=[0.08, -0.04, 0.345]) == pytest.approx(0.27 * one)  # 27 cm outside: no flattening
+    assert idle_of(run, right=[-0.08, -0.04, 0.045]) == pytest.approx(0.13 * one)  # the other side
     assert idle_of(run, left=[-0.08, -0.04, 0.045]) < 1e-6  # the left hand has a hit to play: nothing for it here
     stats = {name: value[0].tolist() for name, value in reward_of(run, right=[0.13, -0.04, 0.045]).stats.items()}
     assert (stats["idle_steps_left"], stats["idle_steps_right"], stats["idle_inside_right"]) == (0, 1, 0)
@@ -409,7 +412,7 @@ def test_idle_pose():
 def test_swing_of_a_stroke():
     """The window of a stroke: 0.3 s before its hit, sampled at every policy step."""
     run = Run([(1000, 0), (1600, 0)])
-    reward = Reward(RewardCfg(), run.score, run.matcher, DRUM_POS, DRUM_NORMAL, DRUM_RADIUS, ANGLES, MODES, HAND_JOINTS, 0, WAIST_POS, DT, POLICY_DT)
+    reward = Reward(RewardCfg(), run.score, run.matcher, DRUM_POS, DRUM_NORMAL, DRUM_RADIUS, SNARE_ANGLE, HAND_JOINTS, 0, WAIST_POS, DT, POLICY_DT)
     zero = torch.zeros(N, 9)
     recorded = {}
 
@@ -457,7 +460,7 @@ def test_task_and_shaping():
     def play(scale):
         run = Run([(950, None, 5), (1000, 0), (1500, 3)])  # the right hand misses its hit in this step
         run.play({1010: [hit(LEFT, 0, speed=2.0, swing=1.5), hit(RIGHT, 6)]}, 1015)
-        reward = Reward(RewardCfg(), run.score, run.matcher, DRUM_POS, DRUM_NORMAL, DRUM_RADIUS, ANGLES, MODES, HAND_JOINTS, 0, WAIST_POS, DT, POLICY_DT)
+        reward = Reward(RewardCfg(), run.score, run.matcher, DRUM_POS, DRUM_NORMAL, DRUM_RADIUS, SNARE_ANGLE, HAND_JOINTS, 0, WAIST_POS, DT, POLICY_DT)
         reward.shaping_scale = scale
         run.score.future(torch.full((N,), run.tick), run.matcher.resolved())
         tips = torch.tensor(FAR).repeat(N, 2, 1)
@@ -468,8 +471,9 @@ def test_task_and_shaping():
         return reward
 
     full, half, none = play(1.0), play(0.5), play(0.0)
-    # Every term takes part (r_phase: the right hand is idle, far from the snare).
-    assert [name for name in TASK + SHAPING if full.terms[name][0] == 0] == []
+    # Every term takes part (r_phase: the right hand is idle, far from the snare); the waist's
+    # in the environments with no score, where both hands rest (in environment 0 the left plays).
+    assert [name for name in TASK + SHAPING if full.terms[name][0] == 0] == ["waist"] and full.terms["waist"][1] != 0
     task, shaping = sum(full.terms[name] for name in TASK), sum(full.terms[name] for name in SHAPING)
     for reward, scale in ((full, 1.0), (half, 0.5), (none, 0.0)):
         assert all(torch.equal(reward.terms[name], full.terms[name]) for name in TASK + SHAPING)  # the terms without the scale
@@ -498,158 +502,65 @@ def test_what_is_counted():
     assert stats["drum_targets"] == [0, 0, 0, 1, 0, 0, 0, 0] and sum(stats["drum_correct"]) == 0
 
 
-# Waist: three modes with a fixed angle of the waist joint each (ANGLES, MODES above).
+# Waist: a target only while both hands rest, the snare's angle (SNARE_ANGLE above).
 
 
-def waist_at(run, mode, off_deg=0.0):
-    """The reward with the waist joint `off_deg` from the angle of `mode`."""
-    return reward_of(run, waist=ANGLES[mode].item() + math.radians(off_deg))
-
-
-def test_waist_modes_come_from_the_drums():
+def test_snare_angle_comes_from_the_drums():
     # The drums of drum_cfg.py, seen from above (tests/test_env.py checks the environment's own).
     drums = {"snare": (-0.125, 0.361), "floor": (0.257, 0.359), "mid": (0.216, 0.597), "high": (-0.069, 0.607),
              "hihat": (-0.380, 0.430), "ride": (0.400, 0.680), "crash_r": (0.550, 0.400), "crash_l": (-0.260, 0.700)}
     names, xy = list(drums), torch.tensor(list(drums.values()))
-    angles, table, reach = waist_modes(names, xy)
-    # Towards the snare, halfway to the floor tom, halfway to the right crash; left is positive.
-    assert [math.degrees(a) for a in angles.tolist()] == pytest.approx([19.10, -8.25, -17.44], abs=0.02)
-    asked = {(hand, name): table[h, d].item() for h, hand in enumerate(("left", "right")) for d, name in enumerate(names)}
-    others = {key: mode for key, mode in asked.items() if mode != 0}
-    assert others == {("right", "floor"): 1, ("right", "ride"): 1, ("left", "floor"): 2, ("left", "high"): 1, ("right", "crash_r"): 2,
-                      ("right", "mid"): 1, ("left", "mid"): 2}
-    mirrored = xy.clone()
-    mirrored[:, 0] = -mirrored[:, 0]
+    assert math.degrees(snare_angle(names, xy)) == pytest.approx(19.10, abs=0.02)  # left is positive
+
+
+def waist_reward(run, off_deg):
+    """The reward with the waist joint `off_deg` from the snare's angle."""
+    return reward_of(run, waist=SNARE_ANGLE + math.radians(off_deg))
+
+
+def test_waist_holds_the_snare_while_both_hands_rest():
+    cfg = RewardCfg().waist
+    assert (cfg.rest, cfg.angle_allow, cfg.angle_scale, cfg.motion) == (-2.0, math.radians(3), math.radians(15), -0.2)
     with pytest.raises(ValueError):
-        waist_modes(names, mirrored)
-
-
-def test_waist_holds_the_angle_of_its_mode():
-    cfg = RewardCfg()
-    assert (cfg.waist, cfg.waist_angle_allow, cfg.waist_angle_scale, cfg.waist_motion) == (-2.0, math.radians(3), math.radians(15), -0.2)
+        WaistCfg(angle_scale=0.0)
     step = 2.0 * POLICY_DT
-    # Left on drum 2: mode 0. Right on drum 5: mode 1. Left on drum 4: mode 2.
-    for run, mode in ((Run([(1000, 2)]).play({}, 10), 0), (Run([(1000, None, 5)]).play({}, 10), 1), (Run([(1000, 4)]).play({}, 10), 2)):
+    # Nothing to play for 3 s, and nothing at all: both hands rest, w = 1.
+    for run in (Run([(3000, 0)]).play({}, 10), Run([(3000, 0)]).play({}, 3100)):
         # Nothing within 3 degrees, then (excess / 15)^2 of the whole, the whole from 18 on.
         for off, part in ((0, 0.0), (2, 0.0), (-2.9, 0.0), (9, 0.16), (-9, 0.16), (18, 1.0), (-40, 1.0)):
-            reward = waist_at(run, mode, off)
-            assert reward.waist.mode[0] == mode and reward.waist.goal[0] == ANGLES[mode]
-            assert reward.terms["waist"][0].item() == pytest.approx(-step * part, abs=1e-6), (mode, off)
+            reward = waist_reward(run, off)
+            assert reward.stats["waist_weight"][0].item() == pytest.approx(1.0)
+            assert reward.terms["waist"][0].item() == pytest.approx(-step * part, abs=1e-6), off
             assert reward.stats["waist_error"][0].item() == pytest.approx(math.radians(abs(off)), abs=1e-5)
-            assert reward.stats["mode_steps"][0].tolist() == [float(k == mode) for k in range(3)]
-            assert reward.stats["mode_error"][0, mode].item() == pytest.approx(math.radians(abs(off)), abs=1e-5)
             assert torch.allclose(reward.total, sum(reward.terms.values()))
-    # No score: mode 0 as well, and the waist is asked to be there.
-    reward = waist_at(Run([(1000, 4)]).play({}, 10), 2)
-    assert (reward.waist.mode[1:] == 0).all() and (reward.terms["waist"][1:] == -step).all()
 
 
-def mode_of(run):
-    return reward_of(run).waist.mode[0].item()
+@pytest.mark.parametrize("targets, tick", [
+    ([(1000, 0)], 400),         # the left approaches (0.6 s ahead), the right rests
+    ([(1000, None, 0)], 400),   # the right approaches, the left rests
+    ([(1000, 0)], 900),         # the left strokes (0.1 s ahead), the right rests
+    ([(1000, 0, 1)], 400),      # both approach
+    ([(1000, 0, 1)], 900),      # both stroke
+])
+def test_waist_is_free_while_a_hand_plays(targets, tick):
+    reward = waist_reward(Run(targets).play({}, tick), 40)
+    assert reward.stats["waist_weight"][0].item() == 0.0 and reward.terms["waist"][0].item() == 0.0
+    assert (reward.terms["waist"][1:] == -2.0 * POLICY_DT).all()  # the other environments have no score: they rest
 
 
-def test_waist_mode_is_that_of_the_earlier_hit():
-    # The left on drum 4 (mode 2), the right on drum 5 (mode 1), 0.4 s apart: the earlier decides.
-    assert mode_of(Run([(1000, 4), (1400, None, 5)]).play({}, 10)) == 2
-    assert mode_of(Run([(1000, None, 5), (1400, 4)]).play({}, 10)) == 1
-    assert mode_of(Run([(1000, 2), (1400, None, 6)]).play({}, 10)) == 0  # not the larger one
-    # At the same time: the larger.
-    assert mode_of(Run([(1000, 4, 5)]).play({}, 10)) == 2
-    assert mode_of(Run([(1000, 2, 5)]).play({}, 10)) == 1
-    assert mode_of(Run([(1000, 2, 0)]).play({}, 10)) == 0
-    # The drum asks for a mode from one hand only: drum 5 from the right, not from the left.
-    assert mode_of(Run([(1000, 5)]).play({}, 10)) == 0
-    # Answered: the other hand's hit is next. Late and still to be hit: it still decides.
-    run = Run([(1000, 2), (1400, None, 6)]).play({1000: [hit(LEFT, 2)]}, 1005)
-    assert mode_of(run) == 2
-    run = Run([(1000, 4), (1400, None, 5)]).play({}, 1040)
-    assert mode_of(run) == 2
-    run.play({}, 1050)  # missed
-    assert mode_of(run) == 1
-    run.play({}, 1500)  # nothing left to play
-    assert mode_of(run) == 0
-
-
-def test_waist_takes_the_preferred_mode_then_keeps_one_that_serves_both_hands():
-    """The preferred mode of the earlier hit if it lets both hands play their next drums; else
-    the mode stays while it does; else the nearest that does."""
-    reach = torch.ones(2, D, 3, dtype=torch.bool)
-    reach[0, 4] = torch.tensor([False, True, True])  # left drum 4 (preferred 2): modes 1 and 2
-    reach[1, 5] = torch.tensor([True, True, False])  # right drum 5 (preferred 1): modes 0 and 1
-    reach[1, 6] = torch.tensor([True, False, False])  # right drum 6 (preferred 2, as in MODES): mode 0 only
-    reach[1, 6, 2] = True  # keep the preferred one playable; drum 7 below has no shared mode
-    reach[1, 7] = torch.tensor([True, False, False])
-
-    def modes(hits, ticks):
-        run = Run(hits)
-        reward = Reward(RewardCfg(), run.score, run.matcher, DRUM_POS, DRUM_NORMAL, DRUM_RADIUS, ANGLES, MODES, HAND_JOINTS, 0, WAIST_POS,
-                        DT, POLICY_DT, waist_reach=reach)
-        tips, zero = torch.tensor(FAR).repeat(N, 2, 1), torch.zeros(N, 9)
-        out = []
-        for tick in ticks:
-            run.play({}, tick)
-            run.score.future(torch.full((N,), run.tick), run.matcher.resolved())
-            reward.compute(tips, torch.zeros(N), torch.zeros(N), zero, torch.zeros(D, N, 2, dtype=torch.bool), zero, zero, zero, zero,
-                           torch.zeros(N, 3), torch.zeros(D, N, 2), torch.zeros(N, 2, 3), tips)
-            out.append(reward.waist.mode[0].item())
-        return out
-
-    # Left 4 then right 5: the first is the preferred 2 of left 4, which right 5 cannot use;
-    # mode 1 serves both, and stays.
-    assert modes([(1000, 4), (1300, None, 5)], [10, 20]) == [1, 1]
-    # Right 5 alone: its preferred mode 1; then left 4 joins in and 1 still serves: kept.
-    assert modes([(1000, None, 5), (1300, 4)], [10, 20]) == [1, 1]
-    # No mode serves left 4 and right 7: the earlier hit decides (left 4: its preferred 2).
-    assert modes([(1000, 4), (1300, None, 7)], [10]) == [2]
-    assert modes([(1000, None, 7), (1300, 4)], [10]) == [0]
-    # Left 2 (preferred 0), then right 5 (preferred 1), which mode 0 serves as well: the waist
-    # turns to 1 once right 5 is next, and does not stay at 0 (as it did before 2026-12-16).
-    assert modes([(1000, 2), (1300, None, 5)], [10, 1200]) == [0, 1]
-
-
-def test_waist_mode_changes_are_counted():
-    run = Run([(300, 2), (600, None, 6), (900, 2)])
-    # The left plays drum 2 in mode 0 only, the right drum 6 in mode 2 only: no mode serves both.
-    reach = torch.ones(2, D, 3, dtype=torch.bool)
-    reach[0, 2] = torch.tensor([True, False, False])
-    reach[1, 6] = torch.tensor([False, False, True])
-    reward = Reward(RewardCfg(), run.score, run.matcher, DRUM_POS, DRUM_NORMAL, DRUM_RADIUS, ANGLES, MODES, HAND_JOINTS, 0, WAIST_POS, DT, POLICY_DT,
-                    waist_reach=reach)
-    hits = {300: [hit(LEFT, 2)], 600: [hit(RIGHT, 6)], 900: [hit(LEFT, 2)]}
-    tips, zero = torch.tensor(FAR).repeat(N, 2, 1), torch.zeros(N, 9)
-    changes, modes = 0.0, []
-
-    def step():
-        nonlocal changes
-        run.play(hits, run.tick + 10)
-        run.score.future(torch.full((N,), run.tick), run.matcher.resolved())
-        reward.compute(tips, torch.zeros(N), torch.full((N,), -1.5), zero, torch.zeros(D, N, 2, dtype=torch.bool), zero, zero, zero, zero, torch.zeros(N, 3), torch.zeros(D, N, 2),
-                       torch.zeros(N, 2, 3), tips)
-        changes += reward.stats["waist_switches"][0].item()
-        modes.append(reward.waist.mode[0].item())
-
-    for _ in range(100):
-        step()
-    # Mode 0 for drum 2, mode 2 once it is answered, back to 0 after the right hand's hit:
-    # two changes; the first mode of the episode is not one.
-    assert modes[0] == 0 and modes[40] == 2 and modes[70] == 0 and changes == 2
-    assert reward.stats["waist_speed"][0].item() == pytest.approx(1.5)
-    run.give(0, [(run.tick + 500, 4)])
-    run.matcher.reset(torch.tensor([0]))
-    reward.reset(torch.tensor([0]))
-    assert reward.waist.mode[0] == -1 and reward.waist.goal[0] == ANGLES[0]
-    step()
-    assert modes[-1] == 2 and changes == 2  # a new episode: not a change
-
-
-def test_targets_are_counted_by_the_mode_they_ask_for():
-    # The left hits drum 3 (mode 1); the right's drum 6 (mode 2) is missed.
-    run = Run([(1000, 3, 6)]).play({1000: [hit(LEFT, 3)]}, 1005)
-    reward = reward_of(run)
-    assert reward.stats["mode_correct"][0].tolist() == [0, 1, 0] and reward.stats["mode_targets"][0].tolist() == [0, 1, 0]
-    run.play({}, 1055)
-    reward = reward_of(run)
-    assert reward.stats["mode_correct"][0].tolist() == [0, 0, 0] and reward.stats["mode_targets"][0].tolist() == [0, 0, 1]
+def test_waist_weight_is_the_smaller_idle_weight_and_changes_smoothly():
+    run = Run([(1000, 0)])
+    weights = []
+    for tick in range(100, 401, 10):  # the left's hit from 0.9 to 0.6 s ahead: from idle into approach
+        reward = waist_reward(run.play({}, tick), 40)
+        idle = reward.phase.segments["idle"][0]
+        weight = reward.stats["waist_weight"][0].item()
+        assert weight == pytest.approx(min(idle.tolist()))
+        assert reward.terms["waist"][0].item() == pytest.approx(-2.0 * POLICY_DT * weight)
+        weights.append(weight)
+    assert weights[0] == pytest.approx(1.0) and weights[-1] == pytest.approx(0.0)
+    assert all(a >= b for a, b in zip(weights, weights[1:]))
+    assert max(a - b for a, b in zip(weights, weights[1:])) < 0.5  # no jump
 
 
 # Stroke quality. The left hand's target has intensity 0.3: 1.85 m/s; the right hand's 0.7: 3.65 m/s.
@@ -724,8 +635,8 @@ def test_joint_limit():
 
 def test_waist_motion():
     run = Run([(1000, 0)]).play({}, 10)
-    assert reward_of(run, cfg=RewardCfg(waist_motion=0.0), waist_vel=2.0).terms["waist_motion"].abs().max() == 0
-    cfg = RewardCfg(waist_motion=-0.2)
+    assert reward_of(run, cfg=RewardCfg(waist=WaistCfg(motion=0.0)), waist_vel=2.0).terms["waist_motion"].abs().max() == 0
+    cfg = RewardCfg(waist=WaistCfg(motion=-0.2))
     still, slow, fast = (reward_of(run, cfg=cfg, waist_vel=v).terms["waist_motion"][0].item() for v in (0.0, 1.0, -2.0))
     assert still == 0
     assert slow == pytest.approx(-0.2 * POLICY_DT * 1.0)
@@ -734,15 +645,16 @@ def test_waist_motion():
 
 # -- phase weights (rewards/phase/schedule.py) -------------------------------------------
 
-def phase_weights(interval, tau):
+def phase_weights(interval, tau, rest=math.inf):
     from drum_robot.rewards.phase.schedule import Schedule, ScheduleCfg
     tau = torch.as_tensor(tau, dtype=torch.float32)
-    return Schedule(ScheduleCfg(), 0.5, 5.0, 1, "cpu").weigh(torch.full_like(tau, interval), tau, torch.ones_like(tau))
+    return Schedule(ScheduleCfg(), 0.5, 5.0, 1, "cpu").weigh(torch.full_like(tau, interval), tau, torch.ones_like(tau),
+                                                              torch.full_like(tau, rest))
 
 
 def test_phase_weights():
-    """Idle only between hits 1.5 s apart or more; the four stroke-side weights add up to 1; the
-    shortest blend is two policy steps."""
+    """Idle only after a rest of 8 quarter notes or more, whatever the time; the four
+    stroke-side weights add up to 1; the shortest blend is two policy steps."""
     tau = torch.linspace(1.0, -0.03, 1031)
     for T in (8.0, 1.0, 0.5, 0.25, 0.125, 0.0625, math.inf):
         w = phase_weights(T, tau)
@@ -753,9 +665,12 @@ def test_phase_weights():
     assert w["approach"].tolist()[3:6] == pytest.approx([1.0, 0.5, 0.0])
     assert w["backswing"][6].item() == pytest.approx(1.0) and w["downstroke"][7].item() == pytest.approx(0.5)
     assert w["downstroke"][9].item() == pytest.approx(1.0)
-    # 1 s apart: no idle in between, the approach from the previous hit on.
-    w = phase_weights(1.0, [0.95, 0.5])
-    assert w["idle"].tolist() == [0.0, 0.0] and w["approach"].tolist() == [1.0, 1.0]
+    # A rest under 8 quarter notes: no idle in between, however long in seconds; the approach
+    # from the previous hit on.
+    for T, rest in ((1.0, 0.0), (8.0, 7.5)):
+        w = phase_weights(T, [0.95, 0.5], rest)
+        assert w["idle"].tolist() == [0.0, 0.0] and w["approach"].tolist() == [1.0, 1.0]
+    assert phase_weights(4.0, [0.95], 8.0)["idle"].item() == 1.0
     # 62.5 ms apart: T_S = T, blends of 25 ms and 20 ms (min_blend), not shorter.
     w = phase_weights(0.0625, [0.0625, 0.05, 0.0375, 0.0275, 0.0175])
     assert w["approach"][0].item() == pytest.approx(1.0)
@@ -764,8 +679,49 @@ def test_phase_weights():
     assert w["downstroke"][4].item() == pytest.approx(1.0)
     # Without a hit: idle only.
     from drum_robot.rewards.phase.schedule import Schedule, ScheduleCfg
-    w = Schedule(ScheduleCfg(), 0.5, 5.0, 1, "cpu").weigh(torch.tensor([0.5]), torch.tensor([0.1]), torch.tensor([0.0]))
+    w = Schedule(ScheduleCfg(), 0.5, 5.0, 1, "cpu").weigh(torch.tensor([0.5]), torch.tensor([0.1]), torch.tensor([0.0]), torch.tensor([math.inf]))
     assert (w["idle"].item(), w["approach"].item(), w["backswing"].item(), w["downstroke"].item()) == (1.0, 0.0, 0.0, 0.0)
+
+
+@pytest.mark.parametrize("w_idle, effective", [
+    ((1.0, 1.0), (1.0, 1.0)),    # both rest
+    ((1.0, 0.0), (0.3, 0.0)),    # the left rests, the right plays
+    ((0.0, 1.0), (0.0, 0.3)),    # the right rests, the left plays
+    ((0.0, 0.0), (0.0, 0.0)),    # both play
+    ((1.0, 0.5), (0.65, 0.5)),   # the right on its way from idle to approach
+])
+def test_effective_idle(w_idle, effective):
+    from drum_robot.rewards.phase.schedule import effective_idle
+    assert effective_idle(torch.tensor([w_idle]), 0.3)[0].tolist() == pytest.approx(effective)
+
+
+def test_effective_idle_scale_bounds():
+    from drum_robot.rewards.phase.schedule import effective_idle
+    w = torch.tensor([[1.0, 0.0], [1.0, 0.5], [0.4, 0.7]])
+    assert torch.equal(effective_idle(w, 1.0), w)  # k = 1: as before
+    assert effective_idle(w, 0.0)[0].tolist() == [0.0, 0.0]  # k = 0: free while the other plays
+    assert ScheduleCfg().single_hand_idle_scale == 0.3
+    for k in (-0.1, 1.1):
+        with pytest.raises(ValueError):
+            ScheduleCfg(single_hand_idle_scale=k)
+
+
+def test_single_hand_idle_leaves_the_phase_weights_and_the_waist():
+    """The left approaches, the right rests (0.6 s ahead): the right's idle penalty is 0.3 of the
+    whole, with k = 0 none, with k = 1 the whole; the phase weights and the waist do not change."""
+    run = Run([(1000, 0)]).play({}, 400)
+    tip = [0.13, -0.04, 0.045]  # the right 2 cm outside its free sphere
+    out = {}
+    for k in (0.0, 0.3, 1.0):
+        cfg = RewardCfg(phase=ScheduleCfg(single_hand_idle_scale=k))
+        reward = reward_of(run, cfg=cfg, right=tip, waist=SNARE_ANGLE + 1.0)
+        seg = reward.phase.segments
+        assert seg["idle"][0].tolist() == [0.0, 1.0] and seg["idle_effective"][0].tolist() == pytest.approx([0.0, k])
+        assert reward.stats["idle_steps_right"][0].item() == 1.0  # the metrics keep the phase weight
+        assert reward.terms["waist"][0].item() == 0.0  # a hand plays: the waist is free
+        out[k] = reward.stats["phase_idle"][0].item()
+    assert out[0.0] == pytest.approx(0.0, abs=1e-9)
+    assert out[0.3] == pytest.approx(0.3 * out[1.0]) and out[1.0] == pytest.approx(-0.5 * 3.0 * POLICY_DT * 0.02)
 
 
 def test_phase_weights_apply_to_idle_approach_and_strike():
@@ -992,7 +948,8 @@ def test_new_hit_starts_a_new_stroke_window():
     aim = Aim(drum=torch.zeros(N, 2, dtype=torch.long), has_hit=torch.ones(N, 2, dtype=torch.bool), time=torch.full((N, 2), 0.3),
               radius=zeros, cymbal=torch.zeros(N, 2, dtype=torch.bool), side=torch.zeros(N, 2, 3),
               to_centre=torch.zeros(N, 2, 3), normal=torch.zeros(N, 2, 3), toward=torch.zeros(N, 2, 3),
-              tick=torch.full((N, 2), 1000, dtype=torch.long), interval=torch.full((N, 2), math.inf))
+              tick=torch.full((N, 2), 1000, dtype=torch.long), interval=torch.full((N, 2), math.inf),
+              rest=torch.full((N, 2), math.inf))
     new = win.advance(aim, torch.full((N, 2), 0.5), torch.full((N, 2), 0.2))
     assert not new[0, 0] and win.active[0, 0]  # the same hit: the window goes on
     aim.tick[0, 0] = 1100

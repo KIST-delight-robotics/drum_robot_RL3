@@ -1,6 +1,7 @@
 """tasks/score.py and tasks/stages: Sheets to hit tensors, the stages, the windows. No simulator needed."""
 
 import math
+from fractions import Fraction
 
 import pytest
 import torch
@@ -23,7 +24,7 @@ def small(stage_numbers=(1,), weights=None, **changes):
 def test_sheet2tensor_hands_at_one_start_share_a_hit_time():
     left = Track("l", (Note(QUARTER, "snare", 0.5, "L"), Rest(QUARTER), Note(QUARTER, "floor", 0.7, "L")))
     right = Track("r", (Note(QUARTER, "hihat", 0.9, "R"), Note(QUARTER, "hihat", 0.9, "R")))
-    ticks, drum, intensity, lengths = sheet2tensor([Sheet(Tempo(120), Meter(), (left, right))], NAMES, DT, lead_ticks=100)
+    ticks, drum, intensity, lengths, rest = sheet2tensor([Sheet(Tempo(120), Meter(), (left, right))], NAMES, DT, lead_ticks=100)
     assert ticks[0].tolist() == [100, 600, 1100] and lengths.tolist() == [3]
     snare, floor, hihat = NAMES.index("snare"), NAMES.index("floor"), NAMES.index("hihat")
     assert drum[0].tolist() == [[snare, hihat], [-1, hihat], [floor, -1]]
@@ -33,7 +34,7 @@ def test_sheet2tensor_hands_at_one_start_share_a_hit_time():
 def test_sheet2tensor_pads_and_refuses():
     one = Sheet(Tempo(60), Meter(), (Track("t", (Note(QUARTER, "snare", 0.5, "R"),)),))
     two = Sheet(Tempo(60), Meter(), (Track("t", (Note(QUARTER, "snare", 0.5, "R"),) * 2),))
-    ticks, drum, _, lengths = sheet2tensor([one, two], NAMES, DT)
+    ticks, drum, _, lengths, _ = sheet2tensor([one, two], NAMES, DT)
     assert lengths.tolist() == [1, 2] and ticks[0, 1] == NO_TICK and (drum[0, 1] == -1).all()
     with pytest.raises(ValueError):  # two notes of one hand at one start
         sheet2tensor([Sheet(Tempo(60), Meter(), (Track("a", (Note(QUARTER, "snare", 0.5, "R"),)),
@@ -48,7 +49,7 @@ def test_sheet2tensor_pads_and_refuses():
 
 def test_sheet_without_a_note_is_one_hit_time_at_its_end():
     rest = Sheet(Tempo(120), Meter(), (Track("t", (Rest(QUARTER),) * 8),))  # 4 s
-    ticks, drum, intensity, lengths = sheet2tensor([rest], NAMES, DT, lead_ticks=2500)
+    ticks, drum, intensity, lengths, _ = sheet2tensor([rest], NAMES, DT, lead_ticks=2500)
     assert ticks.tolist() == [[6500]] and drum.tolist() == [[[-1, -1]]] and lengths.tolist() == [1] and intensity.sum() == 0
 
 
@@ -79,6 +80,19 @@ def test_stage_two_hands_take_turns():
         assert len(notes) == 16 and len({n.instrument for _, _, n in notes}) == 1
         hands = [n.hand for _, _, n in notes]
         assert hands[::2] == [hands[0]] * 8 and hands[1::2] == [hands[1]] * 8 and hands[0] != hands[1]
+
+def test_rest_before_each_hit_in_quarter_notes():
+    """A hand's rest is counted from the end of its note before, in quarter notes, whatever
+    the rests are made of: four sixteenth rests are one quarter."""
+    from score.base import SIXTEENTH
+    right = Track("r", (Note(EIGHTH, "snare", 0.5, "R"),) + (Rest(SIXTEENTH),) * 4 + (Note(QUARTER, "snare", 0.5, "R"),)
+                  + (Rest(EIGHTH),) * 2 + (Note(QUARTER, "snare", 0.5, "R"),))
+    left = Track("l", (Rest(Fraction(7, 2)), Note(QUARTER, "mid", 0.5, "L")))
+    for tempo in (60, 120):
+        _, drum, _, _, rest = sheet2tensor([Sheet(Tempo(tempo), Meter(), (right, left))], NAMES, DT)
+        assert rest[0, :, 1].tolist() == [math.inf, 1.0, 1.0]  # hits at 0, 1.5 and 3.5
+        assert rest[0, :, 0].tolist() == [0.0, 0.0, math.inf]  # the left's first note, at 3.5
+
 
 def test_generate_draws_from_the_pools_by_weight():
     score = small((0, 1), [1, 3])

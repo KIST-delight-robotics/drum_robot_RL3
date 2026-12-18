@@ -48,13 +48,12 @@ assert sorted(TERMS) == sorted(name for module in MODULES for name in module.TER
 
 class Reward:
     def __init__(self, cfg: RewardCfg, score: Score, matcher: HitMatcher, drum_pos: torch.Tensor,
-                 drum_normal: torch.Tensor, drum_radius: torch.Tensor, waist_angles: torch.Tensor, waist_mode: torch.Tensor,
+                 drum_normal: torch.Tensor, drum_radius: torch.Tensor, waist_angle: float,
                  hand_joints: torch.Tensor, snare: int, waist_pos: torch.Tensor, physics_dt: float, policy_dt: float,
-                 waist_reach: torch.Tensor | None = None, cymbal_side: torch.Tensor | None = None):
+                 cymbal_side: torch.Tensor | None = None):
         """drum_pos: (N, M, 3) 월드 좌표계에서 각 연주 표면의 중심.
         drum_normal: (M, 3). drum_radius: (M,) 연주 표면의 반지름 [m].
-        waist_angles, waist_mode, waist_reach: `waist.waist_modes` (waist_reach None: 모든
-        모드가 모든 손과 드럼을 맡음). hand_joints: (2, A) bool, 행동의 어느 관절이
+        waist_angle: 두 손이 쉴 때 허리의 목표 각도 [rad], `waist.snare_angle`. hand_joints: (2, A) bool, 행동의 어느 관절이
         왼팔과 오른팔에 속하는지. snare: 드럼들 중 스네어의 인덱스.
         waist_pos: (N, 3) 월드 좌표계에서의 허리 관절. cymbal_side:
         (M, 3) 심벌이면 그 평면 안에서 축으로부터 타격하는 에지로 향하는 단위 벡터,
@@ -67,7 +66,7 @@ class Reward:
         num_joints = hand_joints.shape[1]
         self.snare, self.snare_radius = snare, drum_radius[snare].item()
         num_envs, device = drum_pos.shape[0], drum_pos.device
-        self.waist = waist.Waist(waist_angles, waist_mode, num_envs, waist_reach)
+        self.waist = waist.Waist(cfg.waist, waist_angle)
         self.stroke_shape = stroke_shape.StrokeShape(num_envs, device)
         self.phase = phase.Schedule(cfg.phase, cfg.min_speed, cfg.max_speed, num_envs, device)
         self.phase.place(drum_pos[:, snare], self.snare_radius, drum_normal[snare], waist_pos)
@@ -76,14 +75,13 @@ class Reward:
         self.shaping = torch.zeros(num_envs, device=device)  # SHAPING 항들의 합, 스케일 적용 전
         self.shaping_scale = 1.0  # 바깥에서 설정 (RslRlEnv.set_shaping_decay)
         self.terms = {name: torch.zeros(num_envs, device=device) for name in TERMS}
-        # 각 모듈이 세는 것: 환경마다, 또는 환경과 드럼, 행동의 관절 또는 허리 모드마다.
-        shape = {"env": (num_envs,), "drum": (num_envs, drum_pos.shape[1]), "joint": (num_envs, num_joints), "mode": (num_envs, waist.NUM_MODES),
+        # 각 모듈이 세는 것: 환경마다, 또는 환경과 드럼, 행동의 관절마다.
+        shape = {"env": (num_envs,), "drum": (num_envs, drum_pos.shape[1]), "joint": (num_envs, num_joints),
                  "bin": (num_envs, len(cfg.phase.metric_bins) + 1)}
         self.stats = {name: torch.zeros(shape[kind], device=device) for module in MODULES for name, kind in module.STATS.items()}
 
     def reset(self, env_ids: torch.Tensor):
         """주어진 환경들에 새 에피소드."""
-        self.waist.reset(env_ids)
         self.stroke_shape.reset(env_ids)
         self.phase.reset(env_ids)
 
@@ -114,9 +112,9 @@ class Reward:
         aimed = common.find(score, tip_pos, self.drum_pos, self.drum_normal, self.drum_radius, self.cymbal_side, self.toward)
         self.phase.compute(aimed, score, hit, m.hit_speed, tip_pos, tip_vel, steps,
                            self.drum_pos, self.drum_normal, self.drum_radius, self.physics_dt, self.policy_dt, terms, stats)
-        self.waist.compute(cfg, score, m, hit, waist_joint_pos, waist_joint_vel, self.physics_dt, self.policy_dt, terms, stats)
         segments = self.phase.segments
-        posture.compute(cfg, segments["idle"], self.hand_joints, joint_pos, resting, actions, last_actions, self.physics_dt, self.policy_dt,
+        self.waist.compute(segments["idle"], waist_joint_pos, waist_joint_vel, self.policy_dt, terms, stats)
+        posture.compute(cfg, segments["idle_effective"], self.hand_joints, joint_pos, resting, actions, last_actions, self.physics_dt, self.policy_dt,
                         terms, stats)
         energy.compute(cfg, segments, work, torque_limited, self.hand_joints, self.policy_dt, terms, stats)
         contact.compute(cfg, stick_near, bad_contact, self.physics_dt, terms, stats)

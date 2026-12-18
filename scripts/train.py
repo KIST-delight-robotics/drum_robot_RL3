@@ -48,7 +48,6 @@ parser.add_argument("--entropy_coef", type=float, default=None, help="Weight of 
 parser.add_argument("--gpus", type=int, nargs="+", default=None, help="GPUs to train on, as nvidia-smi numbers them; default: the one of --device.")
 parser.add_argument("--processes", type=int, default=1, help="Processes on each GPU that train together.")
 parser.add_argument("--log_dir", type=str, default=None, help="Folder of the run; default: logs/<date>_<time>[_<name>].")
-parser.add_argument("--waist_follow", action="store_true", help="The waist follows the drums by a rule and is not the policy's (DrumEnvCfg.waist_follow).")
 AppLauncher.add_app_launcher_args(parser)
 args = parser.parse_args()
 if "RANK" not in os.environ and args.gpus:
@@ -93,7 +92,6 @@ seed = args.seed + rank
 torch.manual_seed(seed)
 env_cfg = DrumEnvCfg(num_envs=args.num_envs)
 env_cfg.sim.device = args.device  # --device of the app launcher, e.g. cuda:1 for the second GPU
-env_cfg.waist_follow = args.waist_follow
 score = {}
 if args.lead_in is not None:
     score["lead_in_s"] = args.lead_in
@@ -115,7 +113,7 @@ if rank == 0:
     os.makedirs(log_dir, exist_ok=True)
     with open(os.path.join(log_dir, "settings.json"), "w") as file:
         settings = {"device": args.device, "num_envs": args.num_envs, "processes": int(os.getenv("WORLD_SIZE", "1")),
-                    "max_iterations": args.max_iterations, "seed": args.seed, "resume": args.resume, "waist_follow": args.waist_follow, "shaping_decay": args.shaping_decay,
+                    "max_iterations": args.max_iterations, "seed": args.seed, "resume": args.resume, "shaping_decay": args.shaping_decay,
                     "ppo": train_cfg, "score": score_settings(env_cfg.score), "reward": dataclasses.asdict(env_cfg.reward)}
         json.dump(settings, file, indent=2)
 

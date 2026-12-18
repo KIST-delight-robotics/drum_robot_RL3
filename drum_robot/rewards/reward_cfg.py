@@ -5,6 +5,7 @@ import math
 from dataclasses import dataclass, field, is_dataclass
 
 from drum_robot.rewards.phase import ScheduleCfg
+from drum_robot.rewards.waist import WaistCfg
 
 
 @dataclass
@@ -44,7 +45,8 @@ class RewardCfg:
     resting: float = -1.0
     # 직전 정책 스텝 대비 행동 변화의 제곱에 곱하며, 관절마다 (posture.py):
     #   action_rate + (action_rate_waiting - action_rate) * w_idle
-    # w_idle은 그 팔 손의 idle 가중치 (phase/schedule.py): 쉬는 손은 가만히, approach부터는 약하게.
+    # w_idle은 그 팔 손의 유효 idle 가중치 (phase/schedule.py: effective_idle): 쉬는 손은
+    # 가만히, 다른 손이 치는 동안은 single_hand_idle_scale만큼, approach부터는 약하게.
     # 허리는 덜 쉬는 팔을 따른다. -0.01은 추정.
     action_rate: float = -0.002
     action_rate_waiting: float = -0.01
@@ -74,20 +76,8 @@ class RewardCfg:
     success_timing_s: float = 0.02
     success_speed: float = 0.3  # [m/s]
 
-    # 허리 관절이 모드의 각도에 있지 않을 때, 초당:
-    #   waist * min(1, max(0, |angle - angle of the mode| - waist_angle_allow) / waist_angle_scale)^2
-    # 각각 고정 각도를 가진 세 모드 (waist.py: waist_modes), 팔에 공간을 주기 위함:
-    # 0은 스네어 쪽, 1과 2는 오른쪽으로 돈 것. 손의 다음 열린 타격은 그 드럼의 모드를
-    # 요구한다; 두 손의 타격 중 더 이른 것이 정하고, 동시라면 더 큰 모드, 더 칠 것이 없으면
-    # 모드 0. waist_angle_allow 안에서는 0, waist_angle_allow + waist_angle_scale부터는 전부.
-    # 약한 벌점은 정책이 따르지 않았다. 모드 1과 2는 9 deg 떨어져 있다.
-    waist: float = -2.0
-    waist_angle_allow: float = math.radians(3.0)  # [rad]
-    waist_angle_scale: float = math.radians(15.0)  # [rad]
-    # 허리를 돌리는 것에 대해, 초당: waist_motion * (speed of the waist joint [rad/s])^2,
-    # 언제나, 다른 모드로 돌아가는 동안에도. `waist`는 각도를, 이것은 조용한 허리를
-    # 요구한다.
-    waist_motion: float = -0.2
+    # waist, waist_motion (rewards/waist.py): its weights and settings, changed in the code only.
+    waist: WaistCfg = field(default_factory=WaistCfg)
 
     # 손목과 팔꿈치가 참여한 올바른 타격에 대해, `hit`에 더해:
     #   stroke_quality * (Qwrist + Qelbow) / 2 * Qv
@@ -120,12 +110,10 @@ class RewardCfg:
                 continue  # 스스로 검사한다
             if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
                 raise ValueError(f"RewardCfg.{name} = {value!r}: expected a number")
-        for name in ("timing_sigma_s", "speed_scale", "stroke_wrist_share", "stroke_elbow_share", "stick_distance",
-                     "waist_angle_scale"):
+        for name in ("timing_sigma_s", "speed_scale", "stroke_wrist_share", "stroke_elbow_share", "stick_distance"):
             if getattr(self, name) <= 0:
                 raise ValueError(f"RewardCfg.{name} = {getattr(self, name)!r}: expected a value above 0")
-        for name in ("min_speed", "success_timing_s", "success_speed",
-                     "waist_angle_allow"):
+        for name in ("min_speed", "success_timing_s", "success_speed"):
             if getattr(self, name) < 0:
                 raise ValueError(f"RewardCfg.{name} = {getattr(self, name)!r}: expected a value of at least 0")
         if not 0 <= self.joint_limit_ratio < 1:

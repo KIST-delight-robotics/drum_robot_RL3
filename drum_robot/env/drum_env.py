@@ -27,7 +27,7 @@ from drum_robot.env.step_graph import StepGraph
 from drum_robot.observations.observation import Observation
 from drum_robot.rewards.phase import SEGMENTS
 from drum_robot.rewards.reward import Reward
-from drum_robot.rewards.waist import waist_modes
+from drum_robot.rewards.waist import snare_angle
 from drum_robot.robots.robot_cfg import JOINT_LIMITS_DEG, WAIST_JOINT_HEIGHT
 from drum_robot.sensors.contact_cfg import STICK_PARTS, ZONES
 from drum_robot.state import stick_state
@@ -119,7 +119,6 @@ class DrumEnv:
         self.upper_arm_ids = torch.tensor(stick_state.upper_arm_body_ids(self.robot), device=self.device)
         self.waist_joint = self.robot.find_joints("waist_joint")[0][0]
         self.waist_action = self.joint_names.index("waist_joint")
-        self.waist_command = torch.zeros(self.num_envs, device=self.device)  # [rad], used with cfg.waist_follow
         self.detector = HitDetector(self.scene.env_origins, self.physics_dt)
         # Zone -> drum, to count a stroke that lands on two zones of a drum once.
         drum_names = list(DRUMS)
@@ -192,11 +191,10 @@ class DrumEnv:
         self.last_actions = torch.zeros_like(self.actions)  # the action before `actions`
         hand_joints = torch.tensor([[name.startswith(side) for name in self.joint_names] for side in ("left", "right")],
                                    device=self.device)
-        waist_angles, waist_mode, waist_reach = waist_modes(drum_names, drum_pos[:, :2])
         self.reward = Reward(cfg.reward, self.score, self.matcher, self.detector.drum_pos, self.detector.drum_normal,
-                             self.detector.drum_radius, waist_angles, waist_mode, hand_joints,
+                             self.detector.drum_radius, snare_angle(drum_names, drum_pos[:, :2]), hand_joints,
                              drum_names.index("snare"), self.scene.env_origins + waist_joint,
-                             self.physics_dt, self.policy_dt, waist_reach=waist_reach, cymbal_side=self._cymbal_side(drum_names, drum_pos))
+                             self.physics_dt, self.policy_dt, cymbal_side=self._cymbal_side(drum_names, drum_pos))
         self.rew = self.reward.total  # (N,) reward of the last policy step, refreshed by step
         # Sums over the running episode of every environment: the reward and its terms, what
         # the reward counts, and what only the environment sees. `finished` adds up the
@@ -222,10 +220,6 @@ class DrumEnv:
         self.last_actions.copy_(self.actions)
         self.actions.copy_(actions)
         asked = self.default_joint_pos[:, self.joint_ids] + self.action_scale * self.actions
-        if self.cfg.waist_follow:
-            most = self.cfg.waist_follow_rate * self.policy_dt
-            self.waist_command += (self.reward.waist.goal - self.waist_command).clamp(-most, most)
-            asked[:, self.waist_action] = self.waist_command
         measured = self.robot.data.joint_pos[:, self.joint_ids]
         target = torch.clamp(asked, measured - self.max_lead, measured + self.max_lead)
         target = torch.clamp(target, self.joint_low, self.joint_high)
@@ -331,7 +325,6 @@ class DrumEnv:
         self.force_history[:, env_ids] = 0.0
         self.actions[env_ids] = 0.0
         self.last_actions[env_ids] = 0.0
-        self.waist_command[env_ids] = 0.0
         self.episode_step[env_ids] = 0
         for value in self.episode_sums.values():
             value[env_ids] = 0.0
@@ -408,11 +401,11 @@ class DrumEnv:
             "speed_quality": ratio(total["speed_quality"], correct),  # mean Qv of the reward, 0 to 1
             "wrong_per_target": ratio(wrong, targets),
             "left_hand": ratio(total["left_hits"], correct),  # share of the correct hits
-            # The waist joint: mean distance from the angle of its mode, mean speed [rad/s],
-            # changes of the mode per episode.
-            "waist_error_deg": math.degrees(ratio(total["waist_error"], total["steps"])),
+            # The waist joint: mean distance from the snare while both hands rest (weighted by
+            # the reward's w), the share of the time they rest, mean speed [rad/s].
+            "waist_error_deg": math.degrees(ratio(total["waist_error"], total["waist_weight"])),
+            "waist_rest_share": ratio(total["waist_weight"], total["steps"]),
             "waist_speed": ratio(total["waist_speed"], total["steps"]),
-            "waist_switches": ratio(total["waist_switches"], episodes),
             # Per correct hit: the stroke reward's Q (0 to 1), the shares of the wrist and of
             # the elbow, the speed towards the surface that the wrist, the elbow and the rest
             # (shoulders, waist) made (their sum is the hit speed) [m/s], the angle of the stick.
@@ -441,7 +434,7 @@ class DrumEnv:
             "phase/downstroke": ratio(total["phase_downstroke"], episodes),
             # Mean phase weight per hand and policy step (schedule.py weights).
             **{f"phase_weight/{name}": ratio(total[f"weight_{name}"], 2 * total["steps"])
-               for name in ("idle", "approach", "backswing", "downstroke", "strike")},
+               for name in ("idle", "idle_effective", "approach", "backswing", "downstroke", "strike")},
             "saturation": ratio(total["saturation"], total["steps"]),  # share of the joint targets that were cut
             "off_center": ratio(total["off_center"], episodes),  # per episode
             "tip_bad_zone": ratio(total["tip_bad_zone"], episodes),
@@ -483,10 +476,6 @@ class DrumEnv:
         for joint, work, limited in zip(self.joint_names, total["joint_work"], total["torque_limited"]):
             out[f"power/{joint}"] = ratio(work, seconds)  # [W]
             out[f"torque_limit/{joint}"] = ratio(limited, physics_steps)  # share of the physics steps at the effort limit
-        for mode in range(3):  # share of the time in the mode; waist error in it; recall of the targets that ask for it
-            out[f"waist_mode/share_{mode}"] = ratio(total["mode_steps"][mode], total["steps"])
-            out[f"waist_mode/error_deg_{mode}"] = math.degrees(ratio(total["mode_error"][mode], total["mode_steps"][mode]))
-            out[f"waist_mode/recall_{mode}"] = ratio(total["mode_correct"][mode], total["mode_targets"][mode])
         for joint, near in zip(self.joint_names, total["joint_near_limit"]):
             out[f"near_limit/{joint}"] = ratio(near, total["steps"])  # share of the policy steps beyond RewardCfg.joint_limit_ratio
         for drum, hit, asked in zip(DRUMS, total["drum_correct"], total["drum_targets"]):
