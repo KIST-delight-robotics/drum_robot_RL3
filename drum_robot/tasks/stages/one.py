@@ -2,7 +2,7 @@
 
 Its variations: a drum (8) times a hand (2) times a tempo of TEMPI (13, 60 to 120 BPM every 5)
 times a note length of LENGTHS (3) times an intensity of INTENSITIES (6, 0.5 to 1.0 every 0.1),
-but the left hand on the drums of LEFT_OUT_OF_REACH: 3276 sheets.
+but only the drums of HAND_DRUMS for each hand: 12 pairs, 2808 sheets.
 """
 
 from drum_robot.tasks.stages import HITS, LENGTHS, METER, variations
@@ -10,14 +10,16 @@ from score.base import DRUMS, HANDS, Sheet, Tempo
 from score.generator import repeat
 
 KIND = "repeat"
-# Drums at the far right that the left arm does not reach (static reach, docs/robot_physics.md).
-# Given to the left hand, they leave a quarter of its targets out of reach: the policy then
-# learns the right hand first and the left one not at all.
-LEFT_OUT_OF_REACH = ("ride", "crash_r")
+# The drums each hand plays. The left arm does not reach the ride and the right crash, and the
+# hi-hat only at the end of its elbow and wrist range; the right arm does not reach the left
+# crash (static reach, docs/robot_physics.md). With targets a hand cannot strike, the policy
+# learns the right hand and leaves the left one hovering over the drums.
+HAND_DRUMS = {"L": ("snare", "floor", "mid", "high", "crash_l"),
+              "R": ("snare", "floor", "mid", "high", "hihat", "ride", "crash_r")}
 TEMPI = tuple(Tempo(bpm) for bpm in range(60, 121, 5))
 INTENSITIES = (0.5, 0.6, 0.7, 0.8, 0.9, 1.0)
 AXES = {"drum": DRUMS, "hand": HANDS, "tempo": TEMPI, "length": LENGTHS, "intensity": INTENSITIES}
-VARIATIONS = variations(AXES, exclude=lambda v: v["hand"] == "L" and v["drum"] in LEFT_OUT_OF_REACH)
+VARIATIONS = variations(AXES, exclude=lambda v: v["drum"] not in HAND_DRUMS[v["hand"]])
 
 
 def sheet(v: dict) -> Sheet:

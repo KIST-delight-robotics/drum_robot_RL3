@@ -65,7 +65,7 @@ def test_stage_zero_is_every_rest_sheet_once():
 def test_stage_one_is_every_variation_once():
     module = StageCfg("one").module
     sheets = module.sheets()
-    assert len(sheets) == 3276  # (8 drums x 2 hands - the left hand on ride, crash_r) x 13 tempi x 3 lengths x 6 intensities
+    assert len(sheets) == 2808  # 12 (drum, hand) pairs of one.HAND_DRUMS x 13 tempi x 3 lengths x 6 intensities
     for sheet in sheets[:50]:
         notes = sheet.notes()
         assert len(notes) == 16 and len({(n.instrument, n.hand) for _, _, n in notes}) == 1
@@ -74,7 +74,7 @@ def test_stage_one_is_every_variation_once():
 
 def test_stage_two_hands_take_turns():
     sheets = StageCfg("two").module.sheets()
-    assert len(sheets) == 2808  # (8 drums - ride, crash_r) x 2 starting hands x 13 tempi x 3 lengths x 6 intensities
+    assert len(sheets) == 1872  # 4 drums both hands play x 2 starting hands x 13 tempi x 3 lengths x 6 intensities
     for sheet in sheets[:50]:
         notes = sheet.notes()
         assert len(notes) == 16 and len({n.instrument for _, _, n in notes}) == 1
@@ -84,7 +84,7 @@ def test_stage_two_hands_take_turns():
 @pytest.mark.parametrize("name, base", [("three", "one"), ("four", "two")])
 def test_stages_with_rests(name, base):
     module, base_module = StageCfg(name).module, StageCfg(base).module
-    assert len(module.VARIATIONS) == 3 * len(base_module.VARIATIONS) == {"three": 9828, "four": 8424}[name]
+    assert len(module.VARIATIONS) == 3 * len(base_module.VARIATIONS) == {"three": 8424, "four": 5616}[name]
     assert module.VARIATIONS == StageCfg(name).module.with_rests(base_module.VARIATIONS, 3, 4, module.SEED)  # the same each time
     for k in range(0, 300, 3):
         three = module.VARIATIONS[k:k + 3]
