@@ -361,7 +361,7 @@ def test_reward_and_metrics(env):
         total += env.rew
         if step == 0:
             # Each joint at -0.002 to -0.01 by its hand's w_idle (the waist by the less idle hand); every action changed by 0.1.
-            w_idle, hands = env.reward.phase.weights["idle"], env.reward.hand_joints.float()
+            w_idle, hands = env.reward.phase.segments["idle"], env.reward.hand_joints.float()
             idle = w_idle @ hands + w_idle.amin(dim=1, keepdim=True) * (hands.sum(dim=0) == 0)
             expected = ((-0.002 - 0.008 * idle) * 0.01).sum(dim=1)
             assert torch.allclose(env.reward.terms["action_rate"], expected) and (expected < -0.002 * 9 * 0.01 + 1e-9).all()
@@ -453,7 +453,7 @@ def test_stick_gap_and_bad_contact(env):
 
 def test_idle_zones_lie_on_the_snare(env):
     reward, snare = env.reward, list(DRUMS).index("snare")
-    centres = reward.idle_centres - env.scene.env_origins[:, None, :]  # (N, 2, 3) in each environment
+    centres = reward.phase.idle.centres - env.scene.env_origins[:, None, :]  # (N, 2, 3) in each environment
     middle = env.detector.drum_pos[:, snare] - env.scene.env_origins
     assert torch.allclose(centres, centres[:1].expand_as(centres), atol=1e-5)  # the same in every environment
     offset = centres[0] - middle[0]

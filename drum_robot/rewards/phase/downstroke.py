@@ -2,12 +2,12 @@
 
     v_t   = min(max(v_down, 0), v_tgt)                 per physics step, in the drive window
     V_t   = max(V_prev, v_t)                           running top speed of the window
-    r_downstroke = RewardCfg.r_downstroke * (V_t - V_prev) / v_tgt   per hand, no 0.5
+    r_downstroke = ScheduleCfg.r_downstroke * (V_t - V_prev) / v_tgt   per hand, no 0.5
 
-    v_down: tip speed towards the head along its normal (common.Samples.down)
+    v_down: tip speed towards the head along its normal (rewards/common.Samples.down)
     v_tgt:  min_speed + (max_speed - min_speed) * I, the hit reward's target speed
-    drive window: tracked samples (common.StrokeWindow) with time to the hit <= T_D
-                  (phase.py) and the tip within inside_ratio * R of the drum axis
+    drive window: tracked samples (rewards/common.StrokeWindow) with time to the hit <= T_D
+                  (schedule.py) and the tip within inside_ratio * R of the drum axis
 
 V starts at the first sample in the window without pay, so a speed brought into the window is
 not paid. Over a window the payments add up to (V_end - V_0) / v_tgt <= 1. Speed past v_tgt
@@ -23,7 +23,7 @@ from dataclasses import dataclass
 
 import torch
 
-from drum_robot.rewards.shaping.phase.common import Samples, check
+from drum_robot.rewards.common import Samples, check
 
 # Speed changes of one physics step counted as speeding up or slowing down, while the tip goes
 # down faster than MOVING [m/s]. Metrics only.
@@ -46,7 +46,8 @@ class DownstrokeCfg:
 class Downstroke:
     """Per hand (N, 2): the downstroke since the last apex."""
 
-    def __init__(self, num_envs: int, device):
+    def __init__(self, cfg: DownstrokeCfg, num_envs: int, device):
+        self.cfg = cfg
         shape = (num_envs, 2)
         self.peak = torch.zeros(shape, device=device)       # v_peak so far [m/s]
         self.peak_time = torch.zeros(shape, device=device)  # time to the hit at v_peak [s]
@@ -65,9 +66,9 @@ class Downstroke:
         self.has_last.masked_fill_(mask, False)
         self.driving.masked_fill_(mask, False)
 
-    def drive(self, cfg: DownstrokeCfg, s: Samples, down_start: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
+    def drive(self, s: Samples, down_start: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
         """(V_t - V_prev) / v_tgt over this step, (N, 2). down_start: T_D, target: v_tgt, (N, 2)."""
-        inside = s.use & (s.time <= down_start[None] + 1e-6) & (s.radial <= cfg.inside_ratio)
+        inside = s.use & (s.time <= down_start[None] + 1e-6) & (s.radial <= self.cfg.inside_ratio)
         capped = torch.minimum(s.down.clamp(min=0.0), target[None])
         speed = torch.where(inside, capped, -torch.inf)
         any_ = inside.any(dim=0)
@@ -108,12 +109,12 @@ class Downstroke:
         self.last_time.copy_(torch.where(used, s.time.gather(0, last_used[None]).squeeze(0), self.last_time))
         self.has_last |= used
 
-    def quality(self, cfg: DownstrokeCfg, contact_speed: torch.Tensor) -> tuple[torch.Tensor, ...]:
+    def quality(self, contact_speed: torch.Tensor) -> tuple[torch.Tensor, ...]:
         """Q_down, eta, v_peak and its time to the hit [s], (N, 2) each, for contact speeds (N, 2).
         Where v_contact is above the tracked peak, the peak is v_contact at the time of the last
         sample before the contact."""
         above = contact_speed > self.peak
         peak = torch.where(above, contact_speed, self.peak)
         peak_time = torch.where(above, self.last_time, self.peak_time)
-        eta = contact_speed / (peak + cfg.eps)
-        return (eta / cfg.eta_ref).clamp(0.0, 1.0), eta, peak, peak_time
+        eta = contact_speed / (peak + self.cfg.eps)
+        return (eta / self.cfg.eta_ref).clamp(0.0, 1.0), eta, peak, peak_time

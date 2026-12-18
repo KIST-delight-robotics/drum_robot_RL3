@@ -7,6 +7,7 @@
 
 import torch
 
+from drum_robot.rewards.common import target_speed
 from drum_robot.rewards.reward_cfg import RewardCfg
 from drum_robot.tasks.hit_matcher import HitMatcher
 from drum_robot.tasks.score.score import Score
@@ -31,8 +32,8 @@ def compute(cfg: RewardCfg, score: Score, m: HitMatcher, physics_dt: float, term
     hit = m.matched_now
     error_ticks = m.timing_error()  # 타깃 이후: 양수
     error_s = error_ticks * physics_dt
-    target_speed = cfg.min_speed + (cfg.max_speed - cfg.min_speed) * score.intensity
-    speed_error = m.hit_speed - target_speed
+    speed = target_speed(cfg, score.intensity)
+    speed_error = m.hit_speed - speed
     q_time = torch.exp(-0.5 * (error_s / cfg.timing_sigma_s) ** 2)
     q_speed = 1.0 / (1.0 + (speed_error / cfg.speed_scale) ** 2)
     terms["hit"] = ((cfg.hit + cfg.timing * q_time + cfg.speed * q_speed) * hit).sum(dim=(1, 2))
@@ -55,4 +56,4 @@ def compute(cfg: RewardCfg, score: Score, m: HitMatcher, physics_dt: float, term
     stats["drum_correct"] = torch.zeros_like(stats["drum_correct"]).scatter_add_(1, drums, hit.view(num_envs, -1).float())
     stats["drum_targets"] = torch.zeros_like(stats["drum_targets"]).scatter_add_(
         1, drums, (hit | m.missed_now).view(num_envs, -1).float())
-    return hit, target_speed, q_speed
+    return hit, speed, q_speed

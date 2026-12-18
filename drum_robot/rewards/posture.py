@@ -21,7 +21,7 @@ def compute(cfg: RewardCfg, w_idle: torch.Tensor, hand_joints: torch.Tensor, joi
     """joint_pos: (N, A) 행동의 관절, 하한에서 -1, 상한에서 +1. resting: (D, N, 2) bool,
     정책 스텝의 각 물리 스텝에서 각 스틱이 드럼 위에 놓여 있었는지.
     actions, last_actions: (N, A) 이번 정책 스텝과 직전 정책 스텝의 행동.
-    w_idle: (N, 2) 손별 idle 가중치 (phase.py). hand_joints: (2, A) bool, 왼팔과 오른팔의
+    w_idle: (N, 2) 손별 idle 가중치 (phase/schedule.py). hand_joints: (2, A) bool, 왼팔과 오른팔의
     관절; 나머지 관절 (허리)은 덜 쉬는 팔을 따른다."""
     beyond = (joint_pos.abs() - cfg.joint_limit_ratio).clamp(min=0.0) / (1.0 - cfg.joint_limit_ratio)
     terms["joint_limit"] = cfg.joint_limit * policy_dt * beyond.square().sum(dim=1)

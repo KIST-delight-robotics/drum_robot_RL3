@@ -5,7 +5,7 @@ from common/, so that they differ only where they are meant to.
 
 Every episode starts and ends with a rest: the windows are empty for lead_in_s - reveal_s
 after the reset and for tail_s after the last hit, and the hands then wait over the snare
-(rewards/shaping/phase/idle.py).
+(rewards/phase/idle.py).
 """
 
 import dataclasses
@@ -25,7 +25,7 @@ _REPEAT = dict(kind_weights={"repeat": 1.0}, bpm_values=TEMPI, note_values=NOTES
                lead_in_s=LEAD_IN_S, reveal_s=REVEAL_S, tail_s=TAIL_S, natural=True)
 
 STAGES = {
-    # 0. Nothing to play: both hands wait over the snare (rewards/shaping/phase/idle.py), still and without
+    # 0. Nothing to play: both hands wait over the snare (rewards/phase/idle.py), still and without
     # touching a drum, 4 to 8 s after the lead-in; with the rests 8.5 to 12.5 s. Meant to be
     # mixed in with a small weight, not trained alone.
     0: ScoreCfg(rest_s=(4.0, 8.0), lead_in_s=LEAD_IN_S, reveal_s=REVEAL_S, tail_s=TAIL_S),

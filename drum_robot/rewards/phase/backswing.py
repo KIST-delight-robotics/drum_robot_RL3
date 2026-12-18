@@ -9,10 +9,10 @@
         h < 0 counts as 0. With h_low = 0 (I = 0), Q = 1 up to h_high and falls above it.
 
     H_t = max(H_prev, h_t)                             running highest point of the window
-    r_backswing = RewardCfg.r_backswing * (Q_back(H_t) - Q_back(H_prev))   per hand, no 0.5
+    r_backswing = ScheduleCfg.r_backswing * (Q_back(H_t) - Q_back(H_prev))   per hand, no 0.5
 
 h is the tip centre's height above the head along its normal, from the centre at contact
-(common.StrokeWindow), tracked every physics step. Rising towards the range pays, rising past
+(rewards/common.StrokeWindow), tracked every physics step. Rising towards the range pays, rising past
 it costs, holding, coming down and rising again below H pay nothing. Over a window the
 payments add up to Q_back(H_end) - B:
     B = Q_back(h_0)  if h_0 <= h_high
@@ -32,7 +32,7 @@ from dataclasses import dataclass
 
 import torch
 
-from drum_robot.rewards.shaping.phase.common import Samples, check
+from drum_robot.rewards.common import Samples, check
 
 
 @dataclass
@@ -48,24 +48,11 @@ class BackswingCfg:
             raise ValueError("BackswingCfg: h_low has to stay at or below h_high up to intensity 1")
 
 
-def bounds(cfg: BackswingCfg, intensity: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    """h_low, h_high [m] for intensities of any shape."""
-    return cfg.low_per_intensity * intensity, cfg.high_at_zero + cfg.high_per_intensity * intensity
-
-
-def quality(cfg: BackswingCfg, height: torch.Tensor, intensity: torch.Tensor) -> torch.Tensor:
-    """Q_back from 0 to 1, same shape as height; intensity broadcasts."""
-    low, high = bounds(cfg, intensity)
-    h = height.clamp(min=0.0)
-    below = torch.where(low > 0, h / low.clamp(min=1e-9), torch.ones_like(h))
-    above = 1.0 / (1.0 + ((h - high).clamp(min=0.0) / cfg.sigma_h).square())
-    return torch.where(h < low, below, above)
-
-
 class Backswing:
     """Per hand (N, 2): Q_back paid so far in the window, and what the metrics need."""
 
-    def __init__(self, num_envs: int, device):
+    def __init__(self, cfg: BackswingCfg, num_envs: int, device):
+        self.cfg = cfg
         shape = (num_envs, 2)
         self.q = torch.zeros(shape, device=device)           # Q_back(H) at the last payment
         self.paid = torch.zeros(shape, device=device)        # sum of the progress, unweighted
@@ -74,20 +61,33 @@ class Backswing:
         self.start_in_range = torch.zeros(shape, dtype=torch.bool, device=device)
         self.apex_time = torch.zeros(shape, device=device)   # time to the hit at the apex [s]
 
+    def bounds(self, intensity: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """h_low, h_high [m] for intensities of any shape."""
+        cfg = self.cfg
+        return cfg.low_per_intensity * intensity, cfg.high_at_zero + cfg.high_per_intensity * intensity
+
+    def quality(self, height: torch.Tensor, intensity: torch.Tensor) -> torch.Tensor:
+        """Q_back from 0 to 1, same shape as height; intensity broadcasts."""
+        low, high = self.bounds(intensity)
+        h = height.clamp(min=0.0)
+        below = torch.where(low > 0, h / low.clamp(min=1e-9), torch.ones_like(h))
+        above = 1.0 / (1.0 + ((h - high).clamp(min=0.0) / self.cfg.sigma_h).square())
+        return torch.where(h < low, below, above)
+
     def clear(self, mask: torch.Tensor):
         """Forget the windows where mask (N, 2) is set: a new hit, or a reset."""
         for value in (self.q, self.paid, self.start_height, self.start_time, self.apex_time):
             value.masked_fill_(mask, 0.0)
         self.start_in_range.masked_fill_(mask, False)
 
-    def progress(self, cfg: BackswingCfg, s: Samples, intensity: torch.Tensor) -> torch.Tensor:
+    def progress(self, s: Samples, intensity: torch.Tensor) -> torch.Tensor:
         """(N, 2) Q_back(H_end) - Q_back(H_start) of this step, unweighted. intensity: (N, 2)."""
         tracked = s.use.any(dim=0)
         h0 = s.height.gather(0, s.first[None]).squeeze(0)
         t0 = s.time.gather(0, s.first[None]).squeeze(0)
-        low, high = bounds(cfg, intensity)
-        base = torch.where(h0 <= high, quality(cfg, h0, intensity), torch.ones_like(h0))
-        q_end = quality(cfg, s.height_max, intensity)
+        low, high = self.bounds(intensity)
+        base = torch.where(h0 <= high, self.quality(h0, intensity), torch.ones_like(h0))
+        q_end = self.quality(s.height_max, intensity)
         q_start = torch.where(s.started, base, self.q)
         step = torch.where(tracked, q_end - q_start, 0.0)
         self.q.copy_(torch.where(tracked, q_end, self.q))

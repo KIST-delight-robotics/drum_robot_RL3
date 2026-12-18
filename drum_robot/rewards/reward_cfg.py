@@ -4,7 +4,7 @@
 import math
 from dataclasses import dataclass, field, is_dataclass
 
-from drum_robot.rewards.shaping.phase import PhaseCfg
+from drum_robot.rewards.phase import ScheduleCfg
 
 
 @dataclass
@@ -36,22 +36,15 @@ class RewardCfg:
     wrong: float = -0.50
     missed: float = -2.0
 
-    # Weights of the phases of r_phase (rewards/shaping/phase/phase.py), both hands together.
-    # Where and when each asks is in `phase` (PhaseCfg), changed in the code only.
-    r_idle: float = 1.0      # per second, over the snare with nothing to play soon
-    r_approach: float = 2.0  # per metre the tip comes closer to the sphere over its next drum
-    r_strike: float = 2.0    # per second, heading for the valid contact region of the next hit
-    # Per hit on a pad, not halved per hand; together at most 0.3 a hit.
-    r_backswing: float = 0.15   # for the highest point reaching the intensity's height range, as progress
-    r_downstroke: float = 0.3   # per hit on a pad, for the downward speed reaching the target, as progress
-    phase: PhaseCfg = field(default_factory=PhaseCfg)
+    # r_phase (rewards/phase): its weights and settings, changed in the code only.
+    phase: ScheduleCfg = field(default_factory=ScheduleCfg)
 
     # 스틱이 드럼 위에 얹혀 있는 초당 (팁이나 몸체가 타격 감지기의 REST_TIME보다 오래
     # 닿아 있음), 스틱마다 따로 센다.
     resting: float = -1.0
     # 직전 정책 스텝 대비 행동 변화의 제곱에 곱하며, 관절마다 (posture.py):
     #   action_rate + (action_rate_waiting - action_rate) * w_idle
-    # w_idle은 그 팔 손의 idle 가중치 (phase.py): 쉬는 손은 가만히, approach부터는 약하게.
+    # w_idle은 그 팔 손의 idle 가중치 (phase/schedule.py): 쉬는 손은 가만히, approach부터는 약하게.
     # 허리는 덜 쉬는 팔을 따른다. -0.01은 추정.
     action_rate: float = -0.002
     action_rate_waiting: float = -0.01

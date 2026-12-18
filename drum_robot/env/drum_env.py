@@ -25,7 +25,7 @@ from drum_robot.env.env_cfg import DrumEnvCfg
 from drum_robot.instruments.drum_cfg import CYMBALS, DRUMS
 from drum_robot.env.step_graph import StepGraph
 from drum_robot.observations.observation import Observation
-from drum_robot.rewards.energy import PHASES
+from drum_robot.rewards.phase import SEGMENTS
 from drum_robot.rewards.reward import Reward
 from drum_robot.rewards.waist import waist_modes
 from drum_robot.robots.robot_cfg import JOINT_LIMITS_DEG, WAIST_JOINT_HEIGHT
@@ -434,7 +434,7 @@ class DrumEnv:
             "stroke_normal_speed": ratio(total["stroke_wrist_speed"] + total["stroke_elbow_speed"] + total["stroke_other_speed"], correct),
             "stroke_angle_deg": math.degrees(ratio(total["stroke_angle"], correct)),
             "resting": ratio(total["resting_time"], 2 * total["steps"] * self.policy_dt),  # share of the time, per stick
-            # r_phase (rewards/shaping/phase/phase.py). Of the approaches that ended (the hand went
+            # r_phase (rewards/phase/schedule.py). Of the approaches that ended (the hand went
             # on to its stroke): the share inside the target sphere, and the mean distance to its
             # centre [m]. Mean of w * Q_strike over all policy steps, 0 to 1. Each phase's part
             # of r_phase, per episode.
@@ -448,7 +448,7 @@ class DrumEnv:
             "phase/strike": ratio(total["phase_strike"], episodes),
             "phase/backswing": ratio(total["phase_backswing"], episodes),
             "phase/downstroke": ratio(total["phase_downstroke"], episodes),
-            # Mean phase weight per hand and policy step (phase.py weights).
+            # Mean phase weight per hand and policy step (schedule.py weights).
             **{f"phase_weight/{name}": ratio(total[f"weight_{name}"], 2 * total["steps"])
                for name in ("idle", "approach", "backswing", "downstroke", "strike")},
             "saturation": ratio(total["saturation"], total["steps"]),  # share of the joint targets that were cut
@@ -459,7 +459,7 @@ class DrumEnv:
             # Bad contacts that began, per episode; share of the time the sticks were within
             # RewardCfg.stick_distance of each other, and touched.
             "bad_contacts": ratio(total["bad_contacts"], episodes),
-            # Over the policy steps weighted by w_idle (phase.py): the share within IdleCfg.radius
+            # Over the policy steps weighted by w_idle (phase/schedule.py): the share within IdleCfg.radius
             # of its idle point, and the mean Q_idle.
             "idle/left": ratio(total["idle_inside_left"], total["idle_steps_left"]),
             "idle/right": ratio(total["idle_inside_right"], total["idle_steps_right"]),
@@ -487,8 +487,8 @@ class DrumEnv:
             "hit_tangent_speed": ratio(total["hit_tangent_speed"], total["valid_hits"]),
             "hit_efficiency": ratio(total["hit_efficiency"], total["valid_hits"]),
         })
-        for phase in PHASES:  # mean power of one arm [W] while its hand has that ahead
-            out[f"arm_power/{phase}"] = ratio(total[f"arm_work_{phase}"], total[f"arm_time_{phase}"])
+        for segment in SEGMENTS:  # mean power of one arm [W] while its hand has that ahead
+            out[f"arm_power/{segment}"] = ratio(total[f"arm_work_{segment}"], total[f"arm_time_{segment}"])
         for joint, work, limited in zip(self.joint_names, total["joint_work"], total["torque_limited"]):
             out[f"power/{joint}"] = ratio(work, seconds)  # [W]
             out[f"torque_limit/{joint}"] = ratio(limited, physics_steps)  # share of the physics steps at the effort limit
@@ -500,7 +500,7 @@ class DrumEnv:
             out[f"near_limit/{joint}"] = ratio(near, total["steps"])  # share of the policy steps beyond RewardCfg.joint_limit_ratio
         for drum, hit, asked in zip(DRUMS, total["drum_correct"], total["drum_targets"]):
             out[f"recall/{drum}"] = ratio(hit, asked)
-        # Backswing and downstroke (rewards/shaping/phase/backswing.py, downstroke.py), over
+        # Backswing and downstroke (rewards/phase/backswing.py, downstroke.py), over
         # correct hits on pads. Backswing: H [m], Q_back(H), share with H in [h_low, h_high], mean
         # shortfall below h_low and excess above h_high [m], apex time before the hit [s], time
         # from the start of tracking to the apex [s], progress paid per hit (unweighted), share

@@ -7,13 +7,13 @@
             노력:   energy, action_rate, waist_motion
             안전:   joint_limit, resting, stick_collision, bad_contact
   shaping   그것을 배우도록 돕는 것, 나중에 `shaping_scale`로 걷어낸다 (처음 1, 끝에 0)
-            r_phase (shaping/phase), waist, stroke_quality
+            r_phase (phase), waist, stroke_quality
   만들지 않음: self_collision (task).
 
     hits           hit, wrong, missed       타격 매처가 찾은 것
     stroke         stroke_quality           손목과 팔꿈치가 함께 만든 올바른 타격
-    shaping/phase  r_phase                  손별 phase (idle, approach, backswing, downstroke,
-                                            strike)를 시간 가중치로 합친 것 (shaping/phase/phase.py)
+    phase          r_phase                  손별 phase (idle, approach, backswing, downstroke,
+                                            strike)를 시간 가중치로 합친 것 (phase/schedule.py)
     waist          waist, waist_motion      허리 관절이 모드의 각도에 있고, 조용할 것
     posture        joint_limit, resting, action_rate (쉬는 손에 더 강하게, phase의 w_idle)
     energy         energy                   관절의 기계적 일
@@ -31,8 +31,8 @@ RewardCfg에 있다.
 
 import torch
 
-from drum_robot.rewards import contact, energy, hits, posture, stroke, stroke_shape, waist
-from drum_robot.rewards.shaping.phase import common, idle, phase
+from drum_robot.rewards import common, contact, energy, hits, posture, stroke, stroke_shape, waist
+from drum_robot.rewards import phase
 from drum_robot.rewards.reward_cfg import RewardCfg
 from drum_robot.tasks.hit_matcher import HitMatcher
 from drum_robot.tasks.score.score import Score
@@ -66,11 +66,11 @@ class Reward:
         self.physics_dt, self.policy_dt, self.hand_joints = physics_dt, policy_dt, hand_joints
         num_joints = hand_joints.shape[1]
         self.snare, self.snare_radius = snare, drum_radius[snare].item()
-        self.idle_centres = idle.idle_centres(cfg.phase.idle, drum_pos[:, snare], self.snare_radius, waist_pos)  # (N, 2, 3)
         num_envs, device = drum_pos.shape[0], drum_pos.device
         self.waist = waist.Waist(waist_angles, waist_mode, num_envs, waist_reach)
         self.stroke_shape = stroke_shape.StrokeShape(num_envs, device)
-        self.phase = phase.Phase(cfg, num_envs, drum_pos.shape[1], device)
+        self.phase = phase.Schedule(cfg.phase, cfg.min_speed, cfg.max_speed, num_envs, device)
+        self.phase.place(drum_pos[:, snare], self.snare_radius, drum_normal[snare], waist_pos)
         self.total = torch.zeros(num_envs, device=device)
         self.task = torch.zeros(num_envs, device=device)  # TASK 항들의 합
         self.shaping = torch.zeros(num_envs, device=device)  # SHAPING 항들의 합, 스케일 적용 전
@@ -101,7 +101,7 @@ class Reward:
         행동. work, torque_limited: (N, A) 정책 스텝의 `JointWork`.
         stick_near: (N, 3), bad_contact: (D, N, 2), `contact.compute`에서와 같음. tip_vel,
         wrist_pos: (N, 2, 3) 팁의 속도와 손목 관절의 위치, 현재.
-        steps: 정책 스텝의 각 물리 스텝, "tip_pos", "tip_vel" (D, N, 2, 3)와 "tip_onset" (D, N, 2) (phase.py).
+        steps: 정책 스텝의 각 물리 스텝, "tip_pos", "tip_vel" (D, N, 2, 3)와 "tip_onset" (D, N, 2) (phase/schedule.py).
         None이면 스텝 내내 팁이 지금의 tip_pos, tip_vel이고 접촉은 없다고 본다 (테스트).
         """
         cfg, score, m, terms, stats = self.cfg, self.score, self.matcher, self.terms, self.stats
@@ -112,13 +112,13 @@ class Reward:
         hit, target_speed, q_speed = hits.compute(cfg, score, m, self.physics_dt, terms, stats)
         stroke.compute(cfg, m, hit, target_speed, q_speed, terms, stats)
         aimed = common.find(score, tip_pos, self.drum_pos, self.drum_normal, self.drum_radius, self.cymbal_side, self.toward)
-        self.phase.compute(cfg, aimed, score, hit, m.hit_speed, tip_pos, tip_vel, self.idle_centres, self.drum_normal[self.snare], steps,
+        self.phase.compute(aimed, score, hit, m.hit_speed, tip_pos, tip_vel, steps,
                            self.drum_pos, self.drum_normal, self.drum_radius, self.physics_dt, self.policy_dt, terms, stats)
         self.waist.compute(cfg, score, m, hit, waist_joint_pos, waist_joint_vel, self.physics_dt, self.policy_dt, terms, stats)
-        w = self.phase.weights
-        posture.compute(cfg, w["idle"], self.hand_joints, joint_pos, resting, actions, last_actions, self.physics_dt, self.policy_dt,
+        segments = self.phase.segments
+        posture.compute(cfg, segments["idle"], self.hand_joints, joint_pos, resting, actions, last_actions, self.physics_dt, self.policy_dt,
                         terms, stats)
-        energy.compute(cfg, w, work, torque_limited, self.hand_joints, self.policy_dt, terms, stats)
+        energy.compute(cfg, segments, work, torque_limited, self.hand_joints, self.policy_dt, terms, stats)
         contact.compute(cfg, stick_near, bad_contact, self.physics_dt, terms, stats)
         self.stroke_shape.compute(score, hit, tip_pos, tip_vel, wrist_pos, self.drum_pos, self.drum_normal, stats)
         self.task.zero_()

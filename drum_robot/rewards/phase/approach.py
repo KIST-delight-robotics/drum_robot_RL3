@@ -1,6 +1,6 @@
 """approach: the hand moves towards its next drum. Only progress is rewarded, not holding a place.
 
-    r_approach = 0.5 * w * (d_prev - d)      per hand, w = RewardCfg.r_approach [1/m], no dt
+    r_approach = 0.5 * w * (d_prev - d)      per hand, w = ScheduleCfg.r_approach [1/m], no dt
     d = max(0, |tip - c| - r)                distance outside the target sphere
     c = drum centre + ratio * R * u + height * n
         pad:    u towards the waist,           ratio = pad_offset_ratio (1/3)
@@ -10,7 +10,7 @@
 Closer: positive, further: negative, inside the sphere: 0. There is no reward for staying, so
 after arriving the hand is free to start its stroke when it likes. d_prev is dropped on reset,
 when the next hit changes (its drum or its hit tick) and when the hand enters the approach
-window, so that a jump of the target is not paid. Which steps are approach steps is decided by phase.py.
+window, so that a jump of the target is not paid. Which steps are approach steps is decided by schedule.py.
 """
 
 from __future__ import annotations
@@ -19,7 +19,8 @@ from dataclasses import dataclass
 
 import torch
 
-from drum_robot.rewards.shaping.phase.common import Aim, check
+from drum_robot.rewards.common import Aim, check
+
 
 
 @dataclass
@@ -38,21 +39,11 @@ class ApproachCfg:
               at_least_zero=("pad_offset_ratio", "pad_height", "cymbal_offset_ratio", "cymbal_height"))
 
 
-def distance(cfg: ApproachCfg, aim: Aim) -> tuple[torch.Tensor, torch.Tensor]:
-    """Distance of each tip outside its target sphere, and to its centre: (N, 2) each [m]."""
-    cymbal = aim.cymbal[..., None]
-    u = torch.where(cymbal, aim.side, aim.toward)
-    ratio = torch.where(aim.cymbal, cfg.cymbal_offset_ratio, cfg.pad_offset_ratio)
-    height = torch.where(aim.cymbal, cfg.cymbal_height, cfg.pad_height)
-    radius = torch.where(aim.cymbal, cfg.cymbal_radius, cfg.pad_radius)
-    centre = (aim.to_centre - (ratio * aim.radius)[..., None] * u - height[..., None] * aim.normal).norm(dim=-1)
-    return (centre - radius).clamp(min=0.0), centre
-
-
 class Approach:
     """Keeps d of the last policy step for each hand."""
 
-    def __init__(self, num_envs: int, device):
+    def __init__(self, cfg: ApproachCfg, num_envs: int, device):
+        self.cfg = cfg
         self.d_prev = torch.zeros(num_envs, 2, device=device)
         self.drum_prev = torch.full((num_envs, 2), -1, dtype=torch.long, device=device)
         self.tick_prev = torch.full((num_envs, 2), -1, dtype=torch.long, device=device)
@@ -64,22 +55,33 @@ class Approach:
         self.active_prev[env_ids] = False
         self.has_phi[env_ids] = False
 
-    def shaping(self, cfg: ApproachCfg, a: torch.Tensor, d: torch.Tensor) -> torch.Tensor:
-        """gamma * Phi_t - Phi_(t-1), Phi = -a d, (N, 2). a: phase.py의 a, d: `distance`.
+    def distance(self, aim: Aim) -> tuple[torch.Tensor, torch.Tensor]:
+        """Distance of each tip outside its target sphere, and to its centre: (N, 2) each [m]."""
+        cfg = self.cfg
+        cymbal = aim.cymbal[..., None]
+        u = torch.where(cymbal, aim.side, aim.toward)
+        ratio = torch.where(aim.cymbal, cfg.cymbal_offset_ratio, cfg.pad_offset_ratio)
+        height = torch.where(aim.cymbal, cfg.cymbal_height, cfg.pad_height)
+        radius = torch.where(aim.cymbal, cfg.cymbal_radius, cfg.pad_radius)
+        centre = (aim.to_centre - (ratio * aim.radius)[..., None] * u - height[..., None] * aim.normal).norm(dim=-1)
+        return (centre - radius).clamp(min=0.0), centre
+
+    def shaping(self, a: torch.Tensor, d: torch.Tensor) -> torch.Tensor:
+        """gamma * Phi_t - Phi_(t-1), Phi = -a d, (N, 2). a: schedule.py의 a, d: `distance`.
         목표가 바뀌는 스텝도 포함: 에피소드 합이 경로와 무관해 왕복으로 쌓을 수 없음 (Ng et al. 1999).
         리셋 뒤 첫 스텝은 0."""
         phi = -a * d
-        paid = torch.where(self.has_phi, cfg.gamma * phi - self.phi_prev, 0.0)
+        paid = torch.where(self.has_phi, self.cfg.gamma * phi - self.phi_prev, 0.0)
         self.phi_prev.copy_(phi)
         self.has_phi.fill_(True)
         return paid
 
-    def progress(self, cfg: ApproachCfg, aim: Aim, active: torch.Tensor) -> tuple[torch.Tensor, ...]:
+    def progress(self, aim: Aim, active: torch.Tensor) -> tuple[torch.Tensor, ...]:
         """active: (N, 2) bool, the hand is in its approach window this step.
         Returns, (N, 2) each: d_prev - d where the step continues an approach to the same hit
         (else 0); d; the distance to the centre; whether the approach to that hit ended this
         step (the hand went on to its stroke)."""
-        d, centre = distance(cfg, aim)
+        d, centre = self.distance(aim)
         same_hit = (aim.drum == self.drum_prev) & (aim.tick == self.tick_prev)
         progress = torch.where(active & self.active_prev & same_hit, self.d_prev - d, 0.0)
         ended = self.active_prev & ~active & same_hit & aim.has_hit

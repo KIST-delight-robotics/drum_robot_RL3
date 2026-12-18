@@ -23,7 +23,8 @@ from dataclasses import dataclass
 
 import torch
 
-from drum_robot.rewards.shaping.phase.common import CONTACT_HEIGHT, Aim, check, smoothstep
+from drum_robot.rewards.common import CONTACT_HEIGHT, Aim, check, smoothstep
+
 
 
 @dataclass
@@ -49,23 +50,29 @@ def in_plane(x: torch.Tensor, normal: torch.Tensor) -> torch.Tensor:
     return (x - (x * normal).sum(dim=-1, keepdim=True) * normal).norm(dim=-1)
 
 
-def quality(cfg: StrikeCfg, aim: Aim, tip_vel: torch.Tensor) -> torch.Tensor:
-    """(N, 2) from 0 to 1. tip_vel: (N, 2, 3) world frame."""
-    n = aim.normal
-    height = (aim.to_centre * n).sum(dim=-1) - CONTACT_HEIGHT
-    down = -(tip_vel * n).sum(dim=-1)
-    ahead = down >= cfg.v_min
-    t = torch.where(ahead, height.clamp(min=0.0) / torch.where(ahead, down, 1.0), 0.0)  # 0: the projection
-    r_pad = in_plane(aim.to_centre, n)
-    r_cymbal = in_plane(aim.to_centre + tip_vel * t[..., None], n)
-    error = torch.where(aim.cymbal, (r_cymbal - (aim.radius + cfg.cymbal_margin)).clamp(min=0.0),
-                        (r_pad - cfg.radius_ratio * aim.radius).clamp(min=0.0))
-    return 1.0 / (1.0 + (error / cfg.sigma_radius).square())
+class Strike:
+    """No state of its own: the quality and the weight of each step."""
 
+    def __init__(self, cfg: StrikeCfg, num_envs: int, device):
+        self.cfg = cfg
 
-def weight(cfg: StrikeCfg, aim: Aim) -> torch.Tensor:
-    """(N, 2) w from 0 to 1, 0 for a hand without a hit."""
-    t = aim.time
-    rise = smoothstep((cfg.aim_start - t) / (cfg.aim_start - cfg.aim_full))
-    fall = smoothstep((t - cfg.aim_free) / (cfg.aim_end - cfg.aim_free))
-    return aim.has_hit * rise * fall
+    def quality(self, aim: Aim, tip_vel: torch.Tensor) -> torch.Tensor:
+        """(N, 2) from 0 to 1. tip_vel: (N, 2, 3) world frame."""
+        cfg = self.cfg
+        n = aim.normal
+        height = (aim.to_centre * n).sum(dim=-1) - CONTACT_HEIGHT
+        down = -(tip_vel * n).sum(dim=-1)
+        ahead = down >= cfg.v_min
+        t = torch.where(ahead, height.clamp(min=0.0) / torch.where(ahead, down, 1.0), 0.0)  # 0: the projection
+        r_pad = in_plane(aim.to_centre, n)
+        r_cymbal = in_plane(aim.to_centre + tip_vel * t[..., None], n)
+        error = torch.where(aim.cymbal, (r_cymbal - (aim.radius + cfg.cymbal_margin)).clamp(min=0.0),
+                            (r_pad - cfg.radius_ratio * aim.radius).clamp(min=0.0))
+        return 1.0 / (1.0 + (error / cfg.sigma_radius).square())
+
+    def weight(self, aim: Aim) -> torch.Tensor:
+        """(N, 2) w from 0 to 1, 0 for a hand without a hit."""
+        cfg, t = self.cfg, aim.time
+        rise = smoothstep((cfg.aim_start - t) / (cfg.aim_start - cfg.aim_full))
+        fall = smoothstep((t - cfg.aim_free) / (cfg.aim_end - cfg.aim_free))
+        return aim.has_hit * rise * fall

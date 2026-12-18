@@ -230,6 +230,8 @@ class Score:
         self.target_intensity = torch.zeros(num_envs, window, 2, device=device)
         self.next_drum = torch.full((num_envs, window, 2), -1, dtype=torch.int64, device=device)  # the drums of goal_drum
         self.next_tick = torch.full((num_envs, window, 2), -1, dtype=torch.int64, device=device)  # their hit ticks: which hit
+        # T of each hand: from the hit before its next open hit to that hit [s], inf if none before.
+        self.interval = torch.full((num_envs, 2), math.inf, device=device)
 
     # -- writing -------------------------------------------------------------------------------
 
@@ -322,8 +324,9 @@ class Score:
         hand has no open hit left; whether an entry is a hit is told by goal_drum, as the
         time to a hit can be 0. `next_drum` (N, W, 2) holds the same drums as indices, -1 =
         none; `next_tick` (N, W, 2) their hit ticks, -1 = none, which tells one hit from the next
-        on the same drum. Before ScoreCfg.reveal_s ahead of the first hit of a score, every window is
-        empty. This is the one place where the next hits are chosen: the observation and the
+        on the same drum. `interval` (N, 2) [s]: from the hand's hit before its next open hit, in
+        the score, to that hit; inf where there is none before or no next hit. Before
+        ScoreCfg.reveal_s ahead of the first hit of a score, every window is empty. This is the one place where the next hits are chosen: the observation and the
         reward both read these tensors. They are reused: the next call overwrites them.
         """
         open_hits = (self.drum_ids >= 0) & ~resolved  # (N, S, 2)
@@ -337,6 +340,10 @@ class Score:
         self.next_drum.copy_(torch.where(used, drum, -1))
         self.next_tick.copy_(torch.where(used, when, -1))
         self.time_to_hit.copy_(torch.where(used, (when - tick[:, None, None]) * self.physics_dt, 0.0))
+        first = self.next_tick[:, 0]  # (N, 2), -1 = none
+        earlier = (self.drum_ids >= 0) & (self.hit_ticks[:, :, None] < first[:, None])
+        before = torch.where(earlier, self.hit_ticks[:, :, None], -1).amax(dim=1)
+        self.interval.copy_(torch.where(before >= 0, (first - before).float() * self.physics_dt, math.inf))
         self.goal_drum.zero_()
         self.goal_drum.scatter_(3, drum.clamp(min=0)[..., None], used[..., None].float())
         self.target_intensity.copy_(torch.where(used, self.intensity.gather(1, index), 0.0))
