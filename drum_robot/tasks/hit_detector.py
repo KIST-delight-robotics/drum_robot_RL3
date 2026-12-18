@@ -42,10 +42,10 @@ STICKS = ["left", "right"]
 PAD_ZONE_NAMES = ("center", "rim", "shell")
 
 
-# Zones where the body of a stick is a bad contact: a pad's rim and shell, a cymbal's bow
-# (with the bell of the hi-hat and the crashes, one zone with it). Not on a cymbal's edge or
-# the ride's bell, which are struck with the shoulder of the stick, nor on a pad's head.
-BODY_BAD_ZONES = ("rim", "shell", "bow")
+# Zones where the body of a stick is a bad contact: every zone but a pad's head. A cymbal's
+# edge is included: a hit counts only with the tip, and a body tapping the edge lets an arm
+# lean on a cymbal instead of playing.
+BODY_BAD_ZONES = ("rim", "shell", "bow", "edge")
 
 @dataclass
 class StickHits:

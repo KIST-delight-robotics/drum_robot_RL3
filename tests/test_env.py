@@ -668,14 +668,15 @@ def test_bad_contacts_by_zone(env):
             forces[0, part, ZONES.index((drum, zone)), 2] = 10.0
         return detector.step(forces, tip_pos, still, still, up).bad_contact[0, 0].item()
 
-    # The shoulder of the stick on a cymbal's edge or the ride's bell, or the body on a pad's head: none.
-    for drum, zone in (("crash_l", "edge"), ("hihat", "edge"), ("ride", "edge"), ("ride", "bell"), ("snare", "center")):
+    # The body on the ride's bell or a pad's head: none.
+    for drum, zone in (("ride", "bell"), ("snare", "center")):
         assert touch((left_body, drum, zone)) == 0 and touch() == 0
-    # A pad's rim or shell, a cymbal's bow: one, for as long as the body stays on such zones.
-    for drum, zone in (("snare", "rim"), ("floor", "shell"), ("crash_r", "bow"), ("ride", "bow")):
+    # A pad's rim or shell, a cymbal's bow or edge: one, for as long as the body stays on such zones.
+    for drum, zone in (("snare", "rim"), ("floor", "shell"), ("crash_r", "bow"), ("ride", "bow"),
+                       ("crash_l", "edge"), ("hihat", "edge"), ("ride", "edge")):
         assert touch((left_body, drum, zone)) == 1 and touch((left_body, drum, zone)) == 0 and touch() == 0
-    assert touch((left_body, "ride", "bow")) == 1 and touch((left_body, "ride", "edge")) == 0  # slid onto the edge
-    assert touch((left_body, "ride", "bow")) == 1  # and back: a new one
+    assert touch((left_body, "ride", "bow")) == 1 and touch((left_body, "ride", "edge")) == 0  # slid onto the edge: still on
+    assert touch((left_body, "ride", "bell")) == 0 and touch((left_body, "ride", "bow")) == 1  # off, and back: a new one
     assert touch((left_body, "ride", "bow"), (left_body, "ride", "bell")) == 0 and touch() == 0
     # The tip: on a pad's rim, once while it stays on the drums; with the body on a rim too, two.
     assert touch((left_tip, "high", "rim")) == 1 and touch((left_tip, "high", "center")) == 0 and touch() == 0
