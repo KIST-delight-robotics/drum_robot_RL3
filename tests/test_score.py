@@ -141,16 +141,28 @@ def test_stage_seven_takes_turns_on_two_drums():
         assert [(n.hand, n.instrument) for n in notes] == [("R", right), ("L", left)] * 8
 
 
-def test_stage_eight_fills_from_left_to_right():
+def test_stage_eight_fills_and_joins():
     from score.base import LEFT_TO_RIGHT
     module = StageCfg("eight").module
-    assert len(module.VARIATIONS) == 70 * 2 * 13 * 3 * 6 == 32760
-    for v in module.VARIATIONS[::997]:
+    fills = [v for v in module.VARIATIONS if v["kind"] == "fill"]
+    joins = [v for v in module.VARIATIONS if v["kind"] == "join"]
+    assert len(fills) == 70 * 2 * 13 * 3 * 6 == 32760 and len(joins) == (32 * 2 - 2) * 2 * 13 * 3 * 6 == 29016
+    for v in fills[::997]:
         notes = [n for _, _, n in module.sheet(v).notes()]
         k = v["every"]
         assert len(notes) == 4 * k and [n.hand for n in notes] == ["R", "L"] * (2 * k)
         assert [n.instrument for n in notes] == [d for d in v["drums"] for _ in range(k)]
         assert [LEFT_TO_RIGHT.index(d) for d in v["drums"]] == sorted(LEFT_TO_RIGHT.index(d) for d in v["drums"])
+    from score.base import CROSSED
+    assert not [v for v in joins if v["mover"] == "L" and v["drums"] in CROSSED]  # the left would pass under the right arm
+    for v in joins[::997]:
+        notes = [n for _, _, n in module.sheet(v).notes()]
+        left, right = v["drums"]
+        target = right if v["mover"] == "L" else left
+        k = v["every"]
+        assert [n.hand for n in notes] == ["R", "L"] * 8
+        assert [n.instrument for n in notes[:k]] == [(right, left)[i % 2] for i in range(k)]
+        assert {n.instrument for n in notes[k:2 * k]} == {target}
 
 
 def test_generate_draws_from_the_pools_by_weight():
