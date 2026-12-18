@@ -10,6 +10,7 @@
     crash_l  left crash cymbal
 
 Which hand plays which, and whether a robot reaches it, is not decided here.
+
 """
 
 DRUMS = ("snare", "floor", "mid", "high", "hihat", "ride", "crash_r", "crash_l")

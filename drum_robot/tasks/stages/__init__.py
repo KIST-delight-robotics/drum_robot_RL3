@@ -6,7 +6,10 @@ Each stage is a module here with:
     sheets()     every Sheet of the stage: the product of its variations (`variations`)
 
 The musical elements (Tempo, Meter, lengths, hands) are those of score.base; the values below
-are what the stages choose from them. `train.py --stage 1` plays stage 1, `--stage 0 1
+are what the stages choose from them. Either hand plays every drum of score.base.DRUMS,
+assumed: the left reaches the hi-hat (measured: with the waist at +0.6 to +1.3 rad), the ride
+and the right crash, and the right the left crash, with the waist turned; not all of it
+measured. `train.py --stage 1` plays stage 1, `--stage 0 1
 --stage_weights 0.3 1` a mix (`mix`).
 """
 
@@ -14,12 +17,13 @@ import dataclasses
 import importlib
 import itertools
 import math
+import random
 from dataclasses import dataclass
 
 from score.base import EIGHTH, QUARTER, SIXTEENTH, Meter
 
 # Stage number -> module of this package.
-MODULES = {0: "zero", 1: "one", 2: "two"}
+MODULES = {0: "zero", 1: "one", 2: "two", 3: "three", 4: "four", 5: "five"}
 
 # What the stages play, of the elements of score.base: in 4/4, sheets of HITS notes of one of
 # LENGTHS. Each stage sets its own tempi and intensities.
@@ -42,6 +46,19 @@ def variations(axes: dict[str, tuple], exclude=None, key=None) -> list[dict]:
             seen.add(k)
             out.append(v)
     return out
+
+
+def with_rests(base: list[dict], placements: int, rests: int, seed: int) -> list[dict]:
+    """Each variation of `base` `placements` times, with "rests": the indices of `rests` of its
+    HITS events made rests, a different set each time, drawn with random.Random(seed)."""
+    sets = list(itertools.combinations(range(HITS), rests))
+    rng = random.Random(seed)
+    return [{**v, "rests": chosen} for v in base for chosen in rng.sample(sets, placements)]
+
+
+def rested(pattern: tuple, rests: tuple) -> tuple:
+    """`pattern` spread over HITS events, None (a rest) at the indices of `rests`."""
+    return tuple(None if i in rests else pattern[i % len(pattern)] for i in range(HITS))
 
 
 @dataclass(frozen=True)

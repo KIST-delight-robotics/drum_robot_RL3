@@ -81,6 +81,30 @@ def test_stage_two_hands_take_turns():
         hands = [n.hand for _, _, n in notes]
         assert hands[::2] == [hands[0]] * 8 and hands[1::2] == [hands[1]] * 8 and hands[0] != hands[1]
 
+@pytest.mark.parametrize("name, base", [("three", "one"), ("four", "two")])
+def test_stages_with_rests(name, base):
+    module, base_module = StageCfg(name).module, StageCfg(base).module
+    assert len(module.VARIATIONS) == 3 * len(base_module.VARIATIONS) == 11232
+    assert module.VARIATIONS == StageCfg(name).module.with_rests(base_module.VARIATIONS, 3, 4, module.SEED)  # the same each time
+    for k in range(0, 300, 3):
+        three = module.VARIATIONS[k:k + 3]
+        assert len({v["rests"] for v in three}) == 3 and all(len(v["rests"]) == 4 for v in three)
+        assert {key: value for key, value in three[0].items() if key != "rests"} == base_module.VARIATIONS[k // 3]
+        notes = module.sheet(three[0]).notes()
+        assert len(notes) == 12 and len({n.instrument for _, _, n in notes}) == 1
+
+
+def test_stage_five_moves_one_hand_between_two_drums():
+    module = StageCfg("five").module
+    assert len(module.VARIATIONS) == 56 * 2 * 13 * 2 * 6 * 2 == 34944
+    for v in module.VARIATIONS[::997]:
+        notes = [n for _, _, n in module.sheet(v).notes()]
+        a, b = v["drums"]
+        k = v["every"]
+        assert [n.instrument for n in notes] == ([a] * k + [b] * k) * (8 // k)
+        assert {n.hand for n in notes} == {v["hand"]} and v["length"] in (Fraction(1), Fraction(1, 2))
+
+
 def test_rest_before_each_hit_in_quarter_notes():
     """A hand's rest is counted from the end of its note before, in quarter notes, whatever
     the rests are made of: four sixteenth rests are one quarter."""
