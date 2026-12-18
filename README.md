@@ -149,14 +149,48 @@ python scripts/train.py --headless                       # 1024 environments, 10
 python scripts/train.py --headless --resume logs/<run>/model_500.pt
 python scripts/train.py --headless --gpus 0 1 --processes 2 --num_envs 2048   # 4 processes on 2 GPUs, one policy
 python scripts/train.py --headless --resume logs/<run>/model_500.pt --shaping_decay 1000 2000   # shaping reward from all to none
+python scripts/train.py --headless --stage 0 1 2 --stage_weights 0.25 0.5 1   # scores of stages 0 to 2, mixed
 tensorboard --logdir logs                                # the curves
 ```
 
 A run writes its settings, policies and curves to `logs/<date>_<time>`.
 
+#### Training stages
+
+The scores to train on are built from Sheets (`score/`) by the stages in
+`drum_robot/tasks/stages/`, each the product of its variations. `--stage` picks the stages and
+`--stage_weights` their shares; each episode draws a stage by its share, then one of its sheets.
+Unless a stage says otherwise, a sheet has 16 events in 4/4, a tempo of 60 to 120 BPM in steps
+of 5 (13), quarters, eighths or sixteenths, and one intensity of 0.5 to 1.0 in steps of 0.1 (6).
+
+| Stage | Content | Sheets |
+|---|---|---|
+| 0 | Rests only: both hands wait over the snare. 13 tempi x 3 lengths | 39 |
+| 1 | One drum, one hand, 16 notes. 8 drums x 2 hands x 13 x 3 x 6 | 3,744 |
+| 2 | One drum, the hands taking turns. 8 drums x either hand first x 13 x 3 x 6 | 3,744 |
+| 3 | Stage 1 with 4 of the 16 notes made rests, at 3 places drawn per sheet (fixed seed) | 11,232 |
+| 4 | Stage 2 with rests, the same way | 11,232 |
+| 5 | One hand moving between two drums, 4 or 2 notes on each in turn; the pairs of the one-hand rule (56) x 2 hands x 13 x quarters and eighths x 6 x 2 | 34,944 |
+| 6 | Both hands at once, each on its own drum; the two-hand rule but the same drum and the three widest pairs (29) x 13 x 3 x 6 | 6,786 |
+| 7 | The hands taking turns, the right first, each on its own drum; the two-hand rule but the same drum (32) x 13 x 3 x 6 | 7,488 |
+| 8 | fill: 4 drums from left to right, 4 or 2 notes on each, the right hand first on each new drum (32,760); join: the hands on their own drums, then one comes over to the other's drum, and back (29,016) | 61,776 |
+
+Rules of playing, as tables in `score/base/rule/`:
+- `one_hand.py`: which drum one hand may play right after another (every pair for now).
+- `two_hand.py`: where the two hands may be at once, the left hand's drum against the right
+  hand's. The arms do not cross, but for drums close from left to right (snare and high tom,
+  mid and floor tom) and for the right hand over the left on the snare (on the hi-hat or the
+  left crash); the right hand makes and ends such a crossing, the left does not move while in it.
+
+Generators in `score/generator/`: `repeat` (one instrument), `move` (instruments in turn),
+`sequence` (written out event by event).
+
+A hand idles (goes back over the snare) only when it rests at least 8 quarter notes before its
+next hit, whatever the tempo; shorter rests it waits at the drum.
+
 #### Watch a policy
 
 ```bash
 python scripts/play.py                                       # the newest policy under logs/, one robot
-python scripts/play.py --checkpoint logs/<run>/model_500.pt --kinds groove
+python scripts/play.py --checkpoint logs/<run>/model_500.pt --stage 8
 ```
