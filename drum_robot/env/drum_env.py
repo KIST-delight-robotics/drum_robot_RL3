@@ -204,6 +204,8 @@ class DrumEnv:
         self.episode_sums.update({name: zeros.clone() for name in ENV_SUMS})
         self.finished = {name: torch.zeros_like(value[0]) for name, value in self.episode_sums.items()}
         self.finished_episodes = 0
+        # The same, per stage of the score mix (Score.part): episodes, correct hits, wrong hits, missed targets.
+        self.finished_stage = torch.zeros(4, len(self.score.stage_names), device=self.device)
 
         self.reset()
 
@@ -284,6 +286,11 @@ class DrumEnv:
             for name, value in sums.items():
                 self.finished[name] += value[ended].sum(dim=0)
             self.finished_episodes += len(ended)
+            part = self.score.part[ended]
+            mine = part >= 0  # -1: a score given by Score.set
+            counts = torch.stack([torch.ones_like(sums["correct_hits"][ended]), sums["correct_hits"][ended],
+                                  sums["wrong_hits"][ended], sums["missed_targets"][ended]])
+            self.finished_stage.index_add_(1, part[mine], counts[:, mine])
             self.reset(ended)  # also refreshes the observation, with the new scores
         else:
             self.observation.get(self.score.goal_drum, self.score.time_to_hit, self.score.target_intensity)
@@ -372,10 +379,12 @@ class DrumEnv:
         """
         total = {name: value.tolist() for name, value in self.finished.items()}
         episodes = self.finished_episodes
+        by_stage = self.finished_stage.tolist()
         if clear:
             for value in self.finished.values():
                 value.zero_()
             self.finished_episodes = 0
+            self.finished_stage.zero_()
 
         def ratio(a, b):
             return a / b if b > 0 else float("nan")
@@ -480,6 +489,11 @@ class DrumEnv:
             out[f"near_limit/{joint}"] = ratio(near, total["steps"])  # share of the policy steps beyond RewardCfg.joint_limit_ratio
         for drum, hit, asked in zip(DRUMS, total["drum_correct"], total["drum_targets"]):
             out[f"recall/{drum}"] = ratio(hit, asked)
+        # Per stage of the score mix (tasks/stages): episodes, recall, wrong hits per target.
+        for name, (n, hit, bad, miss) in zip(self.score.stage_names, zip(*by_stage)):
+            out[f"stage/{name}/episodes"] = n
+            out[f"stage/{name}/recall"] = ratio(hit, hit + miss)
+            out[f"stage/{name}/wrong_per_target"] = ratio(bad, hit + miss)
         # Backswing and downstroke (rewards/phase/backswing.py, downstroke.py), over
         # correct hits on pads. Backswing: H [m], Q_back(H), share with H in [h_low, h_high], mean
         # shortfall below h_low and excess above h_high [m], apex time before the hit [s], time

@@ -203,8 +203,8 @@ def test_bad_settings_are_refused():
     with pytest.raises(ValueError):
         ScoreCfg(max_hits=0)
     with pytest.raises(ValueError):
-        StageCfg("three")
+        StageCfg("nine")
     with pytest.raises(ValueError):
-        stages.mix([7])
+        stages.mix([9])
     with pytest.raises(ValueError):  # the window is larger than the buffers
         Score(ScoreCfg(stages=stages.mix([1]), max_hits=4), N, NAMES, 8, DT, "cpu")
