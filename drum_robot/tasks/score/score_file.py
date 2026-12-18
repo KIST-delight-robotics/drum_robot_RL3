@@ -1,4 +1,4 @@
-"""Scores read from files (scores/*.json), for training and tests.
+"""Scores read from files (data/songs/*.json), for training and tests.
 
 A file:
 
@@ -18,7 +18,7 @@ up to ScoreCfg.max_hits hit times, from a hit time drawn at random. A song longe
 buffer is thus learned in pieces; with max_hits at least as many as its hit times, the
 window is the whole song.
 
-    python -m drum_robot.tasks.score.score_file scores/song.json   # what a file holds, and what drummers would not play
+    python -m drum_robot.tasks.score.score_file data/songs/song.json   # what a file holds, and what drummers would not play
 """
 
 import functools
@@ -178,7 +178,7 @@ if __name__ == "__main__":
     import sys
 
     names = list(DRUM_HANDS)  # the kit, without the simulator; drum_cfg.py has the same order
-    for path in expand(sys.argv[1:] or ["scores"]):
+    for path in expand(sys.argv[1:] or ["data/songs"]):
         seconds, drums, _ = read(path, tuple(names))
         hand_hits = [sum(1 for pair in drums if pair[h] >= 0) for h in range(2)]
         print(f"{Path(path).name}: {len(seconds)} hit times, {seconds[-1]:.1f} s; left {hand_hits[0]}, right {hand_hits[1]} hits")

@@ -4,7 +4,7 @@
     python scripts/play.py --checkpoint logs/<run>/model_500.pt
     python scripts/play.py --kinds groove                       # only this kind of score
     python scripts/play.py --headless --num_envs 256            # no window, only the results
-    python scripts/play.py --headless --video --score_files scores/<song>.json --whole
+    python scripts/play.py --headless --video --score_files data/songs/<song>.json --whole
                                                                 # a video at the real speed
 
 The policy plays its mean action, without the noise of training. After every episode the
@@ -51,7 +51,7 @@ parser.add_argument("--drums", type=str, nargs="+", default=None,
 parser.add_argument("--stage", type=int, nargs="+", default=None, help="Play the scores of these stages (tasks/score/stages.py), mixed.")
 parser.add_argument("--stage_weights", type=float, nargs="+", default=None, help="Share of each stage of --stage; default: the same.")
 parser.add_argument("--score_files", type=str, nargs="+", default=None,
-                    help="Score files or folders of them (scores/, tasks/score/score_file.py), mixed with --stage if given.")
+                    help="Score files or folders of them (data/songs/, tasks/score/score_file.py), mixed with --stage if given.")
 parser.add_argument("--files_weight", type=float, default=1.0, help="Share of --score_files in the mix with --stage; default 1, as one stage.")
 parser.add_argument("--whole", action="store_true", help="Play each score file whole from its first hit, not in windows of 32 hit times.")
 parser.add_argument("--quarter_notes", type=float, default=None,

@@ -49,7 +49,7 @@ parser.add_argument("--stage", type=int, nargs="+", default=None,
                     help="Play the scores of these stages (tasks/score/stages.py), mixed; the score options below change them all.")
 parser.add_argument("--stage_weights", type=float, nargs="+", default=None, help="Share of each stage of --stage; default: the same.")
 parser.add_argument("--score_files", type=str, nargs="+", default=None,
-                    help="Score files or folders of them (scores/, tasks/score/score_file.py), mixed with --stage if given.")
+                    help="Score files or folders of them (data/songs/, tasks/score/score_file.py), mixed with --stage if given.")
 parser.add_argument("--files_weight", type=float, default=1.0, help="Share of --score_files in the mix with --stage; default 1, as one stage.")
 parser.add_argument("--repeat_hands", type=str, default=None, choices=("turns", "one"), help="Hands of a repeat; default: turns.")
 parser.add_argument("--lead_in", type=float, default=None, help="Time before the first hit of a score [s]; default: as in ScoreCfg.")
