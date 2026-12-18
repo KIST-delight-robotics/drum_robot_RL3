@@ -5,6 +5,6 @@
 """
 
 from score.base.rule.one_hand import ONE_HAND_RULE
-from score.base.rule.two_hand import TWO_HAND_RULE
+from score.base.rule.two_hand import LEFT_TO_RIGHT, TWO_HAND_RULE
 
-__all__ = ["ONE_HAND_RULE", "TWO_HAND_RULE"]
+__all__ = ["LEFT_TO_RIGHT", "ONE_HAND_RULE", "TWO_HAND_RULE"]

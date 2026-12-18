@@ -9,7 +9,7 @@ import torch
 from drum_robot.tasks import stages
 from drum_robot.tasks.score import NO_TICK, Score, ScoreCfg, sheet2tensor
 from drum_robot.tasks.stages import StageCfg
-from score.base import DRUMS, EIGHTH, QUARTER, Meter, Note, Rest, Sheet, Tempo, Track
+from score.base import DRUMS, EIGHTH, QUARTER, TWO_HAND_RULE, Meter, Note, Rest, Sheet, Tempo, Track
 
 NAMES = list(DRUMS)
 DT = 0.001
@@ -116,6 +116,41 @@ def test_rest_before_each_hit_in_quarter_notes():
         _, drum, _, _, rest = sheet2tensor([Sheet(Tempo(tempo), Meter(), (right, left))], NAMES, DT)
         assert rest[0, :, 1].tolist() == [math.inf, 1.0, 1.0]  # hits at 0, 1.5 and 3.5
         assert rest[0, :, 0].tolist() == [0.0, 0.0, math.inf]  # the left's first note, at 3.5
+
+
+def test_stage_six_plays_both_hands_at_once():
+    from drum_robot.tasks.score import sheet2tensor
+    module = StageCfg("six").module
+    assert len(module.PAIRS) == 29 and all(left != right for left, right in module.PAIRS)
+    assert not module.WIDE & set(module.PAIRS) and module.WIDE <= set(TWO_HAND_RULE)
+    assert len(module.VARIATIONS) == 29 * 13 * 3 * 6 == 6786
+    for v in module.VARIATIONS[::499]:
+        ticks, drum, _, lengths, _ = sheet2tensor([module.sheet(v)], list(DRUMS), DT)
+        assert lengths.item() == 16  # one hit time per note pair
+        left, right = (DRUMS.index(d) for d in v["drums"])
+        assert drum[0, :, 0].tolist() == [left] * 16 and drum[0, :, 1].tolist() == [right] * 16
+
+
+def test_stage_seven_takes_turns_on_two_drums():
+    module = StageCfg("seven").module
+    assert len(module.PAIRS) == 32 and all(left != right for left, right in module.PAIRS)
+    assert len(module.VARIATIONS) == 32 * 13 * 3 * 6 == 7488
+    for v in module.VARIATIONS[::499]:
+        notes = [n for _, _, n in module.sheet(v).notes()]
+        left, right = v["drums"]
+        assert [(n.hand, n.instrument) for n in notes] == [("R", right), ("L", left)] * 8
+
+
+def test_stage_eight_fills_from_left_to_right():
+    from score.base import LEFT_TO_RIGHT
+    module = StageCfg("eight").module
+    assert len(module.VARIATIONS) == 70 * 2 * 13 * 3 * 6 == 32760
+    for v in module.VARIATIONS[::997]:
+        notes = [n for _, _, n in module.sheet(v).notes()]
+        k = v["every"]
+        assert len(notes) == 4 * k and [n.hand for n in notes] == ["R", "L"] * (2 * k)
+        assert [n.instrument for n in notes] == [d for d in v["drums"] for _ in range(k)]
+        assert [LEFT_TO_RIGHT.index(d) for d in v["drums"]] == sorted(LEFT_TO_RIGHT.index(d) for d in v["drums"])
 
 
 def test_generate_draws_from_the_pools_by_weight():

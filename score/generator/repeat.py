@@ -25,9 +25,9 @@ TRACK = "repeat"
 
 
 def repeat(tempo: Tempo, meter: Meter, bars: int, instrument: str, length: Duration,
-           pattern: tuple[str | None, ...] = ("R",), intensity: float = 0.5) -> Sheet:
-    """A sheet of `bars` bars of events of one `length`, the hands of `pattern` in turn.
-    The bars have to hold a whole number of such events."""
+           pattern: tuple[str | None, ...] = ("R",), intensity: float = 0.5, track: str = TRACK) -> Sheet:
+    """A sheet of `bars` bars of events of one `length`, the hands of `pattern` in turn, in one
+    track named `track`. The bars have to hold a whole number of such events."""
     if isinstance(bars, bool) or not isinstance(bars, int) or bars < 1:
         raise ValueError(f"repeat: bars {bars!r}: expected a whole number of at least 1")
     length = duration(length)
@@ -48,4 +48,4 @@ def repeat(tempo: Tempo, meter: Meter, bars: int, instrument: str, length: Durat
     for i in range(int(count)):
         hand = pattern[i % len(pattern)]
         events.append(Rest(length) if hand is None else Note(length, note.instrument, note.intensity, hand))
-    return Sheet(tempo, meter, (Track(TRACK, tuple(events)),))
+    return Sheet(tempo, meter, (Track(track, tuple(events)),))

@@ -9,7 +9,7 @@ to right as they stand in the kit.
          snare (on the hi-hat, on the left crash)
 
 The question is how a drummer plays, not what an arm could reach. TWO_HAND_RULE lists the allowed
-pairs (left drum, right drum).
+pairs (left drum, right drum); LEFT_TO_RIGHT the drums in the order of the table.
 """
 
 from score.base.instrument import DRUMS
@@ -45,3 +45,4 @@ def _read(table: str) -> tuple[tuple[str, str], ...]:
 
 
 TWO_HAND_RULE = _read(TABLE)
+LEFT_TO_RIGHT = tuple(TABLE.split("\n")[1].split()[3:])

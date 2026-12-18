@@ -23,7 +23,7 @@ from dataclasses import dataclass
 from score.base import EIGHTH, QUARTER, SIXTEENTH, Meter
 
 # Stage number -> module of this package.
-MODULES = {0: "zero", 1: "one", 2: "two", 3: "three", 4: "four", 5: "five"}
+MODULES = {0: "zero", 1: "one", 2: "two", 3: "three", 4: "four", 5: "five", 6: "six", 7: "seven", 8: "eight"}
 
 # What the stages play, of the elements of score.base: in 4/4, sheets of HITS notes of one of
 # LENGTHS. Each stage sets its own tempi and intensities.
