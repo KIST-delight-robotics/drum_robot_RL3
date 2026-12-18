@@ -1,8 +1,10 @@
-"""idle: how close a hand with nothing to play soon is to its idle point over the snare.
-Quality only; when it counts is schedule.py's.
+"""idle: how far a hand with nothing to play soon is outside the free sphere around its idle
+point over the snare. Distance only; when it counts is schedule.py's.
 
-    Q_idle = (r^2 - d^2) / (r^2 + d^2)      d: tip to idle point, r = IdleCfg.radius
-        d = 0: +1,  d = r: 0,  large d: -1 (already -0.96 at 10 cm: nearly flat far away)
+    E_idle = max(d - free_radius, 0) [m]     d: tip to idle point
+        0 anywhere in the sphere, so the hand need not sit on one point; outside it grows
+        with the distance, so the pull back is the same however far the hand is.
+Keeping still is left to action_rate_waiting and energy.
 """
 
 from __future__ import annotations
@@ -21,12 +23,12 @@ class IdleCfg:
     offset_ratio: float = 0.4  # left / right, so that the hands do not cross
     back_ratio: float = 0.2    # towards the waist
     height: float = 0.045      # [m] above the head
-    radius: float = 0.015      # [m] distance where Q = 0 (3 to 6 cm above the head)
+    free_radius: float = 0.03  # [m] no penalty within this distance of the idle point
 
     def __post_init__(self):
-        check(self, above_zero=("height", "radius"), at_least_zero=("offset_ratio", "back_ratio"))
-        if self.radius >= self.height:
-            raise ValueError("IdleCfg: radius has to be below height, so that the sphere stays above the head")
+        check(self, above_zero=("height", "free_radius"), at_least_zero=("offset_ratio", "back_ratio"))
+        if self.free_radius >= self.height:
+            raise ValueError("IdleCfg: free_radius has to be below height, so that the sphere stays above the head")
 
 
 class Idle:
@@ -49,8 +51,7 @@ class Idle:
         self.centres.copy_(torch.stack([snare_pos - offset - back, snare_pos + offset - back], dim=1))
         self.normal = snare_normal
 
-    def quality(self, tip_pos: torch.Tensor) -> torch.Tensor:
-        """(N, 2) from -1 to 1. tip_pos: (N, 2, 3) tips."""
-        d2 = (tip_pos - (self.centres + self.cfg.height * self.normal)).square().sum(dim=-1)
-        r2 = self.cfg.radius ** 2
-        return (r2 - d2) / (r2 + d2)
+    def excess(self, tip_pos: torch.Tensor) -> torch.Tensor:
+        """E_idle, (N, 2) [m], 0 or more. tip_pos: (N, 2, 3) tips."""
+        d = (tip_pos - (self.centres + self.cfg.height * self.normal)).norm(dim=-1)
+        return (d - self.cfg.free_radius).clamp(min=0.0)

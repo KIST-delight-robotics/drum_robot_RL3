@@ -12,7 +12,7 @@ times in ScheduleCfg:
     w_strike = a * Strike.weight (60 to 10 ms)
 
 What each pays (`Schedule.compute`, weights in ScheduleCfg):
-    idle        r_idle * dt * w_idle * Q_idle
+    idle        -r_idle * dt * w_idle * E_idle
     approach    r_approach * (gamma Phi_t - Phi_(t-1)), Phi = -a d, every step with a hit ahead
     strike      r_strike * dt * w_strike * Q_strike
     backswing   r_backswing * (Q_back(H_t) - Q_back(H_prev)), pads, tracked from T_S
@@ -44,7 +44,7 @@ from . import approach, backswing, downstroke, idle, strike
 @dataclass
 class ScheduleCfg:
     # Weights of the phases in r_phase, both hands together.
-    r_idle: float = 1.0       # per second, over the snare with nothing to play soon
+    r_idle: float = 3.0       # per metre outside the free sphere, per second, with nothing to play soon
     r_approach: float = 10.0  # per metre the tip comes closer to the sphere over its next drum
     r_strike: float = 2.0     # per second, heading for the valid contact region of the next hit
     # Per hit on a pad, not halved per hand; together at most 0.45 a hit.
@@ -98,7 +98,7 @@ TIME_NAMES = ("idle_interval", "approach_time", "idle_blend", "stroke_time", "do
 
 
 TERMS = ["r_phase"]
-# For TensorBoard, per hand: idle steps, those with d <= r, sum of Q_idle; approaches that ended,
+# For TensorBoard, per hand: idle steps, those within the free sphere, sum of E_idle [m]; approaches that ended,
 # those inside the sphere at the end; sum of w * Q_strike. Both hands: distance to the sphere's
 # centre at the ends [m]. Per environment: the part of r_phase from each phase.
 # Strokes, summed over correct hits on pads (both hands): count; backswing: H [m], Q_back(H),
@@ -108,7 +108,7 @@ TERMS = ["r_phase"]
 # time before the hit [s], physics steps moving down, speeding up, slowing down. Count, H, in
 # range, Q_back, eta, Q_down by intensity bin (ScheduleCfg.metric_bins).
 STATS = {f"{name}_{side}": "env" for side in ("left", "right")
-         for name in ("idle_steps", "idle_inside", "idle_q", "approach_ends", "approach_arrived", "strike_q")}
+         for name in ("idle_steps", "idle_inside", "idle_excess", "approach_ends", "approach_arrived", "strike_q")}
 STATS.update({"approach_centre": "env", "phase_idle": "env", "phase_approach": "env", "phase_strike": "env",
               "phase_backswing": "env", "phase_downstroke": "env"})
 # Sum over both hands of each phase weight (the mean per hand step is this / (2 * steps)).
@@ -191,7 +191,7 @@ class Schedule:
         w["strike"] = w["a"] * self.strike.weight(aim)
         w_idle, w_approach, w_strike = w["idle"], w["approach"], w["strike"]
         self.weights = w
-        q_idle = self.idle.quality(tip_pos)
+        e_idle = self.idle.excess(tip_pos)
         _, d, centre, ended = self.approach.progress(aim, w_approach > 0)
         # potential 형태: 구 근처에서 바로 들어 올려 쳐도 손해가 없고, 떠났다 돌아오기로는 쌓이지 않음.
         shaped = self.approach.shaping(w["a"], d)
@@ -212,7 +212,7 @@ class Schedule:
         struck = win.active & win.pad & (struck_tick >= 0) & (struck_tick == win.tick)
         q_down, eta, peak, peak_time = self.downstroke.quality(contact)
 
-        part_idle = 0.5 * c.r_idle * policy_dt * (w_idle * q_idle).sum(dim=1)
+        part_idle = -0.5 * c.r_idle * policy_dt * (w_idle * e_idle).sum(dim=1)
         part_approach = 0.5 * c.r_approach * shaped.sum(dim=1)
         part_strike = 0.5 * c.r_strike * policy_dt * (w_strike * q_strike).sum(dim=1)
         part_backswing = c.r_backswing * lift.sum(dim=1)
@@ -222,8 +222,8 @@ class Schedule:
         arrived = ended & (d == 0)
         for hand, side in enumerate(("left", "right")):
             stats[f"idle_steps_{side}"] = w_idle[:, hand]
-            stats[f"idle_inside_{side}"] = w_idle[:, hand] * (q_idle[:, hand] >= 0)
-            stats[f"idle_q_{side}"] = w_idle[:, hand] * q_idle[:, hand]
+            stats[f"idle_inside_{side}"] = w_idle[:, hand] * (e_idle[:, hand] == 0)
+            stats[f"idle_excess_{side}"] = w_idle[:, hand] * e_idle[:, hand]
             stats[f"approach_ends_{side}"] = ended[:, hand].float()
             stats[f"approach_arrived_{side}"] = arrived[:, hand].float()
             stats[f"strike_q_{side}"] = w_strike[:, hand] * q_strike[:, hand]

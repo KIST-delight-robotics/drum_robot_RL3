@@ -476,11 +476,11 @@ def test_idle_zones_lie_on_the_snare(env):
     env.step(zero(env))
     assert (env.score.next_drum[:, 0, 0] == snare).all() and (env.score.next_drum[:, 0, 1] < 0).all()
     stats = env.reward.stats
-    assert (stats["idle_steps_right"] == 1).all() and (stats["idle_steps_left"] == 0).all() and (stats["idle_q_left"] == 0).all()
+    assert (stats["idle_steps_right"] == 1).all() and (stats["idle_steps_left"] == 0).all() and (stats["idle_excess_left"] == 0).all()
     tip = env.sticks.tip_position()[:, 1]  # where the right tip is, at the start pose: far above and aside of its zone
-    assert (stats["idle_q_right"] < -0.9).all() and (stats["idle_q_right"] > -1).all() and (tip[:, 2] > middle[0, 2] + 0.2).all()
+    assert (stats["idle_excess_right"] > 0.1).all() and (tip[:, 2] > middle[0, 2] + 0.2).all()
     # The left one approaches (0.59 s ahead) and has no progress in its first step: r_phase is the right's idle part.
-    assert torch.allclose(env.reward.terms["r_phase"], 0.5 * 1.0 * env.policy_dt * stats["idle_q_right"])
+    assert torch.allclose(env.reward.terms["r_phase"], -0.5 * 3.0 * env.policy_dt * stats["idle_excess_right"])
     env.reset()
 
 

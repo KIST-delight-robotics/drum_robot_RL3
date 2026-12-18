@@ -459,11 +459,11 @@ class DrumEnv:
             # Bad contacts that began, per episode; share of the time the sticks were within
             # RewardCfg.stick_distance of each other, and touched.
             "bad_contacts": ratio(total["bad_contacts"], episodes),
-            # Over the policy steps weighted by w_idle (phase/schedule.py): the share within IdleCfg.radius
-            # of its idle point, and the mean Q_idle.
+            # Over the policy steps weighted by w_idle (phase/schedule.py): the share within IdleCfg.free_radius
+            # of its idle point, and the mean distance outside it [m].
             "idle/left": ratio(total["idle_inside_left"], total["idle_steps_left"]),
             "idle/right": ratio(total["idle_inside_right"], total["idle_steps_right"]),
-            "idle_quality": ratio(total["idle_q_left"] + total["idle_q_right"], total["idle_steps_left"] + total["idle_steps_right"]),
+            "idle_excess": ratio(total["idle_excess_left"] + total["idle_excess_right"], total["idle_steps_left"] + total["idle_steps_right"]),
             "stick_close": ratio(total["stick_close_time"], seconds),
             "stick_touch": ratio(total["stick_touch_time"], seconds),
             # How the strokes were made, per correct hit, over the last 0.3 s before it
