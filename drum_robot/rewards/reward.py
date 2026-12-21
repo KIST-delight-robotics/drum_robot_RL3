@@ -14,7 +14,7 @@
     stroke         stroke_quality           손목과 팔꿈치가 함께 만든 올바른 타격
     phase          r_phase                  손별 phase (idle, approach, backswing, downstroke,
                                             strike)를 시간 가중치로 합친 것 (phase/schedule.py)
-    waist          waist, waist_motion      허리 관절이 모드의 각도에 있고, 조용할 것
+    waist          waist, waist_motion      두 손이 쉴 때 허리가 스네어 정면에 있고, 조용할 것
     posture        joint_limit, resting, action_rate (쉬는 손에 더 강하게, phase의 w_idle)
     energy         energy                   관절의 기계적 일
     contact        stick_collision, bad_contact
@@ -77,7 +77,8 @@ class Reward:
         self.terms = {name: torch.zeros(num_envs, device=device) for name in TERMS}
         # 각 모듈이 세는 것: 환경마다, 또는 환경과 드럼, 행동의 관절마다.
         shape = {"env": (num_envs,), "drum": (num_envs, drum_pos.shape[1]), "joint": (num_envs, num_joints),
-                 "bin": (num_envs, len(cfg.phase.metric_bins) + 1)}
+                 "bin": (num_envs, len(cfg.phase.metric_bins) + 1), "hand_drum": (num_envs, 2 * drum_pos.shape[1]),
+                 "waist_bin": (num_envs, waist.SPEED_BINS + 1)}
         self.stats = {name: torch.zeros(shape[kind], device=device) for module in MODULES for name, kind in module.STATS.items()}
 
     def reset(self, env_ids: torch.Tensor):
@@ -113,7 +114,7 @@ class Reward:
         self.phase.compute(aimed, score, hit, m.hit_speed, tip_pos, tip_vel, steps,
                            self.drum_pos, self.drum_normal, self.drum_radius, self.physics_dt, self.policy_dt, terms, stats)
         segments = self.phase.segments
-        self.waist.compute(segments["idle"], waist_joint_pos, waist_joint_vel, self.policy_dt, terms, stats)
+        self.waist.compute(segments["idle"], waist_joint_pos, waist_joint_vel, self.policy_dt, terms, stats, hit, score.drum_ids)
         posture.compute(cfg, segments["idle_effective"], self.hand_joints, joint_pos, resting, actions, last_actions, self.physics_dt, self.policy_dt,
                         terms, stats)
         energy.compute(cfg, segments, work, torque_limited, self.hand_joints, self.policy_dt, terms, stats)

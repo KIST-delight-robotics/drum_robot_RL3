@@ -22,6 +22,8 @@ STATS = {
     "timing_quality": "env", "speed_quality": "env", "left_hits": "env", "right_hits": "env",
     # 드럼별: 응답했거나 놓친 타깃, 그리고 응답한 타깃.
     "drum_targets": "drum", "drum_correct": "drum",
+    # 손과 드럼별, 왼손 드럼들 다음 오른손 드럼들 (손 * M + 드럼): 같은 두 가지.
+    "hand_drum_targets": "hand_drum", "hand_drum_correct": "hand_drum",
 }
 
 
@@ -56,4 +58,10 @@ def compute(cfg: RewardCfg, score: Score, m: HitMatcher, physics_dt: float, term
     stats["drum_correct"] = torch.zeros_like(stats["drum_correct"]).scatter_add_(1, drums, hit.view(num_envs, -1).float())
     stats["drum_targets"] = torch.zeros_like(stats["drum_targets"]).scatter_add_(
         1, drums, (hit | m.missed_now).view(num_envs, -1).float())
+    num_drums = stats["drum_targets"].shape[1]
+    hands = score.drum_ids.clamp(min=0) + num_drums * torch.arange(2, device=hit.device)  # (N, S, 2)
+    stats["hand_drum_correct"] = torch.zeros_like(stats["hand_drum_correct"]).scatter_add_(
+        1, hands.view(num_envs, -1), hit.view(num_envs, -1).float())
+    stats["hand_drum_targets"] = torch.zeros_like(stats["hand_drum_targets"]).scatter_add_(
+        1, hands.view(num_envs, -1), (hit | m.missed_now).view(num_envs, -1).float())
     return hit, speed, q_speed

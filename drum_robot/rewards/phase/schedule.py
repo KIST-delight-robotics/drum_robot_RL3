@@ -46,7 +46,7 @@ from . import approach, backswing, downstroke, idle, strike
 @dataclass
 class ScheduleCfg:
     # Weights of the phases in r_phase, both hands together.
-    r_idle: float = 1.0       # per metre outside the free sphere, per second, with nothing to play soon
+    r_idle: float = 10.0      # per metre outside the free sphere, per second, with nothing to play soon
     r_approach: float = 10.0  # per metre the tip comes closer to the sphere over its next drum
     r_strike: float = 2.0     # per second, heading for the valid contact region of the next hit
     # Per hit on a pad, not halved per hand; together at most 0.45 a hit.

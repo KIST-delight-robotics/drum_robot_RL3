@@ -100,9 +100,12 @@ class RewardCfg:
     # 범위 끝 가까이의 관절에 대해, 초당 관절마다:
     #   joint_limit * (max(0, |p| - joint_limit_ratio) / (1 - joint_limit_ratio))^2
     # p: 관절 위치, 하한에서 -1, 상한에서 +1. 범위 중앙에서 joint_limit_ratio 안쪽은 0,
-    # 한계에서 전부. 한계 자체와 행동의 범위는 그대로 둔다.
+    # 한계에서 전부. 한계 자체와 행동의 범위는 그대로 둔다. 쉬는 팔의 관절에는
+    # (1 + joint_limit_idle * w_idle)배 (posture.py, action_rate와 같은 w_idle): 쉴 때 한계에
+    # 기대어 있지 않게, 칠 때의 자세는 그대로.
     joint_limit: float = -0.50
     joint_limit_ratio: float = 0.95
+    joint_limit_idle: float = 9.0
 
     def __post_init__(self):
         for name, value in vars(self).items():
@@ -113,7 +116,7 @@ class RewardCfg:
         for name in ("timing_sigma_s", "speed_scale", "stroke_wrist_share", "stroke_elbow_share", "stick_distance"):
             if getattr(self, name) <= 0:
                 raise ValueError(f"RewardCfg.{name} = {getattr(self, name)!r}: expected a value above 0")
-        for name in ("min_speed", "success_timing_s", "success_speed"):
+        for name in ("min_speed", "success_timing_s", "success_speed", "joint_limit_idle"):
             if getattr(self, name) < 0:
                 raise ValueError(f"RewardCfg.{name} = {getattr(self, name)!r}: expected a value of at least 0")
         if not 0 <= self.joint_limit_ratio < 1:

@@ -19,11 +19,12 @@ from drum_robot.rewards.common import check
 @dataclass
 class IdleCfg:
     """Idle point: from the snare centre, offset to the hand's side, back towards the waist,
-    height above the head. Ratios are of the snare head radius. Estimates; reach not checked."""
+    height above the head. Ratios are of the snare head radius. The sticks hover over the snare,
+    ready; much lower, the left wrist and the right shoulder_2 have to sit at their limits."""
     offset_ratio: float = 0.4  # left / right, so that the hands do not cross
     back_ratio: float = 0.2    # towards the waist
-    height: float = 0.045      # [m] above the head
-    free_radius: float = 0.03  # [m] no penalty within this distance of the idle point
+    height: float = 0.10       # [m] above the head
+    free_radius: float = 0.05  # [m] no penalty within this distance of the idle point
 
     def __post_init__(self):
         check(self, above_zero=("height", "free_radius"), at_least_zero=("offset_ratio", "back_ratio"))

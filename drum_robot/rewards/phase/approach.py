@@ -1,6 +1,7 @@
 """approach: the hand moves towards its next drum. Only progress is rewarded, not holding a place.
 
-    r_approach = 0.5 * w * (d_prev - d)      per hand, w = ScheduleCfg.r_approach [1/m], no dt
+    r_approach = 0.5 * w * (gamma * Phi_t - Phi_(t-1)),  Phi = -a d     per hand, no dt
+        w = ScheduleCfg.r_approach [1/m], a: the approach gate of schedule.py (0 while idle)
     d = max(0, |tip - c| - r)                distance outside the target sphere
     c = drum centre + ratio * R * u + height * n
         pad:    u towards the waist,           ratio = pad_offset_ratio (1/3)
@@ -8,9 +9,11 @@
         R: the drum's playing radius, n: its normal
 
 Closer: positive, further: negative, inside the sphere: 0. There is no reward for staying, so
-after arriving the hand is free to start its stroke when it likes. d_prev is dropped on reset,
-when the next hit changes (its drum or its hit tick) and when the hand enters the approach
-window, so that a jump of the target is not paid. Which steps are approach steps is decided by schedule.py.
+after arriving the hand is free to start its stroke when it likes. Phi is a potential: the sum
+over an episode does not depend on the path, so going away and coming back pays nothing, and a
+hand far from its drum when a rises from 0 to 1 pays for it then. `progress` (d_prev - d,
+dropped when the next hit changes or the hand enters the window) is kept for the metrics only.
+Which steps are approach steps is decided by schedule.py.
 """
 
 from __future__ import annotations

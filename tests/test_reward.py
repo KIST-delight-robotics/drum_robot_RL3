@@ -25,7 +25,7 @@ FAR = [500.0, 0.0, 0.0]
 # Made-up angle of the waist joint towards the snare [rad].
 SNARE_ANGLE = 0.3
 # Joints of the action: the waist, then left and right in turn, as in the robot.
-# The waist 1 m behind drum 0 (the snare here): the idle points lie at x = -/+0.08 m, y = -0.04 m, 0.045 m up, free within 0.03 m.
+# The waist 1 m behind drum 0 (the snare here): the idle points lie at x = -/+0.08 m, y = -0.04 m, 0.10 m up, free within 0.05 m.
 WAIST_POS = torch.tensor([0.0, -1.0, 0.0]).repeat(N, 1)
 HAND_JOINTS = torch.tensor([[j % 2 == 1 for j in range(9)], [j > 0 and j % 2 == 0 for j in range(9)]])
 
@@ -72,8 +72,8 @@ def test_correct_hit():
     reward = one_hit(1000, 1.85)
     # The total also holds r_phase: after the hit both hands are idle, far from the snare.
     idle = reward.terms["r_phase"][0].item()
-    far = sum(math.dist(FAR, (x, -0.04, 0.045)) - 0.03 for x in (-0.08, 0.08))
-    assert idle == pytest.approx(-0.5 * 1.0 * POLICY_DT * far, rel=1e-4)
+    far = sum(math.dist(FAR, (x, -0.04, 0.10)) - 0.05 for x in (-0.08, 0.08))
+    assert idle == pytest.approx(-0.5 * 10.0 * POLICY_DT * far, rel=1e-4)
     assert reward.terms["hit"][1:].abs().sum() == 0 and reward.total[0].item() == pytest.approx(2.0 + idle)
 
 
@@ -136,7 +136,7 @@ def test_phase_settings():
     from drum_robot.rewards.phase import ScheduleCfg
     from drum_robot.rewards.phase.strike import StrikeCfg
     cfg = RewardCfg()
-    assert (cfg.phase.r_idle, cfg.phase.r_approach, cfg.phase.r_strike) == (1.0, 10.0, 2.0)
+    assert (cfg.phase.r_idle, cfg.phase.r_approach, cfg.phase.r_strike) == (10.0, 10.0, 2.0)
     s, w = cfg.phase, cfg.phase.strike
     assert (s.idle_rest, s.approach_time, s.idle_blend, s.stroke_time) == (8.0, 0.8, 0.1, 0.24)
     assert (s.down_time, s.down_ratio, s.ab_blend, s.ab_ratio, s.bd_blend, s.bd_ratio, s.min_blend) == \
@@ -146,7 +146,7 @@ def test_phase_settings():
     a = cfg.phase.approach
     assert (a.pad_offset_ratio, a.pad_height, a.pad_radius, a.cymbal_offset_ratio, a.cymbal_height, a.cymbal_radius) == \
         pytest.approx((1 / 3, 0.08, 0.06, 3 / 4, 0.08, 0.06))
-    assert dataclasses.asdict(cfg)["phase"]["idle"]["height"] == 0.045  # saved with the run's settings
+    assert dataclasses.asdict(cfg)["phase"]["idle"]["height"] == 0.10  # saved with the run's settings
     with pytest.raises(TypeError):  # train.py --reward: the phase weights are not RewardCfg's
         dataclasses.replace(cfg, r_strike=6.0)
     with pytest.raises(ValueError):
@@ -228,24 +228,25 @@ def test_strike_quality_in_the_region():
     assert torch.isfinite(out).all() and (out >= 0).all() and (out <= 1).all()
 
 
-def test_approach_pays_progress_only():
-    w = 0.5 * 10.0  # r_approach for one hand [1/m]
+def test_approach_is_potential_based():
+    """r = w (gamma Phi_t - Phi_(t-1)), Phi = -a d (approach.py); here a = 1, 0.5 s ahead."""
+    w, g = 0.5 * 10.0, 0.995  # r_approach for one hand [1/m], ApproachCfg.gamma
     steps = Steps([(1000, 0)])
     assert steps.step(500, left=sphere(0, 0.26))["phase_approach"] == 0  # the first step: nothing to compare with
-    assert steps.step(510, left=sphere(0, 0.16))["phase_approach"] == pytest.approx(0.1 * w)  # 0.1 m closer
-    assert steps.step(520, left=sphere(0, 0.21))["phase_approach"] == pytest.approx(-0.05 * w)  # back
-    assert steps.step(530, left=sphere(0, 0.03))["phase_approach"] == pytest.approx(0.15 * w)  # into the sphere
+    assert steps.step(510, left=sphere(0, 0.16))["phase_approach"] == pytest.approx(w * (0.20 - g * 0.10))  # closer
+    assert steps.step(520, left=sphere(0, 0.21))["phase_approach"] == pytest.approx(w * (0.10 - g * 0.15))  # back
+    assert steps.step(530, left=sphere(0, 0.03))["phase_approach"] == pytest.approx(w * 0.15)  # into the sphere
     assert steps.step(540, left=sphere(0, 0.0))["phase_approach"] == 0  # inside: no reward for staying
     assert steps.step(810, left=sphere(0, 0.0))["approach_ends_left"] == 0  # 0.19 s ahead: fading out
-    stats = steps.step(850, left=sphere(0, 0.05))  # 0.15 s ahead: the weight is 0; the approach ended inside
+    stats = steps.step(850, left=sphere(0, 0.05))  # 0.15 s ahead: the approach ended inside
     assert stats["phase_approach"] == 0 and (stats["approach_ends_left"], stats["approach_arrived_left"]) == (1, 1)
     assert stats["approach_centre"] == pytest.approx(0.05)
     assert steps.step(860, left=sphere(0, 0.05))["approach_ends_left"] == 0  # once
-    # Too far ahead to approach: idle; the first approach step after it is not paid.
+    # Idle (a = 0, Phi = 0), then approach far from the drum: a hand away when a rises pays for it.
     steps = Steps([(2000, 0)])
     assert steps.step(400, left=sphere(0, 0.3))["idle_steps_left"] == 1
-    assert steps.step(1300, left=sphere(0, 0.1))["phase_approach"] == 0
-    assert steps.step(1310, left=sphere(0, 0.0))["phase_approach"] == pytest.approx(0.04 * w)
+    assert steps.step(1300, left=sphere(0, 0.1))["phase_approach"] == pytest.approx(-w * g * 0.04)
+    assert steps.step(1310, left=sphere(0, 0.0))["phase_approach"] == pytest.approx(w * 0.04)
 
 
 def test_approach_starts_over_when_the_hit_changes():
@@ -373,35 +374,35 @@ def test_stick_collision_and_bad_contact():
 def test_idle_pose():
     cfg = RewardCfg()
     c = cfg.phase.idle
-    assert (cfg.phase.r_idle, c.offset_ratio, c.back_ratio, c.height, c.free_radius) == (1.0, 0.4, 0.2, 0.045, 0.03)
-    per_metre = -0.5 * 1.0 * POLICY_DT  # one idle hand, per metre outside the free sphere, in a policy step
+    assert (cfg.phase.r_idle, c.offset_ratio, c.back_ratio, c.height, c.free_radius) == (10.0, 0.4, 0.2, 0.10, 0.05)
+    per_metre = -0.5 * 10.0 * POLICY_DT  # one idle hand, per metre outside the free sphere, in a policy step
 
     def idle_of(run, **tips):
         return reward_of(run, **tips).stats["phase_idle"][0].item()
 
-    # The right hand's idle point: (0.08, -0.04, 0.045), free within 0.03 m. The left plays, so
+    # The right hand's idle point: (0.08, -0.04, 0.10), free within 0.05 m. The left plays, so
     # the right's penalty is single_hand_idle_scale (0.3) of the whole.
     one = 0.3 * per_metre
     run = Run([(1000, 0)]).play({}, 300)  # the left hand has a hit 0.7 s ahead (approach), the right nothing
-    for tip in ([0.08, -0.04, 0.045], [0.08, -0.04, 0.02], [0.08, -0.04, 0.07], [0.105, -0.04, 0.045]):  # inside: 0
+    for tip in ([0.08, -0.04, 0.10], [0.08, -0.04, 0.06], [0.08, -0.04, 0.14], [0.125, -0.04, 0.10]):  # inside: 0
         assert idle_of(run, right=tip) == pytest.approx(0.0, abs=1e-9)
-    assert idle_of(run, right=[0.13, -0.04, 0.045]) == pytest.approx(0.02 * one)  # 2 cm outside
-    assert idle_of(run, right=[0.08, -0.04, 0.345]) == pytest.approx(0.27 * one)  # 27 cm outside: no flattening
-    assert idle_of(run, right=[-0.08, -0.04, 0.045]) == pytest.approx(0.13 * one)  # the other side
-    assert idle_of(run, left=[-0.08, -0.04, 0.045]) < 1e-6  # the left hand has a hit to play: nothing for it here
-    stats = {name: value[0].tolist() for name, value in reward_of(run, right=[0.13, -0.04, 0.045]).stats.items()}
+    assert idle_of(run, right=[0.15, -0.04, 0.10]) == pytest.approx(0.02 * one)  # 2 cm outside
+    assert idle_of(run, right=[0.08, -0.04, 0.42]) == pytest.approx(0.27 * one)  # 27 cm outside: no flattening
+    assert idle_of(run, right=[-0.08, -0.04, 0.10]) == pytest.approx(0.11 * one)  # the other side
+    assert idle_of(run, left=[-0.08, -0.04, 0.10]) < 1e-6  # the left hand has a hit to play: nothing for it here
+    stats = {name: value[0].tolist() for name, value in reward_of(run, right=[0.15, -0.04, 0.10]).stats.items()}
     assert (stats["idle_steps_left"], stats["idle_steps_right"], stats["idle_inside_right"]) == (0, 1, 0)
     assert stats["idle_excess_right"] == pytest.approx(0.02) and stats["idle_excess_left"] == 0
     # After the last hit both wait, each on its own side.
     run.play({1000: [hit(LEFT, 0)]}, 1010)
-    assert idle_of(run, left=[-0.08, -0.04, 0.045], right=[0.08, -0.04, 0.045]) == pytest.approx(0.0, abs=1e-9)
-    assert idle_of(run, left=[0.08, -0.04, 0.045], right=[-0.08, -0.04, 0.045]) == pytest.approx(2 * 0.13 * per_metre)  # crossed
+    assert idle_of(run, left=[-0.08, -0.04, 0.10], right=[0.08, -0.04, 0.10]) == pytest.approx(0.0, abs=1e-9)
+    assert idle_of(run, left=[0.08, -0.04, 0.10], right=[-0.08, -0.04, 0.10]) == pytest.approx(2 * 0.11 * per_metre)  # crossed
     # Environments without a score: both hands idle, 500 m away: the penalty grows with the distance.
-    far = sum(math.dist(FAR, (x, -0.04, 0.045)) - 0.03 for x in (-0.08, 0.08))
+    far = sum(math.dist(FAR, (x, -0.04, 0.10)) - 0.05 for x in (-0.08, 0.08))
     assert reward_of(run).terms["r_phase"][1:] == pytest.approx(torch.full((N - 1,), far * per_metre), rel=1e-5)
     # The first hit more than approach_time (0.8 s) ahead: still idle; half at 0.75 s; then approach.
     run = Run([(3000, 0)]).play({}, 10)
-    assert idle_of(run, left=[0.13, -0.04, 0.045], right=[0.08, -0.04, 0.045]) == pytest.approx(0.18 * per_metre)  # left 21 cm away, 18 cm out
+    assert idle_of(run, left=[0.13, -0.04, 0.10], right=[0.08, -0.04, 0.10]) == pytest.approx(0.16 * per_metre)  # left 21 cm away, 16 cm out
     run.play({}, 2250)
     assert reward_of(run).stats["idle_steps_left"][0].item() == pytest.approx(0.5, abs=1e-5)
     run.play({}, 2300)
@@ -471,9 +472,10 @@ def test_task_and_shaping():
         return reward
 
     full, half, none = play(1.0), play(0.5), play(0.0)
-    # Every term takes part (r_phase: the right hand is idle, far from the snare); the waist's
+    # Every term takes part (r_phase: the right hand is idle, far from the snare); the waist's two
     # in the environments with no score, where both hands rest (in environment 0 the left plays).
-    assert [name for name in TASK + SHAPING if full.terms[name][0] == 0] == ["waist"] and full.terms["waist"][1] != 0
+    assert [name for name in TASK + SHAPING if full.terms[name][0] == 0] == ["waist_motion", "waist"]
+    assert full.terms["waist"][1] != 0 and full.terms["waist_motion"][1] != 0
     task, shaping = sum(full.terms[name] for name in TASK), sum(full.terms[name] for name in SHAPING)
     for reward, scale in ((full, 1.0), (half, 0.5), (none, 0.0)):
         assert all(torch.equal(reward.terms[name], full.terms[name]) for name in TASK + SHAPING)  # the terms without the scale
@@ -543,8 +545,9 @@ def test_waist_holds_the_snare_while_both_hands_rest():
     ([(1000, 0, 1)], 900),      # both stroke
 ])
 def test_waist_is_free_while_a_hand_plays(targets, tick):
-    reward = waist_reward(Run(targets).play({}, tick), 40)
+    reward = reward_of(Run(targets).play({}, tick), waist=SNARE_ANGLE + math.radians(40), waist_vel=2.0)
     assert reward.stats["waist_weight"][0].item() == 0.0 and reward.terms["waist"][0].item() == 0.0
+    assert reward.terms["waist_motion"][0].item() == 0.0  # no speed cost on the waist while a hand plays
     assert (reward.terms["waist"][1:] == -2.0 * POLICY_DT).all()  # the other environments have no score: they rest
 
 
@@ -619,18 +622,44 @@ def test_stroke_quality_of_correct_hits_only():
 
 
 def test_joint_limit():
-    assert (RewardCfg().joint_limit, RewardCfg().joint_limit_ratio) == (-0.50, 0.95)
-    run = Run([(1000, 0)]).play({}, 10)
+    cfg = RewardCfg()
+    assert (cfg.joint_limit, cfg.joint_limit_ratio, cfg.joint_limit_idle) == (-0.50, 0.95, 9.0)
     joints = torch.zeros(N, 9)
     joints[0] = torch.tensor([0.0, 0.5, -0.95, 0.95, 0.975, -0.975, 1.0, -1.0, 1.001])  # 0.975: half way into the last 5 %
+    each = -0.50 * POLICY_DT * (0.25 + 0.25 + 1 + 1 + 1.02 ** 2)
+    # Both hands play (0.1 s ahead): nothing up to 95 % of the range; at the limit -0.5 per second and joint.
+    playing = reward_of(Run([(1000, 0, 1)]).play({}, 900), joints=joints)
+    assert playing.terms["joint_limit"][0].item() == pytest.approx(each, rel=1e-3)
+    # Both rest: (1 + joint_limit_idle) times that.
+    run = Run([(1000, 0)]).play({}, 10)
     reward = reward_of(run, joints=joints)
-    # Nothing up to 95 % of the range; at the limit -0.5 per second and joint.
-    assert reward.terms["joint_limit"][0].item() == pytest.approx(-0.50 * POLICY_DT * (0.25 + 0.25 + 1 + 1 + 1.02 ** 2), rel=1e-3)
+    assert reward.terms["joint_limit"][0].item() == pytest.approx(10.0 * each, rel=1e-3)
     assert reward.terms["joint_limit"][1:].abs().sum() == 0
     assert reward.stats["joint_near_limit"][0].tolist() == [0, 0, 0, 0, 1, 1, 1, 1, 1] and not reward.stats["joint_near_limit"][1:].any()
     assert torch.allclose(reward.total, sum(reward.terms.values()))
     with pytest.raises(ValueError):
         RewardCfg(joint_limit_ratio=1.0)
+
+
+def test_waist_metrics_per_hand_and_drum():
+    # The left stick hits drum 0 with the waist 10 degrees left of the snare.
+    tick = 1000
+    reward = reward_of(Run([(1000, 0)]).play({tick: [hit(LEFT, 0, speed=1.85)]}, tick + 5),
+                       waist=SNARE_ANGLE + math.radians(10.0), waist_vel=0.25)
+    m = DRUM_POS.shape[1]
+    stats = reward.stats
+    assert stats["hand_drum_correct"][0].tolist() == [1.0] + [0.0] * (2 * m - 1)
+    assert stats["hand_drum_targets"][0].tolist() == [1.0] + [0.0] * (2 * m - 1)
+    assert stats["hit_waist"][0, 0].item() == pytest.approx(math.radians(10.0), abs=1e-5)
+    assert stats["hit_waist"][0, 1:].abs().sum() == 0 and stats["hit_waist"][1:].abs().sum() == 0
+    assert stats["hit_waist_sq"][0, 0].item() == pytest.approx(math.radians(10.0) ** 2, abs=1e-6)
+    # Speed 0.25 rad/s falls into bin 2; at rest or in play by the waist weight w.
+    w = stats["waist_weight"][0].item()
+    hist = stats["waist_rest_hist"][0] + stats["waist_play_hist"][0]
+    assert hist.sum().item() == pytest.approx(1.0) and hist[2].item() == pytest.approx(1.0)
+    assert stats["waist_rest_hist"][0, 2].item() == pytest.approx(w)
+    assert stats["waist_speed_sq"][0].item() == pytest.approx(0.0625)
+    assert stats["waist_play_speed_sq"][0].item() == pytest.approx((1 - w) * 0.0625)
 
 
 def test_waist_motion():
@@ -641,6 +670,11 @@ def test_waist_motion():
     assert still == 0
     assert slow == pytest.approx(-0.2 * POLICY_DT * 1.0)
     assert fast == pytest.approx(-0.2 * POLICY_DT * 4.0)  # squared, either direction
+    # The weight of the waist term: half of it, half the cost.
+    half = Run([(1000, 0)]).play({}, 250)  # 0.75 s ahead: halfway from idle into approach
+    reward = reward_of(half, cfg=cfg, waist_vel=1.0)
+    w = reward.stats["waist_weight"][0].item()
+    assert 0.0 < w < 1.0 and reward.terms["waist_motion"][0].item() == pytest.approx(-0.2 * POLICY_DT * w)
 
 
 # -- phase weights (rewards/phase/schedule.py) -------------------------------------------
@@ -710,7 +744,7 @@ def test_single_hand_idle_leaves_the_phase_weights_and_the_waist():
     """The left approaches, the right rests (0.6 s ahead): the right's idle penalty is 0.3 of the
     whole, with k = 0 none, with k = 1 the whole; the phase weights and the waist do not change."""
     run = Run([(1000, 0)]).play({}, 400)
-    tip = [0.13, -0.04, 0.045]  # the right 2 cm outside its free sphere
+    tip = [0.15, -0.04, 0.10]  # the right 2 cm outside its free sphere
     out = {}
     for k in (0.0, 0.3, 1.0):
         cfg = RewardCfg(phase=ScheduleCfg(single_hand_idle_scale=k))
@@ -721,7 +755,7 @@ def test_single_hand_idle_leaves_the_phase_weights_and_the_waist():
         assert reward.terms["waist"][0].item() == 0.0  # a hand plays: the waist is free
         out[k] = reward.stats["phase_idle"][0].item()
     assert out[0.0] == pytest.approx(0.0, abs=1e-9)
-    assert out[0.3] == pytest.approx(0.3 * out[1.0]) and out[1.0] == pytest.approx(-0.5 * 1.0 * POLICY_DT * 0.02)
+    assert out[0.3] == pytest.approx(0.3 * out[1.0]) and out[1.0] == pytest.approx(-0.5 * 10.0 * POLICY_DT * 0.02)
 
 
 def test_phase_weights_apply_to_idle_approach_and_strike():
@@ -733,27 +767,23 @@ def test_phase_weights_apply_to_idle_approach_and_strike():
 
 
 def test_interval_and_the_stroke_window_start():
-    """T from the previous hit's scheduled tick; tracked from T_S, or at once when T <= stroke_time,
-    also after an early hit."""
+    """T from the previous hit's scheduled tick (Score.interval); tracked from T_S, or at once when
+    T <= stroke_time, also after an early hit."""
     steps = Steps([(1000, 0), (1500, 0), (1625, 0)])
-    window, interval = steps.reward.phase.window, steps.reward.phase.interval
+    window, interval = steps.reward.phase.window, steps.run.score.interval
     steps.step(900)
-    assert interval.last[0, 0] == -1 and window.start[0, 0].item() == pytest.approx(0.24)  # the first hit: T infinite
+    assert interval[0, 0].item() == math.inf and window.start[0, 0].item() == pytest.approx(0.24)  # the first hit: T infinite
     steps.step(1010, hits={1000: [hit(LEFT, 0)]})
-    assert (interval.last[0, 0].item(), interval.next[0, 0].item()) == (1000, 1500)
-    assert window.start[0, 0].item() == pytest.approx(0.24)  # T 0.5 s
+    assert interval[0, 0].item() == pytest.approx(0.5) and window.start[0, 0].item() == pytest.approx(0.24)
     steps.step(1480, hits={1470: [hit(LEFT, 0)]})  # 30 ms early: the next hit 145 ms ahead, T 125 ms
-    assert (interval.last[0, 0].item(), interval.next[0, 0].item()) == (1500, 1625)
+    assert interval[0, 0].item() == pytest.approx(0.125)
     assert window.start[0, 0].item() == math.inf and window.tick[0, 0] == 1625
-    steps.reward.reset(torch.arange(N))
-    assert interval.last[0, 0] == -1 and interval.next[0, 0] == -1
 
 
-def test_approach_weight_and_round_trips():
-    """r_approach * w_approach * (d_prev - d) rewards moving out while w is low and back when it is
-    high, and the reverse costs. Kept as designed; this measures how much (the first hit, w
-    rising from 0.8 to 0.7 s ahead)."""
-    r = 0.5 * 2.0
+def test_approach_round_trips_pay_nothing():
+    """Potential-based: going out and coming back pays about nothing, whenever it happens (only the
+    gamma of each step is left), and reaching the drum pays the same early or late."""
+    r = 0.5 * 10.0
 
     def total(path):
         steps = Steps([(2000, 0)])
@@ -761,17 +791,16 @@ def test_approach_weight_and_round_trips():
 
     ticks = range(1210, 1400, 10)
     inside = [(t, 0.0) for t in ticks]
-    out_low_back_high = [(t, 0.0 if t < 1220 or t >= 1300 else 0.36) for t in ticks]   # out at w 0.10, back at w 1
-    in_low_out_high = [(t, 0.36 if t < 1220 or t >= 1300 else 0.0) for t in ticks]   # the reverse
-    early = [(t, 0.36 if t < 1220 else 0.0) for t in ticks]    # from 0.3 m outside: there at w 0.10
-    late = [(t, 0.36 if t < 1300 else 0.0) for t in ticks]     # there at w 1
-    w_low = phase_weights(math.inf, [0.78])["approach"].item()
-    assert w_low == pytest.approx(0.104, abs=1e-3)
+    out_low_back_high = [(t, 0.0 if t < 1220 or t >= 1300 else 0.36) for t in ticks]
+    in_low_out_high = [(t, 0.36 if t < 1220 or t >= 1300 else 0.0) for t in ticks]
+    early = [(t, 0.36 if t < 1220 else 0.0) for t in ticks]
+    late = [(t, 0.36 if t < 1300 else 0.0) for t in ticks]
     assert total(inside) == 0
-    assert total(out_low_back_high) == pytest.approx(r * 0.3 * (1 - w_low), rel=1e-4)
-    assert total(in_low_out_high) == pytest.approx(-r * 0.3 * (1 - w_low), rel=1e-4)
-    assert total(early) == pytest.approx(r * 0.3 * w_low, rel=1e-4)
-    assert total(late) == pytest.approx(r * 0.3, rel=1e-4)
+    small = 0.05 * r * 0.3  # the gamma terms of 8 steps 0.3 m out
+    assert abs(total(out_low_back_high)) < small
+    # In, then out to 0.3 m for the last steps (a = 1): that end costs r * 0.3, whenever the trip.
+    assert total(in_low_out_high) == pytest.approx(-r * 0.3, abs=2 * small)
+    assert total(early) == pytest.approx(total(late), abs=small)
 
 
 # -- backswing and downstroke (rewards/phase/backswing.py, downstroke.py) -------------

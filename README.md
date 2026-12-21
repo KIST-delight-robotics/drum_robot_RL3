@@ -166,14 +166,14 @@ of 5 (13), quarters, eighths or sixteenths, and one intensity of 0.5 to 1.0 in s
 | Stage | Content | Sheets |
 |---|---|---|
 | 0 | Rests only: both hands wait over the snare. 13 tempi x 3 lengths | 39 |
-| 1 | One drum, one hand, 16 notes. 12 (drum, hand) pairs: snare and the toms with either hand, hi-hat, ride and right crash with the right, left crash with the left; x 13 x 3 x 6 | 2,808 |
-| 2 | One drum, the hands taking turns. The snare and the three toms x either hand first x 13 x 3 x 6 | 1,872 |
-| 3 | Stage 1 with 4 of the 16 notes made rests, at 3 places drawn per sheet (fixed seed) | 8,424 |
-| 4 | Stage 2 with rests, the same way | 5,616 |
-| 5 | One hand moving between two drums, 4 or 2 notes on each in turn; the pairs of the one-hand rule within each hand's drums (20 left, 42 right) x 13 x quarters and eighths x 6 x 2 | 19,344 |
-| 6 | Both hands at once, each on its own drum; the two-hand rule but the same drum, the three widest pairs and a hand off its drums (22) x 13 x 3 x 6 | 5,148 |
-| 7 | The hands taking turns, the right first, each on its own drum; the two-hand rule but the same drum and a hand off its drums (23) x 13 x 3 x 6 | 5,382 |
-| 8 | fill: snare and the three toms from left to right, 4 or 2 notes on each, the right hand first on each new drum (468); join: the hands on their own drums, then one comes over to the other's drum, and back (13,572); each hand on its own drums | 14,040 |
+| 1 | One drum, one hand, 16 notes. 8 drums x 2 hands x 13 x 3 x 6 | 3,744 |
+| 2 | One drum, the hands taking turns. 8 drums x either hand first x 13 x 3 x 6 | 3,744 |
+| 3 | Stage 1 with 4 of the 16 notes made rests, at 3 places drawn per sheet (fixed seed) | 11,232 |
+| 4 | Stage 2 with rests, the same way | 11,232 |
+| 5 | One hand moving between two drums, 4 or 2 notes on each in turn; the pairs of the one-hand rule (56) x 2 hands x 13 x quarters and eighths x 6 x 2 | 34,944 |
+| 6 | Both hands at once, each on its own drum; the two-hand rule but the same drum and the three widest pairs (29) x 13 x 3 x 6 | 6,786 |
+| 7 | The hands taking turns, the right first, each on its own drum; the two-hand rule but the same drum (32) x 13 x 3 x 6 | 7,488 |
+| 8 | fill: 4 drums from left to right, 4 or 2 notes on each, the right hand first on each new drum (32,760); join: the hands on their own drums, then one comes over to the other's drum, and back (29,016) | 61,776 |
 
 Rules of playing, as tables in `score/base/rule/`:
 - `one_hand.py`: which drum one hand may play right after another (every pair for now).

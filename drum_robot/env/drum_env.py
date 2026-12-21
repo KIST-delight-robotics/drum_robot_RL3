@@ -27,6 +27,7 @@ from drum_robot.env.step_graph import StepGraph
 from drum_robot.observations.observation import Observation
 from drum_robot.rewards.phase import SEGMENTS
 from drum_robot.rewards.reward import Reward
+from drum_robot.rewards import waist
 from drum_robot.rewards.waist import snare_angle
 from drum_robot.robots.robot_cfg import JOINT_LIMITS_DEG, WAIST_JOINT_HEIGHT
 from drum_robot.sensors.contact_cfg import STICK_PARTS, ZONES
@@ -37,6 +38,20 @@ from drum_robot.tasks.hit_matcher import HitMatcher
 from drum_robot.tasks.score import Score
 
 # What is kept of every physics step of a policy step: buffer name -> field of StickHits.
+def percentile(counts: list[float], q: float, width: float) -> float:
+    """The q quantile of a histogram of bins `width` wide from 0, as the upper edge of its bin;
+    inf in the last bin (everything above); nan if empty."""
+    total = sum(counts)
+    if total <= 0:
+        return float("nan")
+    seen = 0.0
+    for i, c in enumerate(counts):
+        seen += c
+        if seen >= q * total:
+            return (i + 1) * width if i < len(counts) - 1 else float("inf")
+    return float("inf")
+
+
 EVENT_FIELDS = {
     "hit": "hit",
     "tip_onset": "tip_onset",
@@ -489,6 +504,22 @@ class DrumEnv:
             out[f"near_limit/{joint}"] = ratio(near, total["steps"])  # share of the policy steps beyond RewardCfg.joint_limit_ratio
         for drum, hit, asked in zip(DRUMS, total["drum_correct"], total["drum_targets"]):
             out[f"recall/{drum}"] = ratio(hit, asked)
+        # Per hand and drum: recall, and the waist angle at the correct hits, seen from the
+        # snare's angle (positive: turned left) [deg], mean and spread.
+        for index, (hit, asked, angle, angle_sq) in enumerate(zip(total["hand_drum_correct"], total["hand_drum_targets"],
+                                                                  total["hit_waist"], total["hit_waist_sq"])):
+            name = f"{('left', 'right')[index // len(DRUMS)]}_{list(DRUMS)[index % len(DRUMS)]}"
+            out[f"recall_hand/{name}"] = ratio(hit, asked)
+            mean = ratio(angle, hit)
+            out[f"waist_at/{name}"] = math.degrees(mean)
+            out[f"waist_spread/{name}"] = math.degrees(math.sqrt(max(ratio(angle_sq, hit) - mean * mean, 0.0))) if hit > 0 else float("nan")
+        # Waist speed [rad/s]: RMS over all steps and while a hand plays, and the 95th percentile
+        # at rest and in play, from histograms of SPEED_BIN (the upper edge of the bin).
+        out["waist_speed_rms"] = math.sqrt(ratio(total["waist_speed_sq"], total["steps"]))
+        out["waist_play_rms"] = math.sqrt(ratio(total["waist_play_speed_sq"], total["waist_play_weight"]))
+        for part in ("rest", "play"):
+            counts = total[f"waist_{part}_hist"]
+            out[f"waist_{part}_p95"] = percentile(counts, 0.95, waist.SPEED_BIN)
         # Per stage of the score mix (tasks/stages): episodes, recall, wrong hits per target.
         for name, (n, hit, bad, miss) in zip(self.score.stage_names, zip(*by_stage)):
             out[f"stage/{name}/episodes"] = n

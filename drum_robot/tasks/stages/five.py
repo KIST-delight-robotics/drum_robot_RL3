@@ -1,9 +1,9 @@
 """Stage 5: one hand moving between two drums, a number of notes (EVERY) on each in turn, HITS notes.
 
-Its variations: a pair of drums of score.base.ONE_HAND_RULE times a hand (2), both drums among
-the hand's one.HAND_DRUMS (20 pairs for the left, 42 for the right), times a tempo of one.TEMPI
-(13) times a note length of LENGTHS (4 and 8; 2) times an intensity of one.INTENSITIES (6) times
-the notes on each drum before it moves, EVERY (4 or 2): 19344 sheets. No sixteenths: one hand rarely moves between drums at
+Its variations: a pair of drums of score.base.ONE_HAND_RULE (now every ordered pair, 8 x 7 = 56)
+times a hand (2) times a tempo of one.TEMPI (13) times a note length of LENGTHS (4 and 8; 2)
+times an intensity of one.INTENSITIES (6) times the notes on each drum before it moves,
+EVERY (4 or 2): 34944 sheets. No sixteenths: one hand rarely moves between drums at
 sixteenths; the hands take turns there.
 """
 
@@ -15,7 +15,7 @@ KIND = "move"
 EVERY = (4, 2)
 LENGTHS = (QUARTER, EIGHTH)
 AXES = {"drums": ONE_HAND_RULE, "hand": HANDS, "tempo": one.TEMPI, "length": LENGTHS, "intensity": one.INTENSITIES, "every": EVERY}
-VARIATIONS = variations(AXES, exclude=lambda v: not set(v["drums"]) <= set(one.HAND_DRUMS[v["hand"]]))
+VARIATIONS = variations(AXES)
 
 
 def sheet(v: dict) -> Sheet:

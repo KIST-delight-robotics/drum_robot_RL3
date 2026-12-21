@@ -2,8 +2,8 @@
 
 Its variations: a pair (left drum, right drum) of score.base.TWO_HAND_RULE but the same drum for
 both, which the sticks would hit together, and but the WIDE pairs, which one waist angle likely
-does not reach at once, and but the pairs with a hand off its one.HAND_DRUMS (22 pairs), times a tempo of one.TEMPI (13) times a note length
-of LENGTHS (3) times an intensity of one.INTENSITIES (6), the same for both hands: 5148
+does not reach at once (40 - 8 - 3 = 29), times a tempo of one.TEMPI (13) times a note length
+of LENGTHS (3) times an intensity of one.INTENSITIES (6), the same for both hands: 6786
 sheets.
 """
 
@@ -14,8 +14,7 @@ from score.generator import repeat
 KIND = "unison"
 # Far apart (0.82 to 0.93 m), at the two ends of the kit: allowed one after the other, not at once.
 WIDE = {("hihat", "crash_r"), ("hihat", "ride"), ("crash_l", "crash_r")}
-PAIRS = tuple((left, right) for left, right in TWO_HAND_RULE
-              if left != right and (left, right) not in WIDE and one.plays(left, right))
+PAIRS = tuple((left, right) for left, right in TWO_HAND_RULE if left != right and (left, right) not in WIDE)
 AXES = {"drums": PAIRS, "tempo": one.TEMPI, "length": LENGTHS, "intensity": one.INTENSITIES}
 VARIATIONS = variations(AXES)
 
