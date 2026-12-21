@@ -35,6 +35,7 @@ from drum_robot.state import stick_state
 from drum_robot.state.joint_work import JointWork
 from drum_robot.tasks.hit_detector import HitDetector
 from drum_robot.tasks.hit_matcher import HitMatcher
+from drum_robot.tasks import stages
 from drum_robot.tasks.score import Score
 
 # What is kept of every physics step of a policy step: buffer name -> field of StickHits.
@@ -209,7 +210,8 @@ class DrumEnv:
         self.reward = Reward(cfg.reward, self.score, self.matcher, self.detector.drum_pos, self.detector.drum_normal,
                              self.detector.drum_radius, snare_angle(drum_names, drum_pos[:, :2]), hand_joints,
                              drum_names.index("snare"), self.scene.env_origins + waist_joint,
-                             self.physics_dt, self.policy_dt, cymbal_side=self._cymbal_side(drum_names, drum_pos))
+                             self.physics_dt, self.policy_dt, cymbal_side=self._cymbal_side(drum_names, drum_pos),
+                             drum_names=drum_names)
         self.rew = self.reward.total  # (N,) reward of the last policy step, refreshed by step
         # Sums over the running episode of every environment: the reward and its terms, what
         # the reward counts, and what only the environment sees. `finished` adds up the
@@ -221,6 +223,10 @@ class DrumEnv:
         self.finished_episodes = 0
         # The same, per stage of the score mix (Score.part): episodes, correct hits, wrong hits, missed targets.
         self.finished_stage = torch.zeros(4, len(self.score.stage_names), device=self.device)
+        # Correct hits and targets per hand and drum, without the stages of stages.EXTRA, which
+        # only weight up a part of the others (recall_hand_core).
+        self.core_parts = torch.tensor([name not in stages.EXTRA for name in self.score.stage_names], device=self.device)
+        self.finished_core = {name: torch.zeros_like(self.finished[name]) for name in ("hand_drum_correct", "hand_drum_targets")}
 
         self.reset()
 
@@ -306,6 +312,9 @@ class DrumEnv:
             counts = torch.stack([torch.ones_like(sums["correct_hits"][ended]), sums["correct_hits"][ended],
                                   sums["wrong_hits"][ended], sums["missed_targets"][ended]])
             self.finished_stage.index_add_(1, part[mine], counts[:, mine])
+            core = ended[~mine | self.core_parts[part.clamp(min=0)]]
+            for name, value in self.finished_core.items():
+                value += sums[name][core].sum(dim=0)
             self.reset(ended)  # also refreshes the observation, with the new scores
         else:
             self.observation.get(self.score.goal_drum, self.score.time_to_hit, self.score.target_intensity)
@@ -395,7 +404,10 @@ class DrumEnv:
         total = {name: value.tolist() for name, value in self.finished.items()}
         episodes = self.finished_episodes
         by_stage = self.finished_stage.tolist()
+        core = {name: value.tolist() for name, value in self.finished_core.items()}
         if clear:
+            for value in self.finished_core.values():
+                value.zero_()
             for value in self.finished.values():
                 value.zero_()
             self.finished_episodes = 0
@@ -510,6 +522,9 @@ class DrumEnv:
                                                                   total["hit_waist"], total["hit_waist_sq"])):
             name = f"{('left', 'right')[index // len(DRUMS)]}_{list(DRUMS)[index % len(DRUMS)]}"
             out[f"recall_hand/{name}"] = ratio(hit, asked)
+            out[f"targets_hand/{name}"] = asked
+            out[f"recall_hand_core/{name}"] = ratio(core["hand_drum_correct"][index], core["hand_drum_targets"][index])
+            out[f"targets_hand_core/{name}"] = core["hand_drum_targets"][index]
             mean = ratio(angle, hit)
             out[f"waist_at/{name}"] = math.degrees(mean)
             out[f"waist_spread/{name}"] = math.degrees(math.sqrt(max(ratio(angle_sq, hit) - mean * mean, 0.0))) if hit > 0 else float("nan")

@@ -39,10 +39,10 @@ from drum_robot.tasks.score import Score
 
 MODULES = [hits, stroke, phase, waist, posture, energy, contact, stroke_shape]
 # 항들, 보고되는 순서대로.
-TERMS = ["hit", "stroke_quality", "wrong", "missed", "r_phase", "waist", "waist_motion", "joint_limit", "resting", "action_rate", "energy",
+TERMS = ["hit", "stroke_quality", "wrong", "missed", "r_phase", "waist", "waist_motion", "waist_face", "joint_limit", "resting", "action_rate", "energy",
          "stick_collision", "bad_contact"]
 TASK = ["hit", "wrong", "missed", "energy", "action_rate", "waist_motion", "joint_limit", "resting", "stick_collision", "bad_contact"]
-SHAPING = ["r_phase", "waist", "stroke_quality"]
+SHAPING = ["r_phase", "waist", "stroke_quality", "waist_face"]
 assert sorted(TERMS) == sorted(name for module in MODULES for name in module.TERMS) == sorted(TASK + SHAPING)
 
 
@@ -50,14 +50,15 @@ class Reward:
     def __init__(self, cfg: RewardCfg, score: Score, matcher: HitMatcher, drum_pos: torch.Tensor,
                  drum_normal: torch.Tensor, drum_radius: torch.Tensor, waist_angle: float,
                  hand_joints: torch.Tensor, snare: int, waist_pos: torch.Tensor, physics_dt: float, policy_dt: float,
-                 cymbal_side: torch.Tensor | None = None):
+                 cymbal_side: torch.Tensor | None = None, drum_names: list[str] | None = None):
         """drum_pos: (N, M, 3) 월드 좌표계에서 각 연주 표면의 중심.
         drum_normal: (M, 3). drum_radius: (M,) 연주 표면의 반지름 [m].
         waist_angle: 두 손이 쉴 때 허리의 목표 각도 [rad], `waist.snare_angle`. hand_joints: (2, A) bool, 행동의 어느 관절이
         왼팔과 오른팔에 속하는지. snare: 드럼들 중 스네어의 인덱스.
         waist_pos: (N, 3) 월드 좌표계에서의 허리 관절. cymbal_side:
         (M, 3) 심벌이면 그 평면 안에서 축으로부터 타격하는 에지로 향하는 단위 벡터,
-        패드면 0 (None: 모두 패드)."""
+        패드면 0 (None: 모두 패드). drum_names: 드럼 순서, waist_face의 손-드럼을 찾는 데
+        (None: waist_face 없음)."""
         self.cfg, self.score, self.matcher = cfg, score, matcher
         self.drum_pos, self.drum_normal, self.drum_radius = drum_pos, drum_normal, drum_radius
         self.cymbal_side = torch.zeros_like(drum_normal) if cymbal_side is None else cymbal_side
@@ -66,7 +67,7 @@ class Reward:
         num_joints = hand_joints.shape[1]
         self.snare, self.snare_radius = snare, drum_radius[snare].item()
         num_envs, device = drum_pos.shape[0], drum_pos.device
-        self.waist = waist.Waist(cfg.waist, waist_angle)
+        self.waist = waist.Waist(cfg.waist, waist_angle, drum_names, drum_pos.device)
         self.stroke_shape = stroke_shape.StrokeShape(num_envs, device)
         self.phase = phase.Schedule(cfg.phase, cfg.min_speed, cfg.max_speed, num_envs, device)
         self.phase.place(drum_pos[:, snare], self.snare_radius, drum_normal[snare], waist_pos)
@@ -114,7 +115,8 @@ class Reward:
         self.phase.compute(aimed, score, hit, m.hit_speed, tip_pos, tip_vel, steps,
                            self.drum_pos, self.drum_normal, self.drum_radius, self.physics_dt, self.policy_dt, terms, stats)
         segments = self.phase.segments
-        self.waist.compute(segments["idle"], waist_joint_pos, waist_joint_vel, self.policy_dt, terms, stats, hit, score.drum_ids)
+        self.waist.compute(segments["idle"], waist_joint_pos, waist_joint_vel, self.policy_dt, terms, stats, hit, score.drum_ids,
+                           aimed, self.phase.weights)
         posture.compute(cfg, segments["idle_effective"], self.hand_joints, joint_pos, resting, actions, last_actions, self.physics_dt, self.policy_dt,
                         terms, stats)
         energy.compute(cfg, segments, work, torque_limited, self.hand_joints, self.policy_dt, terms, stats)

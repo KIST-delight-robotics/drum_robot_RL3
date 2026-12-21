@@ -101,7 +101,15 @@ if args.tail is not None:
     score["tail_s"] = args.tail
 mix = stages.mix(args.stage, args.stage_weights) if args.stage else env_cfg.score.stages
 env_cfg.score = dataclasses.replace(env_cfg.score, stages=stages.replace_all(mix, **score), seed=seed)
-env_cfg.reward = dataclasses.replace(env_cfg.reward, **{name: float(value) for name, value in (item.split("=") for item in args.reward)})
+def override(cfg, name: str, value: float):
+    """cfg with `name` set to value; "waist.face" sets a field of a field."""
+    head, _, rest = name.partition(".")
+    return dataclasses.replace(cfg, **{head: override(getattr(cfg, head), rest, value) if rest else value})
+
+
+for item in args.reward:
+    name, value = item.split("=")
+    env_cfg.reward = override(env_cfg.reward, name, float(value))
 train_cfg = ppo_cfg()
 if args.learning_rate is not None:
     train_cfg["algorithm"]["learning_rate"] = args.learning_rate

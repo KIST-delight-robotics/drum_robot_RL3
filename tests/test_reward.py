@@ -461,7 +461,7 @@ def test_total_is_the_sum_of_the_terms():
 
 def test_task_and_shaping():
     from drum_robot.rewards.reward import SHAPING, TASK
-    assert sorted(SHAPING) == ["r_phase", "stroke_quality", "waist"] and len(TASK) == 10
+    assert sorted(SHAPING) == ["r_phase", "stroke_quality", "waist", "waist_face"] and len(TASK) == 10
 
     def play(scale):
         run = Run([(950, None, 5), (1000, 0), (1500, 3)])  # the right hand misses its hit in this step
@@ -480,7 +480,7 @@ def test_task_and_shaping():
     full, half, none = play(1.0), play(0.5), play(0.0)
     # Every term takes part (r_phase: the right hand is idle, far from the snare); the waist's two
     # in the environments with no score, where both hands rest (in environment 0 the left plays).
-    assert [name for name in TASK + SHAPING if full.terms[name][0] == 0] == ["waist_motion", "waist"]
+    assert [name for name in TASK + SHAPING if full.terms[name][0] == 0] == ["waist_motion", "waist", "waist_face"]
     assert full.terms["waist"][1] != 0 and full.terms["waist_motion"][1] != 0
     task, shaping = sum(full.terms[name] for name in TASK), sum(full.terms[name] for name in SHAPING)
     for reward, scale in ((full, 1.0), (half, 0.5), (none, 0.0)):
@@ -999,3 +999,32 @@ def test_stroke_terms_are_in_the_reward():
     for name in ("phase_backswing", "phase_downstroke", "stroke_hits", "stroke_back_h", "stroke_down_eta"):
         assert reward.stats[name].shape == (N,) and reward.stats[name].abs().sum() == 0, name
     assert reward.stats["stroke_hits_bin"].shape == (N, 5)
+
+
+def test_waist_face_guides_only_the_listed_hand_drums_in_approach():
+    from types import SimpleNamespace
+    from drum_robot.rewards.waist import Waist, WaistCfg
+    names = ["snare", "ride", "crash_r"]
+    w = Waist(WaistCfg(face=-2.0), 0.33, names)
+    n = 4
+    # Left hand next on ride, at waist angles: allowed, 11 deg past, 45 deg past; and a right-hand ride.
+    aim = SimpleNamespace(drum=torch.tensor([[1, 0], [1, 0], [1, 0], [0, 1]]), has_hit=torch.ones(n, 2, dtype=torch.bool),
+                          time=torch.full((n, 2), 0.8))
+    phases = {"approach": torch.ones(n, 2), "backswing": torch.zeros(n, 2), "downstroke": torch.zeros(n, 2)}
+    angle = torch.tensor([math.radians(-30.0), math.radians(-14.0), math.radians(20.0), math.radians(20.0)])
+    terms, stats = {}, {"waist_rest_hist": torch.zeros(n, 51), "waist_play_hist": torch.zeros(n, 51),
+                        "hit_waist": torch.zeros(n, 6), "hit_waist_sq": torch.zeros(n, 6)}
+    w.compute(torch.zeros(n, 2), angle, torch.zeros(n), 0.02, terms, stats, aim=aim, phases=phases)
+    face = terms["waist_face"]
+    assert face[0] == 0 and face[3] == 0  # within the allowed angle; the right hand is not guided
+    e = math.radians(11.0)
+    q = e * e / (math.radians(15.0) ** 2 + e * e)
+    assert face[1].item() == pytest.approx(-2.0 * 0.02 * 0.5 * q, rel=1e-4)  # p = 0.5 at tau = 0.8 s
+    assert face[1] > face[2] > -2.0 * 0.02 * 0.5  # grows with the error, below the bound
+    # The other hand striking eases it to 0.3.
+    phases["downstroke"][:, 1] = 1.0
+    w.compute(torch.zeros(n, 2), angle, torch.zeros(n), 0.02, terms, stats, aim=aim, phases=phases)
+    assert terms["waist_face"][1].item() == pytest.approx(0.3 * face[1].item(), rel=1e-4)
+    # Without drum names there is no guide.
+    Waist(WaistCfg(face=-2.0), 0.33).compute(torch.zeros(n, 2), angle, torch.zeros(n), 0.02, terms, stats, aim=aim, phases=phases)
+    assert torch.all(terms["waist_face"] == 0)

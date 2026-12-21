@@ -72,6 +72,17 @@ def test_stage_one_is_every_variation_once():
         assert len({n.intensity for _, _, n in notes}) == 1
 
 
+def test_stage_far_is_stage_one_for_the_far_pairs():
+    module = StageCfg("far").module
+    sheets = module.sheets()
+    assert len(sheets) == 2 * 13 * 3 * 6 and stages.MODULES[9] == "far" and stages.EXTRA == ("far",)
+    pairs = {next((n.hand, n.instrument) for _, _, n in s.notes()) for s in sheets}
+    assert pairs == {("L", "ride"), ("L", "crash_r")}
+    # The same sheets as those of stage 1 for these pairs.
+    one = {(n.hand, n.instrument, s.tempo.bpm, s.seconds, n.intensity) for s in StageCfg("one").module.sheets() for _, _, n in s.notes()[:1]}
+    assert all((n.hand, n.instrument, s.tempo.bpm, s.seconds, n.intensity) in one for s in sheets for _, _, n in s.notes()[:1])
+
+
 def test_stage_two_hands_take_turns():
     sheets = StageCfg("two").module.sheets()
     assert len(sheets) == 3744  # 8 drums x 2 starting hands x 13 tempi x 3 lengths x 6 intensities
@@ -203,8 +214,8 @@ def test_bad_settings_are_refused():
     with pytest.raises(ValueError):
         ScoreCfg(max_hits=0)
     with pytest.raises(ValueError):
-        StageCfg("nine")
+        StageCfg("ten")
     with pytest.raises(ValueError):
-        stages.mix([9])
+        stages.mix([10])
     with pytest.raises(ValueError):  # the window is larger than the buffers
         Score(ScoreCfg(stages=stages.mix([1]), max_hits=4), N, NAMES, 8, DT, "cpu")
