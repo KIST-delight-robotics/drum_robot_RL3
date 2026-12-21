@@ -46,7 +46,7 @@ class RewardCfg:
     # 직전 정책 스텝 대비 행동 변화의 제곱에 곱하며, 관절마다 (posture.py):
     #   action_rate + (action_rate_waiting - action_rate) * w_idle
     # w_idle은 그 팔 손의 유효 idle 가중치 (phase/schedule.py: effective_idle): 쉬는 손은
-    # 가만히, 다른 손이 치는 동안은 single_hand_idle_scale만큼, approach부터는 약하게.
+    # 가만히, 다른 손이 치는 동안은 single_hand_idle_scale만큼 (0: 자유), approach부터는 약하게.
     # 허리는 덜 쉬는 팔을 따른다. -0.01은 추정.
     action_rate: float = -0.002
     action_rate_waiting: float = -0.01

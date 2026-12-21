@@ -3,6 +3,7 @@
     pytest tests/test_reward.py
 """
 
+import dataclasses
 import math
 
 import pytest
@@ -316,20 +317,20 @@ def test_resting_and_action_rate():
     assert (RewardCfg().action_rate, RewardCfg().action_rate_waiting) == (-0.002, -0.01)
     assert reward.terms["action_rate"][0].item() == pytest.approx(-0.01 * (0.01 + 0.04))
     # 0.3 s before the left's hit it approaches (w_idle 0): its joint (5) at -0.002; the right (2)
-    # rests while the left plays, at 0.3 of the way to -0.01 (single_hand_idle_scale): -0.0044;
+    # rests while the left plays, free at single_hand_idle_scale 0: -0.002 too;
     # the waist (0) follows the less resting arm, the left.
     run.play({}, 700)
     actions[0, 0] = 0.2
     actions[1], last[1] = actions[0], last[0]
     reward = reward_of(run, actions=actions, last_actions=last)
-    assert reward.terms["action_rate"][0].item() == pytest.approx(-0.002 * (0.04 + 0.04) - 0.0044 * 0.01)
+    assert reward.terms["action_rate"][0].item() == pytest.approx(-0.002 * (0.04 + 0.04 + 0.01))
     # Environments without a score: all wait.
     assert reward.terms["action_rate"][1].item() == pytest.approx(-0.01 * (0.04 + 0.01 + 0.04))
-    # Half way from idle to approach (0.75 s ahead): the left's w_idle 0.5, effective 0.5 * (0.3 +
-    # 0.7 * 1) = 0.5, -0.006; the right's effective 0.3 + 0.7 * 0.5 = 0.65, -0.0072.
+    # Half way from idle to approach (0.75 s ahead): the left's w_idle 0.5, effective 0.5 * 1 = 0.5,
+    # -0.006; the right's effective 1 * 0.5 = 0.5, -0.006 too.
     run = Run([(1000, 0)]).play({}, 250)
     reward = reward_of(run, actions=actions, last_actions=last)
-    assert reward.terms["action_rate"][0].item() == pytest.approx(-0.006 * (0.04 + 0.04) - 0.0072 * 0.01, rel=1e-4)
+    assert reward.terms["action_rate"][0].item() == pytest.approx(-0.006 * (0.04 + 0.04 + 0.01), rel=1e-4)
 
 
 def test_energy():
@@ -377,12 +378,14 @@ def test_idle_pose():
     assert (cfg.phase.r_idle, c.offset_ratio, c.back_ratio, c.height, c.free_radius) == (10.0, 0.4, 0.2, 0.10, 0.05)
     per_metre = -0.5 * 10.0 * POLICY_DT  # one idle hand, per metre outside the free sphere, in a policy step
 
-    def idle_of(run, **tips):
-        return reward_of(run, **tips).stats["phase_idle"][0].item()
+    whole = RewardCfg(phase=dataclasses.replace(cfg.phase, single_hand_idle_scale=1.0))
 
-    # The right hand's idle point: (0.08, -0.04, 0.10), free within 0.05 m. The left plays, so
-    # the right's penalty is single_hand_idle_scale (0.3) of the whole.
-    one = 0.3 * per_metre
+    def idle_of(run, **tips):
+        return reward_of(run, cfg=whole, **tips).stats["phase_idle"][0].item()
+
+    # The right hand's idle point: (0.08, -0.04, 0.10), free within 0.05 m. The left plays; with
+    # single_hand_idle_scale 1 the right still pays the whole (the default 0 frees it).
+    one = per_metre
     run = Run([(1000, 0)]).play({}, 300)  # the left hand has a hit 0.7 s ahead (approach), the right nothing
     for tip in ([0.08, -0.04, 0.10], [0.08, -0.04, 0.06], [0.08, -0.04, 0.14], [0.125, -0.04, 0.10]):  # inside: 0
         assert idle_of(run, right=tip) == pytest.approx(0.0, abs=1e-9)
@@ -449,7 +452,9 @@ def test_swing_of_a_stroke():
 def test_total_is_the_sum_of_the_terms():
     run = Run([(1000, 0), (1500, 3)]).play({1010: [hit(LEFT, 0, speed=2.0), hit(RIGHT, 6)]}, 1015)
     resting = torch.ones(D, N, 2, dtype=torch.bool)
-    reward = reward_of(run, left=[3.1, 0.0, 0.1], resting=resting, actions=torch.full((N, 9), 0.2))
+    # single_hand_idle_scale 1: the right hand rests while the left plays and pays idle (r_phase).
+    cfg = RewardCfg(phase=ScheduleCfg(single_hand_idle_scale=1.0))
+    reward = reward_of(run, cfg=cfg, left=[3.1, 0.0, 0.1], resting=resting, actions=torch.full((N, 9), 0.2))
     assert all(reward.terms[name][0] != 0 for name in ("hit", "wrong", "r_phase", "resting", "action_rate"))
     assert torch.allclose(reward.total, sum(reward.terms.values()))
 
@@ -461,7 +466,8 @@ def test_task_and_shaping():
     def play(scale):
         run = Run([(950, None, 5), (1000, 0), (1500, 3)])  # the right hand misses its hit in this step
         run.play({1010: [hit(LEFT, 0, speed=2.0, swing=1.5), hit(RIGHT, 6)]}, 1015)
-        reward = Reward(RewardCfg(), run.score, run.matcher, DRUM_POS, DRUM_NORMAL, DRUM_RADIUS, SNARE_ANGLE, HAND_JOINTS, 0, WAIST_POS, DT, POLICY_DT)
+        cfg = RewardCfg(phase=ScheduleCfg(single_hand_idle_scale=1.0))  # the resting right hand pays idle
+        reward = Reward(cfg, run.score, run.matcher, DRUM_POS, DRUM_NORMAL, DRUM_RADIUS, SNARE_ANGLE, HAND_JOINTS, 0, WAIST_POS, DT, POLICY_DT)
         reward.shaping_scale = scale
         run.score.future(torch.full((N,), run.tick), run.matcher.resolved())
         tips = torch.tensor(FAR).repeat(N, 2, 1)
@@ -734,7 +740,7 @@ def test_effective_idle_scale_bounds():
     w = torch.tensor([[1.0, 0.0], [1.0, 0.5], [0.4, 0.7]])
     assert torch.equal(effective_idle(w, 1.0), w)  # k = 1: as before
     assert effective_idle(w, 0.0)[0].tolist() == [0.0, 0.0]  # k = 0: free while the other plays
-    assert ScheduleCfg().single_hand_idle_scale == 0.3
+    assert ScheduleCfg().single_hand_idle_scale == 0.0
     for k in (-0.1, 1.1):
         with pytest.raises(ValueError):
             ScheduleCfg(single_hand_idle_scale=k)

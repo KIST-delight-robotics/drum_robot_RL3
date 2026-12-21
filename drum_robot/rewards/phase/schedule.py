@@ -68,8 +68,9 @@ class ScheduleCfg:
     bd_ratio: float = 0.4
     min_blend: float = 0.02     # two policy steps
     # A resting hand's idle penalty and action-rate weight while the other hand plays: k of
-    # them, all while both rest (`effective_idle`). 0 to 1.
-    single_hand_idle_scale: float = 0.3
+    # them, all while both rest (`effective_idle`). 0 to 1. At 0 a hand that rests alone is free
+    # to move out of the way and let the waist turn.
+    single_hand_idle_scale: float = 0.0
 
     idle: idle.IdleCfg = field(default_factory=idle.IdleCfg)
     approach: approach.ApproachCfg = field(default_factory=approach.ApproachCfg)
