@@ -108,15 +108,21 @@ if args.tail is not None:
 mix = stages.mix(args.stage, args.stage_weights) if args.stage else env_cfg.score.stages
 env_cfg.score = dataclasses.replace(env_cfg.score, stages=stages.replace_all(mix, **score), seed=seed,
                                     show_rests=not args.no_rests)
-def override(cfg, name: str, value: float):
-    """cfg with `name` set to value; "waist.face" sets a field of a field."""
-    head, _, rest = name.partition(".")
-    return dataclasses.replace(cfg, **{head: override(getattr(cfg, head), rest, value) if rest else value})
+def override(cfg, values: dict):
+    """cfg with each name in values set; "waist.face" sets a field of a field. The fields of one
+    settings object are set together, so its checks see all of them."""
+    fields, nested = {}, {}
+    for name, value in values.items():
+        head, _, rest = name.partition(".")
+        if rest:
+            nested.setdefault(head, {})[rest] = value
+        else:
+            fields[head] = value
+    fields.update({head: override(getattr(cfg, head), inner) for head, inner in nested.items()})
+    return dataclasses.replace(cfg, **fields)
 
 
-for item in args.reward:
-    name, value = item.split("=")
-    env_cfg.reward = override(env_cfg.reward, name, float(value))
+env_cfg.reward = override(env_cfg.reward, {name: float(value) for name, value in (item.split("=") for item in args.reward)})
 train_cfg = ppo_cfg()
 # ppo_cfg and the action_rate weight are set for a 100 Hz policy. At another rate keep the same
 # horizon in seconds (gamma, lam) and the same action_rate cost per second for a smooth motion.
