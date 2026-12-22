@@ -65,3 +65,32 @@ class DrumEnvCfg:
     # Time limit from outside [s]; None = none. An episode ends by itself when its score is
     # over (terminated); this limit ends it earlier (truncated).
     episode_length_s: float | None = None
+
+
+# Physics and policy rates of the runs before 12-22; a run's settings.json keeps its own ("rates").
+PHYSICS_HZ, POLICY_HZ = 1000, 100
+
+
+def set_rates(cfg: DrumEnvCfg, physics_hz: int, policy_hz: int) -> None:
+    """Run the physics at physics_hz and the policy at policy_hz (a whole number of physics steps
+    each). The scene is drawn at about 50 Hz."""
+    for name, value in (("physics_hz", physics_hz), ("policy_hz", policy_hz)):
+        if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+            raise ValueError(f"set_rates: {name} = {value!r}: expected a whole number of at least 1")
+    if physics_hz % policy_hz:
+        raise ValueError(f"set_rates: physics {physics_hz} Hz is not a whole number of policy steps of {policy_hz} Hz")
+    cfg.sim = cfg.sim.replace(dt=1.0 / physics_hz, render_interval=max(1, round(physics_hz / 50)))
+    cfg.decimation = physics_hz // policy_hz
+
+
+def rates_of_run(checkpoint: str) -> tuple[int, int]:
+    """(physics_hz, policy_hz) of the run of a model_<iteration>.pt, from its settings.json;
+    PHYSICS_HZ, POLICY_HZ if it has none."""
+    import json, os
+    path = os.path.join(os.path.dirname(os.path.abspath(checkpoint)), "settings.json")
+    if os.path.exists(path):
+        with open(path) as file:
+            rates = json.load(file).get("rates")
+        if rates:
+            return int(rates["physics_hz"]), int(rates["policy_hz"])
+    return PHYSICS_HZ, POLICY_HZ

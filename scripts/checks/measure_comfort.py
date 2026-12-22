@@ -13,6 +13,7 @@ T0 = time.time()
 from isaaclab.app import AppLauncher
 p = argparse.ArgumentParser(); p.add_argument("--checkpoint"); p.add_argument("--num_envs", type=int, default=256)
 p.add_argument("--steps", type=int, default=3000)
+p.add_argument("--physics_hz", type=int, default=None); p.add_argument("--policy_hz", type=int, default=None)
 p.add_argument("--rests", action="store_true", help="show rests in the window (models from 12-22 16:37 on)")
 AppLauncher.add_app_launcher_args(p); args = p.parse_args()
 app = AppLauncher(args).app
@@ -28,6 +29,9 @@ from drum_robot.rewards.background.arm_comfort import COMFORT_DEG
 from score.base import DRUMS
 
 cfg = DrumEnvCfg(num_envs=args.num_envs); cfg.sim.device = args.device
+from drum_robot.env.env_cfg import rates_of_run, set_rates
+_hz = rates_of_run(args.checkpoint); set_rates(cfg, args.physics_hz or _hz[0], args.policy_hz or _hz[1])
+print("rates", args.physics_hz or _hz[0], args.policy_hz or _hz[1], flush=True)
 cfg.score = dataclasses.replace(cfg.score, seed=7, stages=stages.mix([1, 2, 3, 4, 5, 6, 7, 8]), show_rests=args.rests)
 env = RslRlEnv(DrumEnv(cfg), log_interval=10**9)
 runner = Runner(env, ppo_cfg(), log_dir=None, device=str(env.device)); runner.load(args.checkpoint, load_optimizer=False)

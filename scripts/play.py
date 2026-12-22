@@ -55,6 +55,8 @@ parser.add_argument("--seed", type=int, default=1)
 parser.add_argument("--video", action="store_true", help="Record a video at the real speed (see above); works with --headless.")
 parser.add_argument("--video_length", type=int, default=None, help="Policy steps to record; default: until the first episode ends.")
 parser.add_argument("--video_speed", type=float, default=1.0, help="Playback speed of the video: 2 plays it twice as fast.")
+parser.add_argument("--physics_hz", type=int, default=None, help="Physics rate; default: as the run of the checkpoint.")
+parser.add_argument("--policy_hz", type=int, default=None, help="Policy rate; default: as the run of the checkpoint.")
 parser.add_argument("--no_rests", action="store_true", help="Show the policy the notes only (models before 12-22 16:37).")
 parser.add_argument("--song", type=str, default=None, help="Play this MIDI file instead of the stages.")
 parser.add_argument("--kick", type=str, default=None, help="With --song: play its kick on this drum; default: left out.")
@@ -76,7 +78,7 @@ simulation_app = AppLauncher(args).app
 import torch
 
 from drum_robot.env.drum_env import DrumEnv
-from drum_robot.env.env_cfg import DrumEnvCfg
+from drum_robot.env.env_cfg import DrumEnvCfg, rates_of_run, set_rates
 from drum_robot.instruments.drum_cfg import DRUMS, PADS, PLAYING_RADIUS
 from drum_robot.rl.ppo_cfg import ppo_cfg
 from drum_robot.rl.rsl_rl_env import RslRlEnv
@@ -103,6 +105,8 @@ SHOWN = ["recall", "precision", "full_success", "timing_mae_ms", "speed_error", 
 
 env_cfg = DrumEnvCfg(num_envs=args.num_envs)
 env_cfg.sim.device = args.device  # --device of the app launcher, e.g. cuda:1 while a training uses the first GPU
+physics_hz, policy_hz = rates_of_run(args.checkpoint)
+set_rates(env_cfg, args.physics_hz or physics_hz, args.policy_hz or policy_hz)
 env_cfg.reward = dataclasses.replace(env_cfg.reward, hits_only=True)  # the policy does not see the reward
 env_cfg.render_every = max(1, round(VIDEO_FRAME_S / (env_cfg.sim.dt * env_cfg.decimation)))
 env_cfg.score = dataclasses.replace(env_cfg.score, seed=args.seed, show_rests=not args.no_rests,

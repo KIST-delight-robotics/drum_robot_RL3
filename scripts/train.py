@@ -43,6 +43,8 @@ parser.add_argument("--stage_weights", type=float, nargs="+", default=None, help
 parser.add_argument("--lead_in", type=float, default=None, help="Time before the first hit of a score [s]; default: as in StageCfg.")
 parser.add_argument("--reveal", type=float, default=None, help="Show the hits from this long before the first one [s]; default: as in StageCfg.")
 parser.add_argument("--tail", type=float, default=None, help="Time after the last hit of a score [s]; default: as in StageCfg.")
+parser.add_argument("--physics_hz", type=int, default=None, help="Physics rate; default: as the --resume run, else 1000.")
+parser.add_argument("--policy_hz", type=int, default=None, help="Policy rate; default: as the --resume run, else 100.")
 parser.add_argument("--no_rests", action="store_true", help="Show the policy the notes only, not the rests (models before 12-22 16:37).")
 parser.add_argument("--learning_rate", type=float, default=None, help="Learning rate at the start; default: as in ppo_cfg.py.")
 parser.add_argument("--entropy_coef", type=float, default=None, help="Weight of the entropy bonus; default: as in ppo_cfg.py.")
@@ -74,7 +76,7 @@ simulation_app = AppLauncher(args).app
 import torch
 
 from drum_robot.env.drum_env import DrumEnv
-from drum_robot.env.env_cfg import DrumEnvCfg
+from drum_robot.env.env_cfg import PHYSICS_HZ, POLICY_HZ, DrumEnvCfg, rates_of_run, set_rates
 from drum_robot.tasks import stages
 
 
@@ -93,6 +95,9 @@ seed = args.seed + rank
 torch.manual_seed(seed)
 env_cfg = DrumEnvCfg(num_envs=args.num_envs)
 env_cfg.sim.device = args.device  # --device of the app launcher, e.g. cuda:1 for the second GPU
+physics_hz, policy_hz = rates_of_run(args.resume) if args.resume else (PHYSICS_HZ, POLICY_HZ)
+physics_hz, policy_hz = args.physics_hz or physics_hz, args.policy_hz or policy_hz
+set_rates(env_cfg, physics_hz, policy_hz)
 score = {}
 if args.lead_in is not None:
     score["lead_in_s"] = args.lead_in
@@ -113,6 +118,14 @@ for item in args.reward:
     name, value = item.split("=")
     env_cfg.reward = override(env_cfg.reward, name, float(value))
 train_cfg = ppo_cfg()
+# ppo_cfg and the action_rate weight are set for a 100 Hz policy. At another rate keep the same
+# horizon in seconds (gamma, lam) and the same action_rate cost per second for a smooth motion.
+steps_ratio = POLICY_HZ / policy_hz  # policy step length relative to 100 Hz
+train_cfg["algorithm"]["gamma"] = train_cfg["algorithm"]["gamma"] ** steps_ratio
+train_cfg["algorithm"]["lam"] = train_cfg["algorithm"]["lam"] ** steps_ratio
+background = env_cfg.reward.background
+env_cfg.reward = dataclasses.replace(env_cfg.reward, background=dataclasses.replace(
+    background, action_rate=dataclasses.replace(background.action_rate, weight=background.action_rate.weight / steps_ratio)))
 if args.learning_rate is not None:
     train_cfg["algorithm"]["learning_rate"] = args.learning_rate
 if args.entropy_coef is not None:
@@ -123,7 +136,7 @@ if rank == 0:
     os.makedirs(log_dir, exist_ok=True)
     with open(os.path.join(log_dir, "settings.json"), "w") as file:
         settings = {"device": args.device, "num_envs": args.num_envs, "processes": int(os.getenv("WORLD_SIZE", "1")),
-                    "max_iterations": args.max_iterations, "seed": args.seed, "resume": args.resume, "shaping_decay": args.shaping_decay,
+                    "max_iterations": args.max_iterations, "rates": {"physics_hz": physics_hz, "policy_hz": policy_hz}, "seed": args.seed, "resume": args.resume, "shaping_decay": args.shaping_decay,
                     "ppo": train_cfg, "score": score_settings(env_cfg.score), "reward": dataclasses.asdict(env_cfg.reward)}
         json.dump(settings, file, indent=2)
 
