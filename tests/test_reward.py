@@ -1057,53 +1057,36 @@ def test_arm_comfort_is_a_faint_cost_outside_the_shoulder_ranges():
         ArmComfortCfg(weight=0.01)
 
 
-def test_waist_scale_lowers_the_waist_share_of_energy_and_action_rate():
-    from drum_robot.rewards.background import ActionRateCfg, Background, BackgroundCfg, EnergyCfg
-    hands = torch.tensor([[False, True, False], [False, False, True]])  # waist, left, right
-    work = torch.tensor([[2.0, 1.0, 1.0]])
-    change = torch.tensor([[0.5, 0.1, 0.2]])
+def test_energy_prices_follow_the_wanted_shares():
+    from drum_robot.rewards.background import Background, BackgroundCfg, EnergyCfg
+    names = ["waist_joint", "left_shoulder_1", "left_shoulder_2", "left_elbow", "left_wrist",
+             "right_shoulder_1", "right_shoulder_2", "right_elbow", "right_wrist"]
+    hands = torch.tensor([[False, True, True, True, True, False, False, False, False],
+                          [False, False, False, False, False, True, True, True, True]])
+    segments = {s: torch.zeros(1, 2) for s in ("idle", "approach", "stroke")}
 
-    def costs(cfg):
+    def energy(cfg, work):
         terms, stats = {}, {}
-        bg = Background(cfg, hands)
-        segments = {s: torch.zeros(1, 2) for s in ("idle", "approach", "stroke")}
-        bg.energy.compute(work, torch.zeros(1, 3), segments, hands, 0.01, terms, stats)
-        bg.action_rate.compute(change, torch.zeros(1, 3), terms)
-        return terms["energy"].item(), terms["action_rate"].item()
+        Background(BackgroundCfg(energy=cfg), hands, names).energy.compute(
+            torch.tensor([work]), torch.zeros(1, 9), segments, hands, 0.01, terms, stats)
+        return terms["energy"].item()
 
-    energy, rate = costs(BackgroundCfg())
-    assert energy == pytest.approx(-0.015 * 4.0) and rate == pytest.approx(-0.002 * 0.30)
-    energy, rate = costs(BackgroundCfg(energy=EnergyCfg(waist_scale=0.3), action_rate=ActionRateCfg(waist_scale=0.3)))
-    assert energy == pytest.approx(-0.015 * (0.6 + 2.0)) and rate == pytest.approx(-0.002 * (0.075 + 0.05))
+    work = [1.0] * 9
+    assert energy(EnergyCfg(), work) == pytest.approx(-0.015 * 9)  # no shares: all cost 1
+    cfg = EnergyCfg(share_waist=0.4, share_shoulder=0.05, share_elbow=0.15, share_wrist=0.1)
+    raw = [1 / 0.4] + [1 / 0.025, 1 / 0.025, 1 / 0.15, 1 / 0.1] * 2
+    price = [r / (sum(raw) / 9) for r in raw]  # mean 1
+    assert energy(cfg, work) == pytest.approx(-0.015 * 9)
+    assert energy(cfg, [1.0] + [0.0] * 8) == pytest.approx(-0.015 * price[0])
+    assert price[0] < price[3] < price[4] < price[1]  # waist cheapest, shoulder dearest
+    # Work split as wanted costs less than the same work all in the shoulders.
+    wanted = [0.4, 0.025, 0.025, 0.15, 0.1, 0.025, 0.025, 0.15, 0.1]
+    shoulders = [0.0, 0.25, 0.25, 0.0, 0.0, 0.25, 0.25, 0.0, 0.0]
+    assert energy(cfg, wanted) > energy(cfg, shoulders)
     with pytest.raises(ValueError):
-        EnergyCfg(waist_scale=-0.1)
+        EnergyCfg(share_waist=0.4, share_shoulder=0.1, share_elbow=0.15, share_wrist=0.1)  # sums to 1.1
     with pytest.raises(ValueError):
-        ActionRateCfg(waist_scale=-0.1)
-
-
-def test_arm_comfort_is_stronger_early_in_an_approach():
-    from drum_robot.rewards.background import ArmComfortCfg, Background, BackgroundCfg
-    names = ["waist_joint", "left_shoulder_1", "left_shoulder_2", "right_shoulder_1", "right_shoulder_2"]
-    limits = torch.tensor([[-90.0, 90.0], [-180.0, -30.0], [-60.0, 90.0], [-150.0, 0.0], [-90.0, 60.0]]).deg2rad()
-    hands = torch.tensor([[False, True, True, False, False], [False, False, False, True, True]])
-    angle = torch.tensor([[0.0, -90.0, 65.0, -90.0, 0.0]]).deg2rad()  # left shoulder_2 15 deg out
-    pos = 2.0 * (angle - limits[:, 0]) / (limits[:, 1] - limits[:, 0]) - 1.0
-
-    def cost(cfg, w_approach, time_to_hit):
-        terms, stats = {}, {}
-        Background(BackgroundCfg(arm_comfort=cfg), hands, names, limits).arm_comfort.compute(
-            pos, 0.1, terms, stats, torch.tensor([w_approach]), torch.tensor([time_to_hit]))
-        return terms["arm_comfort"][0].item()
-
-    plain = -0.0005
-    assert cost(ArmComfortCfg(), [1.0, 1.0], [1.0, 1.0]) == pytest.approx(plain, rel=1e-4)  # early 0: as before
-    k = ArmComfortCfg(early=4.0)
-    assert cost(k, [1.0, 0.0], [1.0, 1.0]) == pytest.approx(5 * plain, rel=1e-4)  # far: (1 + 4)
-    assert cost(k, [1.0, 0.0], [0.25, 1.0]) == pytest.approx(3 * plain, rel=1e-4)  # half way: (1 + 2)
-    assert cost(k, [0.0, 1.0], [1.0, 1.0]) == pytest.approx(plain, rel=1e-4)  # only the right hand approaches
-    assert cost(k, [0.5, 0.0], [float("inf"), 1.0]) == pytest.approx(3 * plain, rel=1e-4)
-    with pytest.raises(ValueError):
-        ArmComfortCfg(early=-1.0)
+        EnergyCfg(share_waist=1.0)  # the others 0
 
 
 def test_waist_lead_says_whether_the_waist_turned_before_the_tip_came_half_way():
@@ -1133,31 +1116,3 @@ def test_waist_lead_says_whether_the_waist_turned_before_the_tip_came_half_way()
     step(41.0, 0.2, 200, 2)
     stats = step(42.0, 0.5, 300, 2, struck=True)
     assert stats["waist_lead_hits"].sum() == 0
-
-
-def test_shoulder_weights_give_a_growing_cost_to_their_joints_only():
-    import math
-    from drum_robot.rewards.background import ArmComfortCfg, Background, BackgroundCfg
-    names = ["waist_joint", "left_shoulder_1", "left_shoulder_2", "right_shoulder_1", "right_shoulder_2"]
-    limits = torch.tensor([[-90.0, 90.0], [-180.0, -30.0], [-60.0, 90.0], [-150.0, 0.0], [-90.0, 60.0]]).deg2rad()
-    hands = torch.tensor([[False, True, True, False, False], [False, False, False, True, True]])
-
-    def cost(cfg, degrees):
-        angle = torch.tensor([degrees]).deg2rad()
-        pos = 2.0 * (angle - limits[:, 0]) / (limits[:, 1] - limits[:, 0]) - 1.0
-        terms, stats = {}, {}
-        Background(BackgroundCfg(arm_comfort=cfg), hands, names, limits).arm_comfort.compute(pos, 0.1, terms, stats)
-        return terms["arm_comfort"][0].item()
-
-    strong = ArmComfortCfg(shoulder_1_weight=-0.1)
-    growing = lambda e: math.sqrt(1.0 + (e / 15.0) ** 2) - 1.0
-    # Left shoulder_1 30 and 60 deg out (range -105 .. -50): -0.1 * 0.1 * Q(e), still growing.
-    assert cost(strong, [0.0, -20.0, 0.0, -90.0, 0.0]) == pytest.approx(-0.01 * growing(30.0), rel=1e-4)
-    assert cost(strong, [0.0, 10.0, 0.0, -90.0, 0.0]) == pytest.approx(-0.01 * growing(60.0), rel=1e-4)
-    # shoulder_2 keeps the faint saturating cost: 15 deg out, -0.01 * 0.1 * 0.5.
-    assert cost(strong, [0.0, -90.0, 65.0, -90.0, 0.0]) == pytest.approx(-0.0005, rel=1e-4)
-    # Both: shoulder_2 grows too.
-    both = ArmComfortCfg(shoulder_1_weight=-0.1, shoulder_2_weight=-0.05)
-    assert cost(both, [0.0, -90.0, 80.0, -90.0, 0.0]) == pytest.approx(-0.005 * growing(30.0), rel=1e-4)
-    with pytest.raises(ValueError):
-        ArmComfortCfg(shoulder_2_weight=0.1)

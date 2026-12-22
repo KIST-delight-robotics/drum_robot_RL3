@@ -126,7 +126,7 @@ class Reward:
         self.waist.compute(segments["idle"], waist_joint_pos, waist_joint_vel, self.policy_dt, terms, stats, hit, score.drum_ids,
                            aimed, self.phase.weights)
         self.background.compute(segments["idle_effective"], segments, joint_pos, actions, last_actions, work, torque_limited,
-                                self.policy_dt, terms, stats, aimed.time)
+                                self.policy_dt, terms, stats)
         contact.compute(cfg, stick_near, bad_contact, resting, self.physics_dt, terms, stats)
         self.stroke_shape.compute(score, hit, tip_pos, tip_vel, wrist_pos, self.drum_pos, self.drum_normal, stats)
         self.waist_lead.compute(aimed, hit, waist_joint_pos, stats)
