@@ -43,6 +43,7 @@ parser.add_argument("--stage_weights", type=float, nargs="+", default=None, help
 parser.add_argument("--lead_in", type=float, default=None, help="Time before the first hit of a score [s]; default: as in StageCfg.")
 parser.add_argument("--reveal", type=float, default=None, help="Show the hits from this long before the first one [s]; default: as in StageCfg.")
 parser.add_argument("--tail", type=float, default=None, help="Time after the last hit of a score [s]; default: as in StageCfg.")
+parser.add_argument("--no_rests", action="store_true", help="Show the policy the notes only, not the rests (models before 12-22 16:37).")
 parser.add_argument("--learning_rate", type=float, default=None, help="Learning rate at the start; default: as in ppo_cfg.py.")
 parser.add_argument("--entropy_coef", type=float, default=None, help="Weight of the entropy bonus; default: as in ppo_cfg.py.")
 parser.add_argument("--gpus", type=int, nargs="+", default=None, help="GPUs to train on, as nvidia-smi numbers them; default: the one of --device.")
@@ -100,7 +101,8 @@ if args.reveal is not None:
 if args.tail is not None:
     score["tail_s"] = args.tail
 mix = stages.mix(args.stage, args.stage_weights) if args.stage else env_cfg.score.stages
-env_cfg.score = dataclasses.replace(env_cfg.score, stages=stages.replace_all(mix, **score), seed=seed)
+env_cfg.score = dataclasses.replace(env_cfg.score, stages=stages.replace_all(mix, **score), seed=seed,
+                                    show_rests=not args.no_rests)
 def override(cfg, name: str, value: float):
     """cfg with `name` set to value; "waist.face" sets a field of a field."""
     head, _, rest = name.partition(".")

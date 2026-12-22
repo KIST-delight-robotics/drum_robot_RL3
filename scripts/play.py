@@ -55,6 +55,7 @@ parser.add_argument("--seed", type=int, default=1)
 parser.add_argument("--video", action="store_true", help="Record a video at the real speed (see above); works with --headless.")
 parser.add_argument("--video_length", type=int, default=None, help="Policy steps to record; default: until the first episode ends.")
 parser.add_argument("--video_speed", type=float, default=1.0, help="Playback speed of the video: 2 plays it twice as fast.")
+parser.add_argument("--no_rests", action="store_true", help="Show the policy the notes only (models before 12-22 16:37).")
 parser.add_argument("--song", type=str, default=None, help="Play this MIDI file instead of the stages.")
 parser.add_argument("--kick", type=str, default=None, help="With --song: play its kick on this drum; default: left out.")
 AppLauncher.add_app_launcher_args(parser)
@@ -104,7 +105,7 @@ env_cfg = DrumEnvCfg(num_envs=args.num_envs)
 env_cfg.sim.device = args.device  # --device of the app launcher, e.g. cuda:1 while a training uses the first GPU
 env_cfg.reward = dataclasses.replace(env_cfg.reward, hits_only=True)  # the policy does not see the reward
 env_cfg.render_every = max(1, round(VIDEO_FRAME_S / (env_cfg.sim.dt * env_cfg.decimation)))
-env_cfg.score = dataclasses.replace(env_cfg.score, seed=args.seed,
+env_cfg.score = dataclasses.replace(env_cfg.score, seed=args.seed, show_rests=not args.no_rests,
                                     stages=stages.mix(args.stage, args.stage_weights) if args.stage else env_cfg.score.stages)
 if args.song is not None:
     from score.reader.midi import MidiCfg, read

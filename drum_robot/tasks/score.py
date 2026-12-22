@@ -43,6 +43,9 @@ class ScoreCfg:
     # Hit times a score can hold: the size of the buffers.
     max_hits: int = 32
     seed: int = 0
+    # Show the rests to the policy among the notes; False: notes only, as the models trained
+    # before rests were shown (before 12-22 16:37).
+    show_rests: bool = True
 
     def __post_init__(self):
         self.stages = tuple((float(w), cfg) for w, cfg in self.stages)
@@ -52,6 +55,8 @@ class ScoreCfg:
             raise ValueError(f"ScoreCfg.max_hits = {self.max_hits!r}: expected a whole number of at least 1")
         if isinstance(self.seed, bool) or not isinstance(self.seed, int):
             raise ValueError(f"ScoreCfg.seed = {self.seed!r}: expected a whole number")
+        if not isinstance(self.show_rests, bool):
+            raise ValueError(f"ScoreCfg.show_rests = {self.show_rests!r}: expected True or False")
 
 
 def sheet2tensor(sheets: list[Sheet], drum_names: list[str], physics_dt: float, lead_ticks: int = 0,
@@ -337,7 +342,7 @@ class Score:
 
         # The events shown: the open hits and the rests not started yet, the earliest W.
         shown = (self.hit_ticks[:, :1, None] - tick[:, None, None]) <= self.reveal_ticks[:, None, None]  # (N, 1, 1)
-        rest_open = (self.rest_ticks != NO_TICK) & (self.rest_ticks > tick[:, None, None]) & shown
+        rest_open = (self.rest_ticks != NO_TICK) & (self.rest_ticks > tick[:, None, None]) & shown & self.cfg.show_rests
         both = torch.cat([torch.where(open_hits, self.hit_ticks[:, :, None], NO_TICK),
                           torch.where(rest_open, self.rest_ticks, NO_TICK)], dim=1)  # (N, S + R, 2)
         when, index = both.topk(self.event_drum.shape[1], dim=1, largest=False)

@@ -247,3 +247,14 @@ def test_rests_are_shown_among_the_notes_until_they_start():
     resolved[:, 0, 1] = True
     score.future(torch.full((N,), 1500), resolved)
     assert score.time_to_event[0, 0, 1].item() == pytest.approx(1.5) and score.event_drum[0, 0, 1, floor] == 1
+
+
+def test_rests_can_be_left_out_of_the_window():
+    right = Track("r", (Note(QUARTER, "snare", 0.8, "R"), Rest(QUARTER), Note(QUARTER, "floor", 0.6, "R")))
+    ticks, drum, intensity, lengths, rest, rests = sheet2tensor([Sheet(Tempo(60), Meter(), (right,))], NAMES, DT)
+    score = Score(ScoreCfg(stages=stages.replace_all(stages.mix([1]), reveal_s=math.inf), max_hits=16, show_rests=False), N, NAMES, 8, DT, "cpu")
+    score._store(torch.arange(N), ticks.expand(N, -1), drum.expand(N, -1, -1), intensity.expand(N, -1, -1),
+                 rest.expand(N, -1, -1), rest_ticks=rests.expand(N, -1, -1))
+    score.future(torch.full((N,), 500), torch.zeros(N, 16, 2, dtype=torch.bool))
+    floor = NAMES.index("floor")
+    assert score.time_to_event[0, :2, 1].tolist() == pytest.approx([-0.5, 1.5]) and score.event_drum[0, 1, 1, floor] == 1
