@@ -5,6 +5,7 @@
     python scripts/play.py --stage 1                            # only the scores of this stage
     python scripts/play.py --headless --num_envs 256            # no window, only the results
     python scripts/play.py --headless --video                   # a video at the real speed
+    python scripts/play.py --headless --video --video_speed 2   # the same video, twice as fast
 
 The policy plays its mean action, without the noise of training. After every episode the
 results of the episodes that ended are printed. With a window the simulation runs slower
@@ -12,7 +13,9 @@ than real time: a physics step of 1 ms takes about 4 ms to compute (2026-12-17),
 without the window. To see it at its speed, record a video: --video writes
 logs/<run>/videos/play/<checkpoint>_<time>.mp4, one frame every VIDEO_FRAME_S of simulated
 time from the viewport's camera (looking at environment 0), and stops after --video_length
-policy steps or, if not given, when the first episode ends.
+policy steps or, if not given, when the first episode ends. --video_speed plays it faster: a frame
+every that many times VIDEO_FRAME_S of simulated time, at the same frame rate (fewer frames to
+render, so it is also recorded faster).
 
 With a window, the playing surface of a drum changes colour (a thin disc laid over it) to
 show what the score asks and what happened:
@@ -48,6 +51,7 @@ parser.add_argument("--episodes", type=int, default=None, help="Stop after this 
 parser.add_argument("--seed", type=int, default=1)
 parser.add_argument("--video", action="store_true", help="Record a video at the real speed (see above); works with --headless.")
 parser.add_argument("--video_length", type=int, default=None, help="Policy steps to record; default: until the first episode ends.")
+parser.add_argument("--video_speed", type=float, default=1.0, help="Playback speed of the video: 2 plays it twice as fast.")
 AppLauncher.add_app_launcher_args(parser)
 args = parser.parse_args()
 if args.checkpoint is None:
@@ -175,6 +179,8 @@ def update_markers(live: torch.Tensor):
 
 
 video = None
+if args.video_speed <= 0:
+    raise ValueError(f"--video_speed {args.video_speed}: expected a value above 0")  # below 1 rounds to real speed
 if args.video:
     import imageio
     import numpy as np
@@ -189,7 +195,7 @@ if args.video:
     video_dir.mkdir(parents=True, exist_ok=True)
     video_path = video_dir / f"{Path(args.checkpoint).stem}_{time.strftime('%Y-%m-%d_%H-%M-%S')}.mp4"
     video = imageio.get_writer(video_path, fps=round(1.0 / VIDEO_FRAME_S), codec="libx264", quality=8, macro_block_size=1)
-    frame_steps = round(VIDEO_FRAME_S / drum_env.policy_dt)  # policy steps per frame
+    frame_steps = max(1, round(args.video_speed * VIDEO_FRAME_S / drum_env.policy_dt))  # policy steps per frame
     if args.video_length is None and args.episodes is None:
         args.episodes = 1
 
@@ -226,6 +232,7 @@ with torch.inference_mode():
 
 if video is not None:
     video.close()
-    print(f"video: {video_path}, {steps * drum_env.policy_dt:.1f} s", flush=True)
+    speed = frame_steps * drum_env.policy_dt / VIDEO_FRAME_S
+    print(f"video: {video_path}, {steps * drum_env.policy_dt:.1f} s simulated, played {speed:g} times as fast", flush=True)
 env.close()
 simulation_app.close()

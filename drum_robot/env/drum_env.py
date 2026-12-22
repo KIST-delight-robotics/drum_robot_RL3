@@ -25,6 +25,7 @@ from drum_robot.env.env_cfg import DrumEnvCfg
 from drum_robot.instruments.drum_cfg import CYMBALS, DRUMS
 from drum_robot.env.step_graph import StepGraph
 from drum_robot.observations.observation import Observation
+from drum_robot.rewards.background.arm_comfort import COMFORT_DEG
 from drum_robot.rewards.phase import SEGMENTS
 from drum_robot.rewards.reward import Reward
 from drum_robot.rewards import waist
@@ -211,7 +212,8 @@ class DrumEnv:
                              self.detector.drum_radius, snare_angle(drum_names, drum_pos[:, :2]), hand_joints,
                              drum_names.index("snare"), self.scene.env_origins + waist_joint,
                              self.physics_dt, self.policy_dt, cymbal_side=self._cymbal_side(drum_names, drum_pos),
-                             drum_names=drum_names)
+                             drum_names=drum_names, joint_names=self.joint_names,
+                             joint_limits=torch.stack([self.joint_low, self.joint_high], dim=1))
         self.rew = self.reward.total  # (N,) reward of the last policy step, refreshed by step
         # Sums over the running episode of every environment: the reward and its terms, what
         # the reward counts, and what only the environment sees. `finished` adds up the
@@ -514,6 +516,9 @@ class DrumEnv:
             out[f"torque_limit/{joint}"] = ratio(limited, physics_steps)  # share of the physics steps at the effort limit
         for joint, near in zip(self.joint_names, total["joint_near_limit"]):
             out[f"near_limit/{joint}"] = ratio(near, total["steps"])  # share of the policy steps beyond JointLimitCfg.ratio
+        for joint, inside in zip(self.joint_names, total["comfort_inside"]):
+            if joint in COMFORT_DEG:  # share of the policy steps inside its comfortable range
+                out[f"comfort/{joint}"] = ratio(inside, total["steps"])
         for drum, hit, asked in zip(DRUMS, total["drum_correct"], total["drum_targets"]):
             out[f"recall/{drum}"] = ratio(hit, asked)
         # Per hand and drum: recall, and the waist angle at the correct hits, seen from the
@@ -528,6 +533,11 @@ class DrumEnv:
             mean = ratio(angle, hit)
             out[f"waist_at/{name}"] = math.degrees(mean)
             out[f"waist_spread/{name}"] = math.degrees(math.sqrt(max(ratio(angle_sq, hit) - mean * mean, 0.0))) if hit > 0 else float("nan")
+            # Waist before arm on the way to the hit (rewards/waist_lead.py): mean lead, mean turn [deg], count.
+            out[f"waist_lead/{name}"] = ratio(total["waist_lead"][index], total["waist_lead_hits"][index])
+            out[f"waist_lead_turn/{name}"] = math.degrees(ratio(total["waist_lead_turn"][index], total["waist_lead_hits"][index]))
+            out[f"waist_lead_hits/{name}"] = total["waist_lead_hits"][index]
+        out["waist_lead"] = ratio(sum(total["waist_lead"]), sum(total["waist_lead_hits"]))
         # Waist speed [rad/s]: RMS over all steps and while a hand plays, and the 95th percentile
         # at rest and in play, from histograms of SPEED_BIN (the upper edge of the bin).
         out["waist_speed_rms"] = math.sqrt(ratio(total["waist_speed_sq"], total["steps"]))

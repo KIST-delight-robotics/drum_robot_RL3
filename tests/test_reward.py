@@ -453,7 +453,7 @@ def test_total_is_the_sum_of_the_terms():
 
 def test_task_and_shaping():
     from drum_robot.rewards.reward import SHAPING, TASK
-    assert sorted(SHAPING) == ["r_phase", "stroke_quality", "waist", "waist_face"] and len(TASK) == 10
+    assert sorted(SHAPING) == ["r_phase", "stroke_quality", "waist", "waist_face"] and len(TASK) == 11
 
     def play(scale):
         run = Run([(950, None, 5), (1000, 0), (1500, 3)])  # the right hand misses its hit in this step
@@ -472,7 +472,8 @@ def test_task_and_shaping():
     full, half, none = play(1.0), play(0.5), play(0.0)
     # Every term takes part (r_phase: the right hand is idle, far from the snare); the waist's two
     # in the environments with no score, where both hands rest (in environment 0 the left plays).
-    assert [name for name in TASK + SHAPING if full.terms[name][0] == 0] == ["waist_motion", "waist", "waist_face"]
+    # arm_comfort needs the joint names, not given here.
+    assert [name for name in TASK + SHAPING if full.terms[name][0] == 0] == ["arm_comfort", "waist_motion", "waist", "waist_face"]
     assert full.terms["waist"][1] != 0 and full.terms["waist_motion"][1] != 0
     task, shaping = sum(full.terms[name] for name in TASK), sum(full.terms[name] for name in SHAPING)
     for reward, scale in ((full, 1.0), (half, 0.5), (none, 0.0)):
@@ -1020,3 +1021,66 @@ def test_waist_face_guides_only_the_listed_hand_drums_in_approach():
     # Without drum names there is no guide.
     Waist(WaistCfg(face=-2.0), 0.33).compute(torch.zeros(n, 2), angle, torch.zeros(n), 0.02, terms, stats, aim=aim, phases=phases)
     assert torch.all(terms["waist_face"] == 0)
+
+
+def test_arm_comfort_is_a_faint_cost_outside_the_shoulder_ranges():
+    import math
+    from drum_robot.rewards.background import ArmComfortCfg, Background, BackgroundCfg
+    from drum_robot.rewards.background.arm_comfort import COMFORT_DEG
+    names = ["waist_joint", "left_shoulder_1", "left_shoulder_2", "right_shoulder_1", "right_shoulder_2"]
+    limits = torch.tensor([[-90.0, 90.0], [-180.0, -30.0], [-60.0, 90.0], [-150.0, 0.0], [-90.0, 60.0]]).deg2rad()
+    hands = torch.tensor([[False, True, True, False, False], [False, False, False, True, True]])
+    background = Background(BackgroundCfg(), hands, names, limits)
+
+    def cost(degrees):
+        angle = torch.tensor([degrees]).deg2rad()
+        pos = 2.0 * (angle - limits[:, 0]) / (limits[:, 1] - limits[:, 0]) - 1.0
+        terms, stats = {}, {}
+        background.arm_comfort.compute(pos, 0.1, terms, stats)
+        return terms["arm_comfort"][0].item(), stats["comfort_inside"][0].tolist()
+
+    assert ArmComfortCfg().weight == -0.01 and COMFORT_DEG["left_shoulder_2"] == (-15.0, 50.0)
+    # The start pose and the edges of every range: nothing; the waist is not counted.
+    assert cost([80.0, -90.0, 0.0, -90.0, 0.0]) == (0.0, [0.0, 1.0, 1.0, 1.0, 1.0])
+    assert cost([0.0, -50.0, 50.0, -130.0, -50.0])[0] == pytest.approx(0.0, abs=1e-9)
+    # Left shoulder_2 15 deg past its range (scale 15): half of the most, -0.01 * 0.1 * 0.5.
+    value, inside = cost([0.0, -90.0, 65.0, -90.0, 0.0])
+    assert value == pytest.approx(-0.0005, rel=1e-4) and inside == [0.0, 1.0, 0.0, 1.0, 1.0]
+    # All four at their joint limits: never beyond |weight| * dt per joint.
+    value, _ = cost([0.0, -180.0, 90.0, 0.0, 60.0])
+    assert -0.004 < value < -0.002
+    # Without joint names: no cost.
+    terms, stats = {}, {}
+    Background(BackgroundCfg(), hands).arm_comfort.compute(torch.zeros(2, 5), 0.1, terms, stats)
+    assert terms["arm_comfort"].abs().sum() == 0 and math.isclose(stats["comfort_inside"].sum().item(), 0.0)
+    with pytest.raises(ValueError):
+        ArmComfortCfg(weight=0.01)
+
+
+def test_waist_lead_says_whether_the_waist_turned_before_the_tip_came_half_way():
+    import math
+    from types import SimpleNamespace
+    from drum_robot.rewards.waist_lead import WaistLead
+    lead = WaistLead(1, 8, "cpu")
+
+    def step(theta_deg, distance, tick, drum, struck=False):
+        aim = SimpleNamespace(has_hit=torch.tensor([[tick >= 0, False]]), tick=torch.tensor([[tick, -1]]),
+                              drum=torch.tensor([[drum, 0]]), to_centre=torch.tensor([[[distance, 0.0, 0.0], [1.0, 0.0, 0.0]]]))
+        hit = torch.zeros(1, 1, 2, dtype=torch.bool)
+        hit[0, 0, 0] = struck
+        stats = {}
+        lead.compute(aim, hit, torch.tensor([math.radians(theta_deg)]), stats)
+        return stats
+
+    # Target tick 100 on drum 5: the waist turns 20 of its 40 deg by the time the tip is half way.
+    step(0.0, 0.6, 100, 5)
+    step(10.0, 0.4, 100, 5)
+    step(20.0, 0.3, 100, 5)  # half way (0.3 of 0.6)
+    step(35.0, 0.1, 100, 5)
+    stats = step(40.0, 0.5, 200, 2, struck=True)  # hit on tick 100; the next target is tick 200
+    assert stats["waist_lead_hits"][0, 5].item() == 1 and stats["waist_lead"][0, 5].item() == pytest.approx(0.5)
+    assert stats["waist_lead_turn"][0, 5].item() == pytest.approx(math.radians(40.0))
+    # Next hit with the waist turning less than 5 deg: not counted.
+    step(41.0, 0.2, 200, 2)
+    stats = step(42.0, 0.5, 300, 2, struck=True)
+    assert stats["waist_lead_hits"].sum() == 0
