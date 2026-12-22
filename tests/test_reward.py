@@ -9,6 +9,7 @@ import math
 import pytest
 import torch
 
+from drum_robot.rewards.background import JointLimitCfg
 from drum_robot.rewards.reward import Reward
 from drum_robot.rewards.waist import WaistCfg, snare_angle
 from drum_robot.rewards.reward_cfg import RewardCfg
@@ -313,28 +314,19 @@ def test_resting_and_action_rate():
     actions, last = torch.zeros(N, 9), torch.zeros(N, 9)
     actions[0, 2], actions[0, 5], last[0, 5] = 0.1, 0.3, 0.1
     reward = reward_of(run, actions=actions, last_actions=last)
-    # The left's first hit 0.99 s ahead (idle), the right with none: both at -0.01.
-    assert (RewardCfg().action_rate, RewardCfg().action_rate_waiting) == (-0.002, -0.01)
-    assert reward.terms["action_rate"][0].item() == pytest.approx(-0.01 * (0.01 + 0.04))
-    # 0.3 s before the left's hit it approaches (w_idle 0): its joint (5) at -0.002; the right (2)
-    # rests while the left plays, free at single_hand_idle_scale 0: -0.002 too;
-    # the waist (0) follows the less resting arm, the left.
+    # The same weight in every phase.
+    assert RewardCfg().background.action_rate.weight == -0.002
+    assert reward.terms["action_rate"][0].item() == pytest.approx(-0.002 * (0.01 + 0.04))
     run.play({}, 700)
     actions[0, 0] = 0.2
     actions[1], last[1] = actions[0], last[0]
     reward = reward_of(run, actions=actions, last_actions=last)
     assert reward.terms["action_rate"][0].item() == pytest.approx(-0.002 * (0.04 + 0.04 + 0.01))
-    # Environments without a score: all wait.
-    assert reward.terms["action_rate"][1].item() == pytest.approx(-0.01 * (0.04 + 0.01 + 0.04))
-    # Half way from idle to approach (0.75 s ahead): the left's w_idle 0.5, effective 0.5 * 1 = 0.5,
-    # -0.006; the right's effective 1 * 0.5 = 0.5, -0.006 too.
-    run = Run([(1000, 0)]).play({}, 250)
-    reward = reward_of(run, actions=actions, last_actions=last)
-    assert reward.terms["action_rate"][0].item() == pytest.approx(-0.006 * (0.04 + 0.04 + 0.01), rel=1e-4)
+    assert reward.terms["action_rate"][1].item() == pytest.approx(-0.002 * (0.04 + 0.04 + 0.01))
 
 
 def test_energy():
-    assert RewardCfg().energy == -0.015
+    assert RewardCfg().background.energy.weight == -0.015
     run = Run([(1000, 0), (1300, None, 3)]).play({}, 850)  # left: 0.15 s to its hit, right: 0.45 s
     work, limited = torch.zeros(N, 9), torch.zeros(N, 9)
     work[0] = torch.tensor([4.0, 1.0, 0.1, 2.0, 0.2, 3.0, 0.3, 0.5, 0.4])  # waist, then left and right in turn [J]
@@ -628,15 +620,15 @@ def test_stroke_quality_of_correct_hits_only():
 
 
 def test_joint_limit():
-    cfg = RewardCfg()
-    assert (cfg.joint_limit, cfg.joint_limit_ratio, cfg.joint_limit_idle) == (-0.50, 0.95, 9.0)
+    cfg = RewardCfg().background.joint_limit
+    assert (cfg.weight, cfg.ratio, cfg.idle) == (-0.50, 0.95, 9.0)
     joints = torch.zeros(N, 9)
     joints[0] = torch.tensor([0.0, 0.5, -0.95, 0.95, 0.975, -0.975, 1.0, -1.0, 1.001])  # 0.975: half way into the last 5 %
     each = -0.50 * POLICY_DT * (0.25 + 0.25 + 1 + 1 + 1.02 ** 2)
     # Both hands play (0.1 s ahead): nothing up to 95 % of the range; at the limit -0.5 per second and joint.
     playing = reward_of(Run([(1000, 0, 1)]).play({}, 900), joints=joints)
     assert playing.terms["joint_limit"][0].item() == pytest.approx(each, rel=1e-3)
-    # Both rest: (1 + joint_limit_idle) times that.
+    # Both rest: (1 + idle) times that.
     run = Run([(1000, 0)]).play({}, 10)
     reward = reward_of(run, joints=joints)
     assert reward.terms["joint_limit"][0].item() == pytest.approx(10.0 * each, rel=1e-3)
@@ -644,7 +636,7 @@ def test_joint_limit():
     assert reward.stats["joint_near_limit"][0].tolist() == [0, 0, 0, 0, 1, 1, 1, 1, 1] and not reward.stats["joint_near_limit"][1:].any()
     assert torch.allclose(reward.total, sum(reward.terms.values()))
     with pytest.raises(ValueError):
-        RewardCfg(joint_limit_ratio=1.0)
+        JointLimitCfg(ratio=1.0)
 
 
 def test_waist_metrics_per_hand_and_drum():

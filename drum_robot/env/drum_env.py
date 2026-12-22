@@ -513,7 +513,7 @@ class DrumEnv:
             out[f"power/{joint}"] = ratio(work, seconds)  # [W]
             out[f"torque_limit/{joint}"] = ratio(limited, physics_steps)  # share of the physics steps at the effort limit
         for joint, near in zip(self.joint_names, total["joint_near_limit"]):
-            out[f"near_limit/{joint}"] = ratio(near, total["steps"])  # share of the policy steps beyond RewardCfg.joint_limit_ratio
+            out[f"near_limit/{joint}"] = ratio(near, total["steps"])  # share of the policy steps beyond JointLimitCfg.ratio
         for drum, hit, asked in zip(DRUMS, total["drum_correct"], total["drum_targets"]):
             out[f"recall/{drum}"] = ratio(hit, asked)
         # Per hand and drum: recall, and the waist angle at the correct hits, seen from the

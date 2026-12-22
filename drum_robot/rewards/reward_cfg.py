@@ -4,6 +4,7 @@
 import math
 from dataclasses import dataclass, field, is_dataclass
 
+from drum_robot.rewards.background import BackgroundCfg
 from drum_robot.rewards.phase import ScheduleCfg
 from drum_robot.rewards.waist import WaistCfg
 
@@ -43,19 +44,8 @@ class RewardCfg:
     # 스틱이 드럼 위에 얹혀 있는 초당 (팁이나 몸체가 타격 감지기의 REST_TIME보다 오래
     # 닿아 있음), 스틱마다 따로 센다.
     resting: float = -1.0
-    # 직전 정책 스텝 대비 행동 변화의 제곱에 곱하며, 관절마다 (posture.py):
-    #   action_rate + (action_rate_waiting - action_rate) * w_idle
-    # w_idle은 그 팔 손의 유효 idle 가중치 (phase/schedule.py: effective_idle): 쉬는 손은
-    # 가만히, 다른 손이 치는 동안은 single_hand_idle_scale만큼 (0: 자유), approach부터는 약하게.
-    # 허리는 덜 쉬는 팔을 따른다. -0.01은 추정.
-    action_rate: float = -0.002
-    action_rate_waiting: float = -0.01
-    # 행동 관절의 기계적 일 1 J당, |torque * joint velocity|를 물리 스텝에 걸쳐 합한 것
-    # (state/joint_work.py: 토크는 추정치이고, 움직임의 일이지 모터가 끌어 쓰는 전력이 아니다).
-    # 학습된 정책은 약 64 W, 타격당 35 J를 썼고, 대부분이 0.3 s 안에 타격이 없을 때였다.
-    # 기다리는 팔이 칠 때만큼(약 66 W) 써서 이 값으로 했다. 스트로크 하나는 약 0.03이 들고,
-    # 타격 하나는 2를 준다.
-    energy: float = -0.015
+    # energy, action_rate, joint_limit (rewards/background): 각자 설정을 가진다.
+    background: BackgroundCfg = field(default_factory=BackgroundCfg)
 
     # 두 스틱이 서로 가까울 때, 초당:
     #   stick_collision * clip((stick_distance - gap) / stick_distance, 0, 1)^2
@@ -97,16 +87,6 @@ class RewardCfg:
     stroke_wrist_share: float = 0.3
     stroke_elbow_share: float = 0.3
 
-    # 범위 끝 가까이의 관절에 대해, 초당 관절마다:
-    #   joint_limit * (max(0, |p| - joint_limit_ratio) / (1 - joint_limit_ratio))^2
-    # p: 관절 위치, 하한에서 -1, 상한에서 +1. 범위 중앙에서 joint_limit_ratio 안쪽은 0,
-    # 한계에서 전부. 한계 자체와 행동의 범위는 그대로 둔다. 쉬는 팔의 관절에는
-    # (1 + joint_limit_idle * w_idle)배 (posture.py, action_rate와 같은 w_idle): 쉴 때 한계에
-    # 기대어 있지 않게, 칠 때의 자세는 그대로.
-    joint_limit: float = -0.50
-    joint_limit_ratio: float = 0.95
-    joint_limit_idle: float = 9.0
-
     def __post_init__(self):
         for name, value in vars(self).items():
             if is_dataclass(value):
@@ -116,10 +96,8 @@ class RewardCfg:
         for name in ("timing_sigma_s", "speed_scale", "stroke_wrist_share", "stroke_elbow_share", "stick_distance"):
             if getattr(self, name) <= 0:
                 raise ValueError(f"RewardCfg.{name} = {getattr(self, name)!r}: expected a value above 0")
-        for name in ("min_speed", "success_timing_s", "success_speed", "joint_limit_idle"):
+        for name in ("min_speed", "success_timing_s", "success_speed"):
             if getattr(self, name) < 0:
                 raise ValueError(f"RewardCfg.{name} = {getattr(self, name)!r}: expected a value of at least 0")
-        if not 0 <= self.joint_limit_ratio < 1:
-            raise ValueError("RewardCfg.joint_limit_ratio has to be at least 0 and below 1")
         if self.max_speed <= self.min_speed:
             raise ValueError("RewardCfg.max_speed has to be above min_speed")

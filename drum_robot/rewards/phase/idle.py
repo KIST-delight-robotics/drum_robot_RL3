@@ -4,7 +4,7 @@ point over the snare. Distance only; when it counts is schedule.py's.
     E_idle = max(d - free_radius, 0) [m]     d: tip to idle point
         0 anywhere in the sphere, so the hand need not sit on one point; outside it grows
         with the distance, so the pull back is the same however far the hand is.
-Keeping still is left to action_rate_waiting and energy.
+Keeping still is left to action_rate and energy (rewards/background).
 """
 
 from __future__ import annotations

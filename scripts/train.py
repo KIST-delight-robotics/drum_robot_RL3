@@ -3,7 +3,7 @@
     python scripts/train.py --headless
     python scripts/train.py --headless --num_envs 4096 --max_iterations 2000 --name more_envs
     python scripts/train.py --headless --resume logs/<run>/model_500.pt
-    python scripts/train.py --headless --device cuda:1 --reward action_rate=-0.001 --name small_action_rate
+    python scripts/train.py --headless --device cuda:1 --reward background.action_rate.weight=-0.001 --name small_action_rate
     python scripts/train.py --headless --gpus 0 1 --processes 2 --num_envs 2048    # 4 processes, one policy
 
 With --processes above 1 or several --gpus this script starts copies of itself that train
@@ -34,7 +34,7 @@ parser.add_argument("--seed", type=int, default=0)
 parser.add_argument("--name", type=str, default=None, help="Added to the name of the log folder.")
 parser.add_argument("--resume", type=str, default=None, help="A model_<iteration>.pt to continue from.")
 parser.add_argument("--reward", type=str, nargs="+", default=[], metavar="NAME=VALUE",
-                    help="Settings of RewardCfg to change for this run, e.g. action_rate=-0.001.")
+                    help="Settings of RewardCfg to change for this run, e.g. background.energy.weight=-0.005.")
 parser.add_argument("--shaping_decay", type=int, nargs=2, default=None, metavar=("START", "END"),
                     help="Iterations between which the shaping reward goes from all to none; default: all of it throughout.")
 parser.add_argument("--stage", type=int, nargs="+", default=None,

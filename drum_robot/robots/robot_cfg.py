@@ -33,6 +33,9 @@ WAIST_JOINT_TO_LINK = 0.0755
 #       left_shoulder_2   -60 ..  90      right_shoulder_2   -90 ..  60
 #       left_elbow          0 .. 140      right_elbow       -140 ..   0
 #       left_wrist       -100 ..  90      right_wrist        -90 .. 100
+#   Directions from the start pose (upper arm down, forearm forward), seen in the simulator:
+#       shoulder_1 (yaw)    + turns the arm to the robot's right, - to its left (both arms)
+#       shoulder_2 (pitch)  upper arm forward: left +, right -; backward: left -, right +
 # - The last 20 mm of each stick is its own link (left_stick_tip, right_stick_tip), fixed
 #   to the wrist link, so that a contact sensor can tell the tip from the rest of the
 #   stick. The link origin is the centre of the rounded end. 20 mm and the tip mass of
