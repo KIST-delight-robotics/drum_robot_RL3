@@ -117,6 +117,8 @@ class Reward:
                      "tip_onset": torch.zeros(D, *tip_pos.shape[:2], dtype=torch.bool, device=tip_pos.device)}
         hit, target_speed, q_speed = hits.compute(cfg, score, m, self.physics_dt, terms, stats)
         stroke.compute(cfg, m, hit, target_speed, q_speed, terms, stats)
+        if cfg.hits_only:
+            return self._sum(terms)
         aimed = common.find(score, tip_pos, self.drum_pos, self.drum_normal, self.drum_radius, self.cymbal_side, self.toward)
         self.phase.compute(aimed, score, hit, m.hit_speed, tip_pos, tip_vel, steps,
                            self.drum_pos, self.drum_normal, self.drum_radius, self.physics_dt, self.policy_dt, terms, stats)
@@ -124,10 +126,13 @@ class Reward:
         self.waist.compute(segments["idle"], waist_joint_pos, waist_joint_vel, self.policy_dt, terms, stats, hit, score.drum_ids,
                            aimed, self.phase.weights)
         self.background.compute(segments["idle_effective"], segments, joint_pos, actions, last_actions, work, torque_limited,
-                                self.policy_dt, terms, stats)
+                                self.policy_dt, terms, stats, aimed.time)
         contact.compute(cfg, stick_near, bad_contact, resting, self.physics_dt, terms, stats)
         self.stroke_shape.compute(score, hit, tip_pos, tip_vel, wrist_pos, self.drum_pos, self.drum_normal, stats)
         self.waist_lead.compute(aimed, hit, waist_joint_pos, stats)
+        return self._sum(terms)
+
+    def _sum(self, terms: dict) -> torch.Tensor:
         self.task.zero_()
         self.shaping.zero_()
         for name in TASK:

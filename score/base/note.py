@@ -33,9 +33,12 @@ class Note:
 @dataclass(frozen=True)
 class Rest:
     length: Duration
+    hand: str | None = None  # the hand that rests, "L" or "R"; None: the hands of its track
 
     def __post_init__(self):
         object.__setattr__(self, "length", duration(self.length))
+        if self.hand is not None and self.hand not in HANDS:
+            raise ValueError(f"Rest.hand {self.hand!r}: expected one of {HANDS} or None")
 
 
 Event = Note | Rest

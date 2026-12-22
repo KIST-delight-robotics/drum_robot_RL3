@@ -1,5 +1,8 @@
 """A whole piece: tempo, time signature and its tracks, laid out from position 0.
 
+`tempo` holds from 0; `tempo_changes` (position, Tempo) pairs, positions ascending and above 0,
+each holds from its position on. `seconds_at` follows them.
+
 Every track starts at 0; a track that comes in later starts with a rest. A track shorter
 than the sheet is silent after its end. `bars` counts the bars the music needs; the last one
 is not filled up to its end.
@@ -21,6 +24,7 @@ class Sheet:
     meter: Meter = field(default_factory=Meter)
     tracks: tuple[Track, ...] = ()
     title: str = ""
+    tempo_changes: tuple[tuple[Fraction, Tempo], ...] = ()
 
     def __post_init__(self):
         if not isinstance(self.tempo, Tempo):
@@ -31,6 +35,13 @@ class Sheet:
         for track in self.tracks:
             if not isinstance(track, Track):
                 raise ValueError(f"Sheet {self.title!r}: {track!r} is not a Track")
+        changes = tuple((Fraction(at), tempo) for at, tempo in self.tempo_changes)
+        object.__setattr__(self, "tempo_changes", changes)
+        for at, tempo in changes:
+            if not isinstance(tempo, Tempo) or at <= 0:
+                raise ValueError(f"Sheet {self.title!r}: tempo change {(at, tempo)!r}: expected a position above 0 and a Tempo")
+        if any(b <= a for (a, _), (b, _) in zip(changes, changes[1:])):
+            raise ValueError(f"Sheet {self.title!r}: the tempo changes have to be at ascending positions")
         names = [track.name for track in self.tracks]
         if len(set(names)) != len(names):
             raise ValueError(f"Sheet {self.title!r}: track names {names} are not unique")
@@ -46,7 +57,17 @@ class Sheet:
 
     @property
     def seconds(self) -> float:
-        return self.tempo.seconds(self.length)
+        return self.seconds_at(self.length)
+
+    def seconds_at(self, position: Duration) -> float:
+        """A position in quarter notes, in seconds from 0, through the tempo changes."""
+        position, seconds, at, tempo = Fraction(position), 0.0, Fraction(0), self.tempo
+        for change, next_tempo in self.tempo_changes:
+            if change >= position:
+                break
+            seconds += tempo.seconds(change - at)
+            at, tempo = change, next_tempo
+        return seconds + tempo.seconds(position - at)
 
     def track(self, name: str) -> Track:
         for track in self.tracks:
@@ -67,4 +88,4 @@ class Sheet:
             tracks = tuple(track if t.name == track.name else t for t in self.tracks)
         else:
             tracks = self.tracks + (track,)
-        return Sheet(self.tempo, self.meter, tracks, self.title)
+        return Sheet(self.tempo, self.meter, tracks, self.title, self.tempo_changes)

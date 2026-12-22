@@ -24,17 +24,18 @@ def small(stage_numbers=(1,), weights=None, **changes):
 def test_sheet2tensor_hands_at_one_start_share_a_hit_time():
     left = Track("l", (Note(QUARTER, "snare", 0.5, "L"), Rest(QUARTER), Note(QUARTER, "floor", 0.7, "L")))
     right = Track("r", (Note(QUARTER, "hihat", 0.9, "R"), Note(QUARTER, "hihat", 0.9, "R")))
-    ticks, drum, intensity, lengths, rest = sheet2tensor([Sheet(Tempo(120), Meter(), (left, right))], NAMES, DT, lead_ticks=100)
+    ticks, drum, intensity, lengths, rest, rests = sheet2tensor([Sheet(Tempo(120), Meter(), (left, right))], NAMES, DT, lead_ticks=100)
     assert ticks[0].tolist() == [100, 600, 1100] and lengths.tolist() == [3]
     snare, floor, hihat = NAMES.index("snare"), NAMES.index("floor"), NAMES.index("hihat")
     assert drum[0].tolist() == [[snare, hihat], [-1, hihat], [floor, -1]]
     assert intensity[0, 0].tolist() == pytest.approx([0.5, 0.9]) and intensity[0, 1, 0] == 0
+    assert rests[0, :, 0].tolist() == [600] and rests[0, :, 1].tolist() == [NO_TICK]  # the left's rest at beat 2
 
 
 def test_sheet2tensor_pads_and_refuses():
     one = Sheet(Tempo(60), Meter(), (Track("t", (Note(QUARTER, "snare", 0.5, "R"),)),))
     two = Sheet(Tempo(60), Meter(), (Track("t", (Note(QUARTER, "snare", 0.5, "R"),) * 2),))
-    ticks, drum, _, lengths, _ = sheet2tensor([one, two], NAMES, DT)
+    ticks, drum, _, lengths, _, _ = sheet2tensor([one, two], NAMES, DT)
     assert lengths.tolist() == [1, 2] and ticks[0, 1] == NO_TICK and (drum[0, 1] == -1).all()
     with pytest.raises(ValueError):  # two notes of one hand at one start
         sheet2tensor([Sheet(Tempo(60), Meter(), (Track("a", (Note(QUARTER, "snare", 0.5, "R"),)),
@@ -49,8 +50,9 @@ def test_sheet2tensor_pads_and_refuses():
 
 def test_sheet_without_a_note_is_one_hit_time_at_its_end():
     rest = Sheet(Tempo(120), Meter(), (Track("t", (Rest(QUARTER),) * 8),))  # 4 s
-    ticks, drum, intensity, lengths, _ = sheet2tensor([rest], NAMES, DT, lead_ticks=2500)
+    ticks, drum, intensity, lengths, _, rests = sheet2tensor([rest], NAMES, DT, lead_ticks=2500)
     assert ticks.tolist() == [[6500]] and drum.tolist() == [[[-1, -1]]] and lengths.tolist() == [1] and intensity.sum() == 0
+    assert rests.tolist() == [[[2500, 2500]]]  # 8 rests in a row are one, of both hands (no note in the track)
 
 
 def test_stage_zero_is_every_rest_sheet_once():
@@ -124,7 +126,7 @@ def test_rest_before_each_hit_in_quarter_notes():
                   + (Rest(EIGHTH),) * 2 + (Note(QUARTER, "snare", 0.5, "R"),))
     left = Track("l", (Rest(Fraction(7, 2)), Note(QUARTER, "mid", 0.5, "L")))
     for tempo in (60, 120):
-        _, drum, _, _, rest = sheet2tensor([Sheet(Tempo(tempo), Meter(), (right, left))], NAMES, DT)
+        _, drum, _, _, rest, _ = sheet2tensor([Sheet(Tempo(tempo), Meter(), (right, left))], NAMES, DT)
         assert rest[0, :, 1].tolist() == [math.inf, 1.0, 1.0]  # hits at 0, 1.5 and 3.5
         assert rest[0, :, 0].tolist() == [0.0, 0.0, math.inf]  # the left's first note, at 3.5
 
@@ -136,7 +138,7 @@ def test_stage_six_plays_both_hands_at_once():
     assert not module.WIDE & set(module.PAIRS) and module.WIDE <= set(TWO_HAND_RULE)
     assert len(module.VARIATIONS) == 29 * 13 * 3 * 6 == 6786
     for v in module.VARIATIONS[::499]:
-        ticks, drum, _, lengths, _ = sheet2tensor([module.sheet(v)], list(DRUMS), DT)
+        ticks, drum, _, lengths, _, _ = sheet2tensor([module.sheet(v)], list(DRUMS), DT)
         assert lengths.item() == 16  # one hit time per note pair
         left, right = (DRUMS.index(d) for d in v["drums"])
         assert drum[0, :, 0].tolist() == [left] * 16 and drum[0, :, 1].tolist() == [right] * 16
@@ -219,3 +221,29 @@ def test_bad_settings_are_refused():
         stages.mix([10])
     with pytest.raises(ValueError):  # the window is larger than the buffers
         Score(ScoreCfg(stages=stages.mix([1]), max_hits=4), N, NAMES, 8, DT, "cpu")
+
+
+def test_rests_are_shown_among_the_notes_until_they_start():
+    """Right: note, rest, rest, note; left: rest only. The policy sees each hand's rests to come
+    in time order with its notes: no drum, intensity 0; the hits for the reward are unchanged."""
+    right = Track("r", (Note(QUARTER, "snare", 0.8, "R"), Rest(QUARTER), Rest(QUARTER), Note(QUARTER, "floor", 0.6, "R")))
+    sheet = Sheet(Tempo(60), Meter(), (right,))  # a quarter is 1 s
+    ticks, drum, intensity, lengths, rest, rests = sheet2tensor([sheet], NAMES, DT)
+    assert ticks[0].tolist() == [0, 3000] and rests[0, :, 1].tolist() == [1000] and rests[0, :, 0].tolist() == [NO_TICK]
+    score = small((1,), reveal_s=math.inf)
+    score._store(torch.arange(N), ticks.expand(N, -1), drum.expand(N, -1, -1), intensity.expand(N, -1, -1),
+                 rest.expand(N, -1, -1), rest_ticks=rests.expand(N, -1, -1))
+    resolved = torch.zeros(N, 16, 2, dtype=torch.bool)
+    score.future(torch.full((N,), 500), resolved)
+    snare, floor = NAMES.index("snare"), NAMES.index("floor")
+    # Right: the open snare hit (late by 0.5 s), the rest in 0.5 s, the floor in 2.5 s.
+    assert score.time_to_event[0, :3, 1].tolist() == pytest.approx([-0.5, 0.5, 2.5])
+    assert score.event_drum[0, 0, 1, snare] == 1 and score.event_drum[0, 1, 1].sum() == 0 and score.event_drum[0, 2, 1, floor] == 1
+    assert score.event_intensity[0, :3, 1].tolist() == pytest.approx([0.8, 0.0, 0.6])
+    assert score.event_drum[0, :, 0].sum() == 0 and score.time_to_event[0, :, 0].sum() == 0  # the left has nothing
+    # The reward's window has the hits only.
+    assert score.next_drum[0, :2, 1].tolist() == [snare, floor]
+    # Once the rest has started it is gone.
+    resolved[:, 0, 1] = True
+    score.future(torch.full((N,), 1500), resolved)
+    assert score.time_to_event[0, 0, 1].item() == pytest.approx(1.5) and score.event_drum[0, 0, 1, floor] == 1

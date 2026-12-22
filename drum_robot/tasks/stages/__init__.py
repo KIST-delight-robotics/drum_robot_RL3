@@ -59,23 +59,30 @@ def with_rests(base: list[dict], placements: int, rests: int, seed: int) -> list
 
 
 def rested(pattern: tuple, rests: tuple) -> tuple:
-    """`pattern` spread over HITS events, None (a rest) at the indices of `rests`."""
-    return tuple(None if i in rests else pattern[i % len(pattern)] for i in range(HITS))
+    """`pattern` spread over HITS events, a rest of the hand whose turn it was at the indices of
+    `rests` ("-L" or "-R", score/generator/repeat.py)."""
+    return tuple("-" + pattern[i % len(pattern)] if i in rests else pattern[i % len(pattern)] for i in range(HITS))
 
 
 @dataclass(frozen=True)
 class StageCfg:
-    name: str  # module of this package
+    name: str  # module of this package, or "song" with `song`
     # Time before the first hit time [s]; the windows show the hits from reveal_s before it
     # (inf: from the start); time after the last hit time [s], then the episode ends. The
     # hands wait over the snare while their windows are empty (rewards/phase/idle.py).
     lead_in_s: float = 2.5
     reveal_s: float = 1.0
     tail_s: float = 2.0
+    # name "song": the one sheet of this MIDI file (score/reader/midi.py), the kick on the drum
+    # `kick` or left out.
+    song: str | None = None
+    kick: str | None = None
 
     def __post_init__(self):
-        if self.name not in MODULES.values():
-            raise ValueError(f"StageCfg.name = {self.name!r}: expected one of {list(MODULES.values())}")
+        if (self.name == "song") != (self.song is not None):
+            raise ValueError(f"StageCfg: name {self.name!r} with song {self.song!r}: a song goes with the name 'song' and only with it")
+        if self.name != "song" and self.name not in MODULES.values():
+            raise ValueError(f"StageCfg.name = {self.name!r}: expected one of {list(MODULES.values())} or 'song'")
         for field in ("lead_in_s", "tail_s"):
             value = getattr(self, field)
             if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0:
@@ -86,6 +93,13 @@ class StageCfg:
     @property
     def module(self):
         return importlib.import_module(f"drum_robot.tasks.stages.{self.name}")
+
+    def sheets(self) -> list:
+        """The sheets of the stage: of its module, or the song."""
+        if self.song is None:
+            return self.module.sheets()
+        from score.reader.midi import MidiCfg, read
+        return [read(self.song, MidiCfg(kick=self.kick)).sheet]
 
 
 STAGES = {number: StageCfg(name) for number, name in MODULES.items()}

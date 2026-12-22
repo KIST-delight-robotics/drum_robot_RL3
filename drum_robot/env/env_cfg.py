@@ -21,6 +21,8 @@ class DrumEnvCfg:
     # Physics steps per policy step: 1000 Hz physics, 10 ms policy (100 Hz).
     # drum_robot_RL2 and the values it exported for the real controller used 15 ms.
     decimation: int = 10
+    # With a window: draw it every this many policy steps (play sets the video frame interval).
+    render_every: int = 1
 
     # Joints the policy drives. The action follows the order these have in the robot.
     controlled_joints: list[str] = [

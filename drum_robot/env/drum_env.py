@@ -148,6 +148,7 @@ class DrumEnv:
         self.actions = torch.zeros(self.num_envs, self.num_actions, device=self.device)  # last action
         self.joint_target = self.default_joint_pos.clone()  # all joints
         self.episode_step = torch.zeros(self.num_envs, dtype=torch.long, device=self.device)
+        self.common_step = 0  # policy steps since the start, for render_every
         self.terminated = torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
         self.truncated = torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
         # Events of every physics step of the last policy step, oldest first: (D, N, ...).
@@ -262,7 +263,8 @@ class DrumEnv:
             self.sticks.read()
             self.force_history[k] = self.sticks.forces
             self._after_physics[k]()
-        if self.sim.has_gui():
+        self.common_step += 1
+        if self.sim.has_gui() and self.common_step % self.cfg.render_every == 0:
             self.sim.render()
 
         # The next hits of each hand, now that the matcher has seen the step: the reward and
@@ -319,7 +321,7 @@ class DrumEnv:
                 value += sums[name][core].sum(dim=0)
             self.reset(ended)  # also refreshes the observation, with the new scores
         else:
-            self.observation.get(self.score.goal_drum, self.score.time_to_hit, self.score.target_intensity)
+            self.observation.get(self.score.event_drum, self.score.time_to_event, self.score.event_intensity)
         return terminated, truncated
 
     def _detect(self, k: int):
@@ -379,7 +381,8 @@ class DrumEnv:
     def _observe(self):
         """Refresh `obs` with the joint histories and the next hits of each hand."""
         physics_tick = self.episode_step * self.cfg.decimation  # (N,) since the reset
-        self.observation.get(*self.score.future(physics_tick, self.matcher.resolved()))
+        self.score.future(physics_tick, self.matcher.resolved())
+        self.observation.get(self.score.event_drum, self.score.time_to_event, self.score.event_intensity)
 
     # -- reading -------------------------------------------------------------------------------
 

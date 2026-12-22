@@ -6,11 +6,14 @@
     python scripts/play.py --headless --num_envs 256            # no window, only the results
     python scripts/play.py --headless --video                   # a video at the real speed
     python scripts/play.py --headless --video --video_speed 2   # the same video, twice as fast
+    python scripts/play.py --song data/songs/<song>.mid         # a song (score/reader/midi.py)
+    python scripts/play.py --song data/songs/<song>.mid --kick floor   # its kick on the floor tom
 
 The policy plays its mean action, without the noise of training. After every episode the
-results of the episodes that ended are printed. With a window the simulation runs slower
-than real time: a physics step of 1 ms takes about 4 ms to compute (2026-12-17), with or
-without the window. To see it at its speed, record a video: --video writes
+results of the episodes that ended are printed. Play computes only the hit part of the reward
+(RewardCfg.hits_only), and draws the window and the video every VIDEO_FRAME_S. It still runs
+slower than real time, about 5 to 6 times for one robot. To see it at its speed, record a
+video: --video writes
 logs/<run>/videos/play/<checkpoint>_<time>.mp4, one frame every VIDEO_FRAME_S of simulated
 time from the viewport's camera (looking at environment 0), and stops after --video_length
 policy steps or, if not given, when the first episode ends. --video_speed plays it faster: a frame
@@ -52,8 +55,14 @@ parser.add_argument("--seed", type=int, default=1)
 parser.add_argument("--video", action="store_true", help="Record a video at the real speed (see above); works with --headless.")
 parser.add_argument("--video_length", type=int, default=None, help="Policy steps to record; default: until the first episode ends.")
 parser.add_argument("--video_speed", type=float, default=1.0, help="Playback speed of the video: 2 plays it twice as fast.")
+parser.add_argument("--song", type=str, default=None, help="Play this MIDI file instead of the stages.")
+parser.add_argument("--kick", type=str, default=None, help="With --song: play its kick on this drum; default: left out.")
 AppLauncher.add_app_launcher_args(parser)
 args = parser.parse_args()
+if args.song is not None and args.stage is not None:
+    parser.error("--song and --stage: give one of them")
+if args.kick is not None and args.song is None:
+    parser.error("--kick goes with --song")
 if args.checkpoint is None:
     found = glob.glob(os.path.join("logs", "*", "model_*.pt"))
     if not found:
@@ -75,7 +84,7 @@ from drum_robot.tasks import stages
 from drum_robot.tasks.score import NO_TICK
 
 LEAD_S = 0.3  # a target is shown this long before its time
-VIDEO_FRAME_S = 0.02  # a video frame every this much simulated time: 50 frames per second
+VIDEO_FRAME_S = 0.04  # a frame every this much simulated time: 25 frames per second, 4 policy steps
 VIDEO_RESOLUTION = (1280, 720)
 # The camera of the video and of the window, in the frame of environment 0 [m]: in front of
 # the robot and to its right, above the drums, looking at the snare.
@@ -88,13 +97,23 @@ RIGHT_TARGET, CORRECT, MISSED, BACK, LEFT_TARGET = range(5)  # order of the mark
 MARKER_COLORS = [(0.0, 0.45, 1.0), (1.0, 1.0, 1.0), (1.0, 0.1, 0.1), (0.0, 0.0, 0.0), (0.0, 0.7, 0.1)]
 
 SHOWN = ["recall", "precision", "full_success", "timing_mae_ms", "speed_error", "wrong_per_target", "slow_contact",
-         "body_touch", "left_hand", "saturation", "reward/total"]
+         "body_touch", "left_hand", "saturation"]
 
 
 env_cfg = DrumEnvCfg(num_envs=args.num_envs)
 env_cfg.sim.device = args.device  # --device of the app launcher, e.g. cuda:1 while a training uses the first GPU
+env_cfg.reward = dataclasses.replace(env_cfg.reward, hits_only=True)  # the policy does not see the reward
+env_cfg.render_every = max(1, round(VIDEO_FRAME_S / (env_cfg.sim.dt * env_cfg.decimation)))
 env_cfg.score = dataclasses.replace(env_cfg.score, seed=args.seed,
                                     stages=stages.mix(args.stage, args.stage_weights) if args.stage else env_cfg.score.stages)
+if args.song is not None:
+    from score.reader.midi import MidiCfg, read
+    song = read(args.song, MidiCfg(kick=args.kick))
+    hit_times = len({start for start, _, _ in song.sheet.notes()})
+    print(f"song: {song.sheet.title}, {song.sheet.seconds:.1f} s, {hit_times} hit times, toms {song.toms}, "
+          f"left out {dict(song.dropped)}, hands {song.hands}", flush=True)
+    env_cfg.score = dataclasses.replace(env_cfg.score, max_hits=max(env_cfg.score.max_hits, hit_times),
+                                        stages=((1.0, stages.StageCfg("song", song=args.song, kick=args.kick)),))
 
 env = RslRlEnv(DrumEnv(env_cfg), log_interval=1)
 runner = Runner(env, ppo_cfg(), log_dir=None, device=str(env.device))
@@ -212,27 +231,35 @@ def write_frame():
 episodes = steps = 0
 parts = drum_env.score.part.clone()  # the stages of the episodes being played
 obs = env.get_observations()
-with torch.inference_mode():
-    while simulation_app.is_running() and (args.episodes is None or episodes < args.episodes) \
-            and (args.video_length is None or steps < args.video_length):
-        obs, _, dones, extras = env.step(policy(obs))
-        steps += 1
-        if show_markers:
-            update_markers(dones == 0)
-        if video is not None and steps % frame_steps == 0:
-            write_frame()
-        if dones.any():
-            ended = dones.nonzero().squeeze(-1)
-            episodes += len(ended)
-            played = ", ".join(sorted({drum_env.score.stage_names[k] for k in parts[ended].tolist()}))
-            log = extras.get("log", {})
-            text = "  ".join(f"{name} {log[name]:.2f}" for name in SHOWN if name in log)
-            print(f"[{episodes} episodes] {played}: {text}", flush=True)
-            parts[ended] = drum_env.score.part[ended]
-
-if video is not None:
-    video.close()
-    speed = frame_steps * drum_env.policy_dt / VIDEO_FRAME_S
-    print(f"video: {video_path}, {steps * drum_env.policy_dt:.1f} s simulated, played {speed:g} times as fast", flush=True)
+started = last_print = time.time()
+try:
+    with torch.inference_mode():
+        while simulation_app.is_running() and (args.episodes is None or episodes < args.episodes) \
+                and (args.video_length is None or steps < args.video_length):
+            obs, _, dones, extras = env.step(policy(obs))
+            steps += 1
+            if show_markers:
+                update_markers(dones == 0)
+            if video is not None and steps % frame_steps == 0:
+                write_frame()
+            if video is not None and time.time() - last_print > 30.0:  # progress of environment 0's episode
+                last_print = time.time()
+                done_s = drum_env.episode_step[0].item() * drum_env.policy_dt
+                total_s = drum_env.score.end_tick[0].item() * drum_env.physics_dt
+                left = (last_print - started) / max(steps, 1) * max(total_s - done_s, 0.0) / drum_env.policy_dt
+                print(f"recording {done_s:.0f} / {total_s:.0f} s, about {left / 60:.0f} min left", flush=True)
+            if dones.any():
+                ended = dones.nonzero().squeeze(-1)
+                episodes += len(ended)
+                played = ", ".join(sorted({drum_env.score.stage_names[k] for k in parts[ended].tolist()}))
+                log = extras.get("log", {})
+                text = "  ".join(f"{name} {log[name]:.2f}" for name in SHOWN if name in log)
+                print(f"[{episodes} episodes] {played}: {text}", flush=True)
+                parts[ended] = drum_env.score.part[ended]
+finally:  # Ctrl+C too: the video file is closed and plays
+    if video is not None:
+        video.close()
+        speed = frame_steps * drum_env.policy_dt / VIDEO_FRAME_S
+        print(f"video: {video_path}, {steps * drum_env.policy_dt:.1f} s simulated, played {speed:g} times as fast", flush=True)
 env.close()
 simulation_app.close()

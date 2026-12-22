@@ -1,6 +1,6 @@
 """How fast the music goes: beats per minute of a quarter note, and quarter notes to seconds.
 
-One tempo for a whole sheet; tempo changes are not modelled.
+A sheet changes tempo with Sheet.tempo_changes.
 
 `quarters` turns seconds back into the nearest fraction with a denominator up to 960; it
 approximates, it does not snap to a grid of the meter.

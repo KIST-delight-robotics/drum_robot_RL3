@@ -46,6 +46,8 @@ class RewardCfg:
     resting: float = -1.0
     # energy, action_rate, joint_limit (rewards/background): 각자 설정을 가진다.
     background: BackgroundCfg = field(default_factory=BackgroundCfg)
+    # Only the hit terms and stats (hits.py, stroke.py): what play prints. The rest is left at 0.
+    hits_only: bool = False
 
     # 두 스틱이 서로 가까울 때, 초당:
     #   stick_collision * clip((stick_distance - gap) / stick_distance, 0, 1)^2
@@ -91,6 +93,10 @@ class RewardCfg:
         for name, value in vars(self).items():
             if is_dataclass(value):
                 continue  # 스스로 검사한다
+            if name == "hits_only":
+                if not isinstance(value, bool):
+                    raise ValueError(f"RewardCfg.hits_only = {value!r}: expected True or False")
+                continue
             if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
                 raise ValueError(f"RewardCfg.{name} = {value!r}: expected a number")
         for name in ("timing_sigma_s", "speed_scale", "stroke_wrist_share", "stroke_elbow_share", "stick_distance"):
