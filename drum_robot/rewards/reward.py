@@ -59,7 +59,7 @@ class Reward:
         왼팔과 오른팔에 속하는지. snare: 드럼들 중 스네어의 인덱스.
         waist_pos: (N, 3) 월드 좌표계에서의 허리 관절. cymbal_side:
         (M, 3) 심벌이면 그 평면 안에서 축으로부터 타격하는 에지로 향하는 단위 벡터,
-        패드면 0 (None: 모두 패드). drum_names: 드럼 순서, waist_face의 손-드럼을 찾는 데
+        패드면 0 (None: 모두 패드). drum_names: 드럼 순서, 주어지면 waist_face가 켜질 수 있다
         (None: waist_face 없음). joint_names, joint_limits: (A, 2) [rad] 행동의 관절과 그 한계,
         arm_comfort에 (None: arm_comfort 없음)."""
         self.cfg, self.score, self.matcher = cfg, score, matcher
@@ -70,7 +70,14 @@ class Reward:
         num_joints = hand_joints.shape[1]
         self.snare, self.snare_radius = snare, drum_radius[snare].item()
         num_envs, device = drum_pos.shape[0], drum_pos.device
-        self.waist = waist.Waist(cfg.waist, waist_angle, drum_names, drum_pos.device)
+        drum_angles = None
+        if drum_names is not None:
+            # 허리 축 기준 위에서 본 드럼 (env 0). 로봇이 돌아가 있지 않아야 snare_angle과 맞는다.
+            drum_angles = waist.face_angles((drum_pos[0] - waist_pos[0])[:, :2])
+            if abs(drum_angles[snare].item() - waist_angle) > 1e-3:
+                raise ValueError(f"Reward: drum angles from the world frame ({drum_angles[snare].item():.4f} rad for the snare) "
+                                 f"do not match waist_angle {waist_angle:.4f}")
+        self.waist = waist.Waist(cfg.waist, waist_angle, drum_angles)
         self.stroke_shape = stroke_shape.StrokeShape(num_envs, device)
         self.waist_lead = waist_lead.WaistLead(num_envs, drum_pos.shape[1], device)
         self.phase = phase.Schedule(cfg.phase, cfg.min_speed, cfg.max_speed, num_envs, device)
@@ -124,7 +131,7 @@ class Reward:
                            self.drum_pos, self.drum_normal, self.drum_radius, self.physics_dt, self.policy_dt, terms, stats)
         segments = self.phase.segments
         self.waist.compute(segments["idle"], waist_joint_pos, waist_joint_vel, self.policy_dt, terms, stats, hit, score.drum_ids,
-                           aimed, self.phase.weights)
+                           aimed)
         self.background.compute(segments["idle_effective"], segments, joint_pos, actions, last_actions, work, torque_limited,
                                 self.policy_dt, terms, stats)
         contact.compute(cfg, stick_near, bad_contact, resting, self.physics_dt, terms, stats)

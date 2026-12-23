@@ -6,6 +6,13 @@ shoulders would make is left to the waist.
     e_j = how far joint j is outside its range in COMFORT_DEG [rad], 0 inside
 
 0 inside the range, never more than |weight| * dt per joint: an arm may still go anywhere it needs.
+
+shoulder_1_weight and shoulder_2_weight, when not 0, replace this for those joints by a cost that
+keeps growing, so that a far drum is reached with the waist rather than the shoulder:
+
+    weight_k * dt * sum_j (sqrt(1 + (e_j / scale)^2) - 1)
+
+About the same as the first up to e = scale, then about linear in e.
 """
 
 from __future__ import annotations
@@ -35,11 +42,14 @@ COMFORT_DEG = {
 class ArmComfortCfg:
     weight: float = -0.01
     scale: float = math.radians(15.0)  # [rad] where the cost reaches half of its most
+    shoulder_1_weight: float = 0.0  # 0: shoulder_1 as the others; else its weight, growing cost
+    shoulder_2_weight: float = 0.0  # the same for shoulder_2
 
     def __post_init__(self):
         check(self, above_zero=("scale",))
-        if self.weight > 0:
-            raise ValueError(f"ArmComfortCfg.weight = {self.weight!r}: expected a value of at most 0")
+        for name in ("weight", "shoulder_1_weight", "shoulder_2_weight"):
+            if getattr(self, name) > 0:
+                raise ValueError(f"ArmComfortCfg.{name} = {getattr(self, name)!r}: expected a value of at most 0")
 
 
 class ArmComfort:
@@ -57,6 +67,7 @@ class ArmComfort:
                 lo[i], hi[i] = (math.radians(a) for a in COMFORT_DEG[name])
         self.lo, self.hi = lo, hi
         self.listed = torch.isfinite(lo).float()
+        self.joint_of = {k: torch.tensor([n.endswith(f"shoulder_{k}") for n in joint_names], device=device) for k in (1, 2)}
         self.low, self.span = joint_limits[:, 0], joint_limits[:, 1] - joint_limits[:, 0]
 
     def compute(self, joint_pos: torch.Tensor, policy_dt: float, terms: dict, stats: dict):
@@ -68,5 +79,11 @@ class ArmComfort:
         angle = self.low + 0.5 * (joint_pos + 1.0) * self.span
         e = torch.maximum(self.lo - angle, angle - self.hi).clamp(min=0.0)  # inf bounds: 0
         q = e.square() / (self.cfg.scale ** 2 + e.square())
-        terms["arm_comfort"] = self.cfg.weight * policy_dt * q.sum(dim=1)
+        weight = torch.full_like(self.lo, self.cfg.weight)
+        for k, w in ((1, self.cfg.shoulder_1_weight), (2, self.cfg.shoulder_2_weight)):
+            if w != 0:
+                growing = torch.sqrt(1.0 + (e / self.cfg.scale).square()) - 1.0
+                q = torch.where(self.joint_of[k], growing, q)
+                weight = torch.where(self.joint_of[k], w, weight)
+        terms["arm_comfort"] = policy_dt * (q * weight).sum(dim=1)
         stats["comfort_inside"] = (e == 0).float() * self.listed

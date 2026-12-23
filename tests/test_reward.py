@@ -994,33 +994,54 @@ def test_stroke_terms_are_in_the_reward():
     assert reward.stats["stroke_hits_bin"].shape == (N, 5)
 
 
-def test_waist_face_guides_only_the_listed_hand_drums_in_approach():
+def test_waist_face_turns_the_waist_to_the_drum_of_the_next_hit():
     from types import SimpleNamespace
-    from drum_robot.rewards.waist import Waist, WaistCfg
-    names = ["snare", "ride", "crash_r"]
-    w = Waist(WaistCfg(face=-2.0), 0.33, names)
-    n = 4
-    # Left hand next on ride, at waist angles: allowed, 11 deg past, 45 deg past; and a right-hand ride.
-    aim = SimpleNamespace(drum=torch.tensor([[1, 0], [1, 0], [1, 0], [0, 1]]), has_hit=torch.ones(n, 2, dtype=torch.bool),
-                          time=torch.full((n, 2), 0.8))
-    phases = {"approach": torch.ones(n, 2), "backswing": torch.zeros(n, 2), "downstroke": torch.zeros(n, 2)}
-    angle = torch.tensor([math.radians(-30.0), math.radians(-14.0), math.radians(20.0), math.radians(20.0)])
+    from drum_robot.rewards.waist import Waist, WaistCfg, face_angles
+    # Drums straight ahead, 40 deg to the right (-) and 40 deg to the left (+).
+    xy = torch.tensor([[0.0, 1.0], [math.sin(math.radians(40.0)), math.cos(math.radians(40.0))],
+                       [-math.sin(math.radians(40.0)), math.cos(math.radians(40.0))]])
+    angles = face_angles(xy)
+    assert angles.tolist() == pytest.approx([0.0, math.radians(-40.0), math.radians(40.0)], abs=1e-6)
+    w = Waist(WaistCfg(face=-2.0), 0.0, angles)
+
+    def face(drums, times, waist_deg, has=(True, True)):
+        n = len(waist_deg)
+        aim = SimpleNamespace(drum=torch.tensor([drums] * n), has_hit=torch.tensor([has] * n), time=torch.tensor([times] * n))
+        terms, stats = {}, {"waist_rest_hist": torch.zeros(n, 51), "waist_play_hist": torch.zeros(n, 51),
+                            "hit_waist": torch.zeros(n, 6), "hit_waist_sq": torch.zeros(n, 6)}
+        w.compute(torch.zeros(n, 2), torch.tensor(waist_deg).deg2rad(), torch.zeros(n), 0.02, terms, stats, aim=aim)
+        return terms["waist_face"].tolist(), stats["waist_face_weight"].tolist()
+
+    def g(deg):  # growing cost, scale 15 deg
+        return math.sqrt(1.0 + (deg / 15.0) ** 2) - 1.0
+
+    # The right hand hits first (0.5 s, drum at -40), the left later (0.9 s, +40): target -40, 3 deg allowed.
+    cost, strength = face([2, 1], [0.9, 0.5], [-40.0, -38.0, -20.0, 0.0, 40.0])
+    assert cost[0] == 0 and cost[1] == 0 and strength[0] == pytest.approx(1.0)
+    assert cost[2] == pytest.approx(-2.0 * 0.02 * g(17.0), rel=1e-4)
+    assert cost[3] == pytest.approx(-2.0 * 0.02 * g(37.0), rel=1e-4)
+    assert cost[4] < cost[3] < cost[2]  # keeps growing
+    # The left hand first: target +40.
+    cost, _ = face([2, 1], [0.3, 0.5], [40.0, 0.0])
+    assert cost[0] == 0 and cost[1] == pytest.approx(-2.0 * 0.02 * g(37.0), rel=1e-4)
+    # A hand without a hit does not count; the hit 1.35 s ahead: not yet (window 1.3 s, blend 0.1 s); 1.25 s: half way.
+    cost, _ = face([2, 1], [0.1, 0.5], [0.0], has=(False, True))
+    assert cost[0] == pytest.approx(-2.0 * 0.02 * g(37.0), rel=1e-4)
+    cost, strength = face([0, 1], [5.0, 1.35], [0.0], has=(False, True))
+    assert cost[0] == 0 and strength[0] == 0
+    _, strength = face([0, 1], [5.0, 1.25], [0.0], has=(False, True))
+    assert strength[0] == pytest.approx(0.5, abs=1e-5)
+    # No hit at all, or no drum angles: no guide.
+    cost, _ = face([1, 2], [0.5, 0.5], [0.0], has=(False, False))
+    assert cost[0] == 0
+    n = 1
+    aim = SimpleNamespace(drum=torch.tensor([[1, 1]]), has_hit=torch.ones(1, 2, dtype=torch.bool), time=torch.full((1, 2), 0.5))
     terms, stats = {}, {"waist_rest_hist": torch.zeros(n, 51), "waist_play_hist": torch.zeros(n, 51),
                         "hit_waist": torch.zeros(n, 6), "hit_waist_sq": torch.zeros(n, 6)}
-    w.compute(torch.zeros(n, 2), angle, torch.zeros(n), 0.02, terms, stats, aim=aim, phases=phases)
-    face = terms["waist_face"]
-    assert face[0] == 0 and face[3] == 0  # within the allowed angle; the right hand is not guided
-    e = math.radians(11.0)
-    q = e * e / (math.radians(15.0) ** 2 + e * e)
-    assert face[1].item() == pytest.approx(-2.0 * 0.02 * 0.5 * q, rel=1e-4)  # p = 0.5 at tau = 0.8 s
-    assert face[1] > face[2] > -2.0 * 0.02 * 0.5  # grows with the error, below the bound
-    # The other hand striking eases it to 0.3.
-    phases["downstroke"][:, 1] = 1.0
-    w.compute(torch.zeros(n, 2), angle, torch.zeros(n), 0.02, terms, stats, aim=aim, phases=phases)
-    assert terms["waist_face"][1].item() == pytest.approx(0.3 * face[1].item(), rel=1e-4)
-    # Without drum names there is no guide.
-    Waist(WaistCfg(face=-2.0), 0.33).compute(torch.zeros(n, 2), angle, torch.zeros(n), 0.02, terms, stats, aim=aim, phases=phases)
+    Waist(WaistCfg(face=-2.0), 0.0).compute(torch.zeros(n, 2), torch.zeros(n), torch.zeros(n), 0.02, terms, stats, aim=aim)
     assert torch.all(terms["waist_face"] == 0)
+    with pytest.raises(ValueError):
+        WaistCfg(face=1.0)
 
 
 def test_arm_comfort_is_a_faint_cost_outside_the_shoulder_ranges():
@@ -1116,3 +1137,31 @@ def test_waist_lead_says_whether_the_waist_turned_before_the_tip_came_half_way()
     step(41.0, 0.2, 200, 2)
     stats = step(42.0, 0.5, 300, 2, struck=True)
     assert stats["waist_lead_hits"].sum() == 0
+
+
+def test_shoulder_weights_give_a_growing_cost_to_their_joints_only():
+    import math
+    from drum_robot.rewards.background import ArmComfortCfg, Background, BackgroundCfg
+    names = ["waist_joint", "left_shoulder_1", "left_shoulder_2", "right_shoulder_1", "right_shoulder_2"]
+    limits = torch.tensor([[-90.0, 90.0], [-180.0, -30.0], [-60.0, 90.0], [-150.0, 0.0], [-90.0, 60.0]]).deg2rad()
+    hands = torch.tensor([[False, True, True, False, False], [False, False, False, True, True]])
+
+    def cost(cfg, degrees):
+        angle = torch.tensor([degrees]).deg2rad()
+        pos = 2.0 * (angle - limits[:, 0]) / (limits[:, 1] - limits[:, 0]) - 1.0
+        terms, stats = {}, {}
+        Background(BackgroundCfg(arm_comfort=cfg), hands, names, limits).arm_comfort.compute(pos, 0.1, terms, stats)
+        return terms["arm_comfort"][0].item()
+
+    strong = ArmComfortCfg(shoulder_1_weight=-0.1)
+    growing = lambda e: math.sqrt(1.0 + (e / 15.0) ** 2) - 1.0
+    # Left shoulder_1 30 and 60 deg out (range -105 .. -50): -0.1 * 0.1 * Q(e), still growing.
+    assert cost(strong, [0.0, -20.0, 0.0, -90.0, 0.0]) == pytest.approx(-0.01 * growing(30.0), rel=1e-4)
+    assert cost(strong, [0.0, 10.0, 0.0, -90.0, 0.0]) == pytest.approx(-0.01 * growing(60.0), rel=1e-4)
+    # shoulder_2 keeps the faint saturating cost: 15 deg out, -0.01 * 0.1 * 0.5.
+    assert cost(strong, [0.0, -90.0, 65.0, -90.0, 0.0]) == pytest.approx(-0.0005, rel=1e-4)
+    # Both: shoulder_2 grows too.
+    both = ArmComfortCfg(shoulder_1_weight=-0.1, shoulder_2_weight=-0.05)
+    assert cost(both, [0.0, -90.0, 80.0, -90.0, 0.0]) == pytest.approx(-0.005 * growing(30.0), rel=1e-4)
+    with pytest.raises(ValueError):
+        ArmComfortCfg(shoulder_2_weight=0.1)
