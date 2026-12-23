@@ -23,7 +23,7 @@ from dataclasses import dataclass
 from score.base import EIGHTH, QUARTER, SIXTEENTH, Meter
 
 # Stage number -> module of this package.
-MODULES = {0: "zero", 1: "one", 2: "two", 3: "three", 4: "four", 5: "five", 6: "six", 7: "seven", 8: "eight", 9: "far"}
+MODULES = {0: "zero", 1: "one", 2: "two", 3: "three", 4: "four", 5: "five", 6: "six", 7: "seven", 8: "eight", 9: "far", 10: "groove"}
 # Stages that only weight up part of another stage (far: of stage 1); recall_hand_core leaves them out.
 EXTRA = ("far",)
 

@@ -6,8 +6,9 @@
     waist_motion  허리 속도의 제곱, 같은 가중치 w: 쉴 때만. 연주 중에는 허리에만 붙는 비용이
                   없어, 허리와 팔을 똑같이 energy와 action_rate로만 따진다
 
-    waist_face    다음에 칠 드럼을 허리가 정면으로 보라는 안내. 두 손 중 먼저 칠 음의 드럼을
-                  정면으로 보는 각도에서 face_allow보다 벗어난 만큼, 벗어날수록 계속 커진다.
+    waist_face    다음에 칠 드럼을 허리가 정면으로 보라는 안내. 한 손만 치면 그 손의 다음 드럼,
+                  두 손이 다 치고 있으면 (둘 다 face_pair 안에 칠 음이 있으면) 두 손의 다음
+                  드럼의 가운데를 보는 각도에서 face_allow보다 벗어난 만큼, 계속 커진다.
                   타격 face_window 전부터 걸어 (approach는 0.8 s 전) 허리가 팔보다 먼저 움직이게
                   한다. 임시 안내: shaping이라 --shaping_decay로 0까지 줄일 수 있다
 
@@ -46,7 +47,8 @@ class WaistCfg:
         waist_face    face * A * (sqrt(1 + (e / face_scale)^2) - 1)
             tau: 두 손의 다음 히트 중 먼저 오는 것까지 [s], 히트가 없으면 0 (A = 0)
             A = S((face_window - tau) / face_blend)
-            target: 그 히트의 드럼을 정면으로 보는 허리 각도
+            target: 그 히트의 드럼을 정면으로 보는 허리 각도. 두 손 다 face_pair 안에 히트가
+                    있으면 두 드럼의 각도의 평균
             e = max(0, |허리 각도 - target| - face_allow)
     angle_allow 안에서는 0, angle_allow + angle_scale부터는 전부. face는 --reward waist.face=로 바꾼다."""
     rest: float = -2.0
@@ -58,9 +60,10 @@ class WaistCfg:
     face_allow: float = math.radians(3.0)  # [rad] 이 안에서는 0
     face_window: float = 1.3  # [s] approach_time (0.8 s)보다 먼저
     face_blend: float = 0.1  # [s]
+    face_pair: float = 2.5  # [s] 두 손 다 이 안에 칠 음이 있으면 두 손이 다 치는 것으로 봄 (60 BPM 2, 4박 스네어도)
 
     def __post_init__(self):
-        check(self, above_zero=("angle_scale", "face_scale", "face_window", "face_blend"), at_least_zero=("angle_allow", "face_allow"))
+        check(self, above_zero=("angle_scale", "face_scale", "face_window", "face_blend", "face_pair"), at_least_zero=("angle_allow", "face_allow"))
         if self.face > 0:
             raise ValueError(f"WaistCfg.face = {self.face!r}: expected a value of at most 0")
 
@@ -111,7 +114,9 @@ class Waist:
         if self.drum_angles is not None and aim is not None and cfg.face != 0:
             time = aim.time.where(aim.has_hit, math.inf)  # (N, 2)
             tau, first = time.min(dim=1)
-            target = self.drum_angles.to(joint_pos.device)[aim.drum.gather(1, first[:, None])[:, 0]]
+            angles = self.drum_angles.to(joint_pos.device)[aim.drum.clamp(min=0)]  # (N, 2)
+            both = (time <= cfg.face_pair).all(dim=1)
+            target = torch.where(both, angles.mean(dim=1), angles.gather(1, first[:, None])[:, 0])
             strength = aim.has_hit.any(dim=1).float() * smoothstep((cfg.face_window - tau.clamp(max=1e6)) / cfg.face_blend)
             e = ((joint_pos - target).abs() - cfg.face_allow).clamp(min=0.0)
             growing = torch.sqrt(1.0 + (e / cfg.face_scale).square()) - 1.0

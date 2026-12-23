@@ -994,7 +994,7 @@ def test_stroke_terms_are_in_the_reward():
     assert reward.stats["stroke_hits_bin"].shape == (N, 5)
 
 
-def test_waist_face_turns_the_waist_to_the_drum_of_the_next_hit():
+def test_waist_face_turns_the_waist_to_the_next_drum_or_between_the_hands():
     from types import SimpleNamespace
     from drum_robot.rewards.waist import Waist, WaistCfg, face_angles
     # Drums straight ahead, 40 deg to the right (-) and 40 deg to the left (+).
@@ -1015,15 +1015,20 @@ def test_waist_face_turns_the_waist_to_the_drum_of_the_next_hit():
     def g(deg):  # growing cost, scale 15 deg
         return math.sqrt(1.0 + (deg / 15.0) ** 2) - 1.0
 
-    # The right hand hits first (0.5 s, drum at -40), the left later (0.9 s, +40): target -40, 3 deg allowed.
-    cost, strength = face([2, 1], [0.9, 0.5], [-40.0, -38.0, -20.0, 0.0, 40.0])
+    # Only the right hand plays (0.5 s, drum at -40): target -40, 3 deg allowed.
+    cost, strength = face([2, 1], [0.9, 0.5], [-40.0, -38.0, -20.0, 0.0, 40.0], has=(False, True))
     assert cost[0] == 0 and cost[1] == 0 and strength[0] == pytest.approx(1.0)
     assert cost[2] == pytest.approx(-2.0 * 0.02 * g(17.0), rel=1e-4)
     assert cost[3] == pytest.approx(-2.0 * 0.02 * g(37.0), rel=1e-4)
     assert cost[4] < cost[3] < cost[2]  # keeps growing
-    # The left hand first: target +40.
-    cost, _ = face([2, 1], [0.3, 0.5], [40.0, 0.0])
+    # The other hand's next hit beyond face_pair (2.5 s): the first hit's drum alone. The left first: +40.
+    cost, _ = face([2, 1], [0.3, 3.0], [40.0, 0.0])
     assert cost[0] == 0 and cost[1] == pytest.approx(-2.0 * 0.02 * g(37.0), rel=1e-4)
+    # Both hands play (next hits 0.3 s and 2.0 s): between their drums, (+40 - 40) / 2 = 0; (0 + 40) / 2 = +20.
+    cost, _ = face([2, 1], [0.3, 2.0], [0.0, 2.0, 30.0])
+    assert cost[0] == 0 and cost[1] == 0 and cost[2] == pytest.approx(-2.0 * 0.02 * g(27.0), rel=1e-4)
+    cost, _ = face([2, 0], [1.0, 0.25], [20.0, -10.0])
+    assert cost[0] == 0 and cost[1] == pytest.approx(-2.0 * 0.02 * g(27.0), rel=1e-4)
     # A hand without a hit does not count; the hit 1.35 s ahead: not yet (window 1.3 s, blend 0.1 s); 1.25 s: half way.
     cost, _ = face([2, 1], [0.1, 0.5], [0.0], has=(False, True))
     assert cost[0] == pytest.approx(-2.0 * 0.02 * g(37.0), rel=1e-4)

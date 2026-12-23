@@ -178,6 +178,27 @@ def test_stage_eight_fills_and_joins():
         assert {n.instrument for n in notes[k:2 * k]} == {target}
 
 
+def test_stage_groove_cuts_a_note_into_the_groove():
+    from score.base import TWO_HAND_RULE
+    module = StageCfg("groove").module
+    kinds = {}
+    for v in module.VARIATIONS:
+        kinds[v["cut"][0]] = kinds.get(v["cut"][0], 0) + 1
+    assert kinds["plain"] == 2 * 13 * 6 and kinds["toms"] == 2 * 4 * 13 * 6
+    assert kinds["accent"] == 2 * 2 * 7 * 13 * 6  # every other drum, on slot 0 or 8
+    assert 0 < kinds["fill"] <= 2 * 28 * 13 * 6
+    plain = next(v for v in module.VARIATIONS if v["cut"][0] == "plain" and v["base"] == "hihat")
+    notes = sorted(module.sheet(plain).notes(), key=lambda x: (x[0], x[2].hand))
+    assert [n.instrument for _, _, n in notes if n.hand == "R"] == ["hihat"] * 16
+    assert [n.instrument for _, _, n in notes if n.hand == "L"] == ["snare"] * 4
+    accent = next(v for v in module.VARIATIONS if v["cut"] == ("accent", (8, "crash_r")) and v["base"] == "hihat")
+    right = [n.instrument for _, _, n in sorted(module.sheet(accent).notes(), key=lambda x: x[0]) if n.hand == "R"]
+    assert right[8] == "crash_r" and right[7] == right[9] == "hihat"
+    for v in module.VARIATIONS[::97]:
+        r, l = module.hands(v["base"], v["cut"])
+        assert all((a, b) in TWO_HAND_RULE for a, b in zip(l, r) if a is not None and b is not None)
+
+
 def test_generate_draws_from_the_pools_by_weight():
     score = small((0, 1), [1, 3])
     score.generate(torch.arange(N))
@@ -218,7 +239,7 @@ def test_bad_settings_are_refused():
     with pytest.raises(ValueError):
         StageCfg("ten")
     with pytest.raises(ValueError):
-        stages.mix([10])
+        stages.mix([11])
     with pytest.raises(ValueError):  # the window is larger than the buffers
         Score(ScoreCfg(stages=stages.mix([1]), max_hits=4), N, NAMES, 8, DT, "cpu")
 
