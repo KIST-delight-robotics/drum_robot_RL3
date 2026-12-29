@@ -210,12 +210,65 @@ def test_stage_songs_cuts_the_songs_into_pieces():
     assert [(float(s), n.instrument, float(n.length)) for s, _, n in piece.notes()] == [(1.0, "ride", 3.0)]
     assert isinstance(piece.track("R").events[0], Rest) and piece.tempo == Tempo(50) and piece.tempo_changes == ((Fraction(2), Tempo(40)),)
     assert module.cut(sheet, Fraction(8), Fraction(4)) is None
+    if not module.SONGS:
+        pytest.skip("no songs in data/songs (not in git)")
     pieces = module.sheets()
     assert len(pieces) > 300 and len(module.SONGS) == 3
     for p in pieces[::7]:
         times = sorted({p.seconds_at(s) for s, _, _ in p.notes()})
         assert len(times) <= 32 and p.bars <= module.BARS
         assert all(b - a > 0.1 for a, b in zip(times, times[1:]))  # the hit matcher's windows do not overlap
+
+
+def test_tsv_reads_back_a_table_with_its_hands_changed_by_hand(tmp_path):
+    from collections import Counter
+    from fractions import Fraction
+    from score.base import Meter, Note, Rest, Sheet, Tempo, Track, TWO_HAND_RULE
+    from score.reader import read_song
+    from score.reader.__main__ import table
+    from score.reader.midi import Song
+    from score.reader.tsv import read
+    third = Fraction(1, 3)
+    left = Track("L", (Rest(Fraction(1), "L"), Note(Fraction(1), "snare", 0.7, "L"), Rest(Fraction(2), "L"),
+                       Note(third, "high", 0.6, "L"), Note(third, "high", 0.6, "L"), Note(third, "high", 0.6, "L")))
+    right = Track("R", tuple(Note(Fraction(1, 2), "ride", 0.5, "R") for _ in range(8)) + (Note(Fraction(1), "floor", 0.9, "R"),))
+    sheet = Sheet(Tempo(Fraction(60_000_000, 465116)), Meter(4, 4), (left, right), "t", ((Fraction(4), Tempo(90)),))
+    path = tmp_path / "t.tsv"
+    path.write_text(table(Song(sheet, Counter(), {}, {"notes": {}, "broken": {}})), encoding="utf-8")
+
+    song = read(str(path))
+    key = lambda sh: [(s, h, n.instrument, round(n.intensity, 2)) for s, h, n in sh.notes()]
+    assert key(song.sheet) == key(sheet)  # triplets included
+    assert song.sheet.meter == sheet.meter and song.sheet.tempo_changes[0] == (Fraction(4), Tempo(90))
+    assert abs(song.sheet.seconds_at(Fraction(6)) - sheet.seconds_at(Fraction(6))) < 1e-6
+    assert song.hands["broken"] == {} and read_song(str(path)).sheet.tracks == song.sheet.tracks
+
+    # The ride on beat 2 moved to the left hand: it leaves the right track, the rests follow.
+    lines = path.read_text(encoding="utf-8").splitlines()
+    k = next(i for i, l in enumerate(lines) if l.split("\t")[1:5] == ["1", "2", "L", "snare"])
+    lines[k] = lines[k].replace("\tL\tsnare\t", "\tR\tsnare\t")
+    j = next(i for i, l in enumerate(lines) if l.split("\t")[1:5] == ["1", "2", "R", "ride"])
+    lines[j] = lines[j].replace("\tR\tride\t", "\tL\tride\t")
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    changed = read(str(path))
+    assert [(float(s), n.instrument) for s, n in changed.sheet.track("L").notes()][:1] == [(1.0, "ride")]
+    assert (1, "R", "snare") in [(int(s), h, n.instrument) for s, h, n in changed.sheet.notes()]
+    # Left on the ride, right on the snare: the arms cross, reported with the line.
+    assert ("ride", "snare") not in TWO_HAND_RULE
+    assert changed.hands["broken"] and changed.hands["at"][0][0] == min(j, k) + 1
+
+    # Refused: one hand twice at one time; hit times 0.05 s apart.
+    twice = lines[:]
+    twice[j] = twice[j].replace("\tL\tride\t", "\tR\tride\t")
+    path.write_text("\n".join(twice) + "\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="one note per hand"):
+        read(str(path))
+    close = lines + [lines[j].replace("\t1\t2\tL\tride\t", "\t1\t2.05\tL\tride\t")]
+    path.write_text("\n".join(close) + "\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="apart"):
+        read(str(path))
+    with pytest.raises(ValueError, match="kick"):
+        read_song(str(path), kick="floor")
 
 
 def test_generate_draws_from_the_pools_by_weight():

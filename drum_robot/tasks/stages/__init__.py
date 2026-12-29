@@ -73,8 +73,8 @@ class StageCfg:
     lead_in_s: float = 2.5
     reveal_s: float = 1.0
     tail_s: float = 2.0
-    # name "song": the one sheet of this MIDI file (score/reader/midi.py), the kick on the drum
-    # `kick` or left out.
+    # name "song": the one sheet of this MIDI file (score/reader/midi.py; the kick on the drum
+    # `kick` or left out) or table (.tsv, score/reader/tsv.py).
     song: str | None = None
     kick: str | None = None
 
@@ -98,8 +98,8 @@ class StageCfg:
         """The sheets of the stage: of its module, or the song."""
         if self.song is None:
             return self.module.sheets()
-        from score.reader.midi import MidiCfg, read
-        return [read(self.song, MidiCfg(kick=self.kick)).sheet]
+        from score.reader import read_song
+        return [read_song(self.song, self.kick).sheet]
 
 
 STAGES = {number: StageCfg(name) for number, name in MODULES.items()}

@@ -164,6 +164,13 @@ def read(path: str, cfg: MidiCfg = MidiCfg(), title: str | None = None) -> Song:
     played, report = assign(groups, cfg.hands)
     dropped.update(report.pop("dropped"))
 
+    name = title if title is not None else path.rsplit("/", 1)[-1].rsplit(".", 1)[0]
+    return Song(Sheet(first, meter, tracks_of(played), name, changes), dropped, toms, report)
+
+
+def tracks_of(played) -> list[Track]:
+    """Tracks "L" and "R" of the notes [(position, hand, drum, intensity)] in time order: a note
+    lasts to the hand's next note, at most a quarter; rests fill the rest."""
     tracks = []
     for hand in ("L", "R"):
         mine = [(pos, drum, hard) for pos, h, drum, hard in played if h == hand]
@@ -176,5 +183,4 @@ def read(path: str, cfg: MidiCfg = MidiCfg(), title: str | None = None) -> Song:
             events.append(Note(length, drum, hard, hand))
             now = pos + length
         tracks.append(Track(hand, events))
-    name = title if title is not None else path.rsplit("/", 1)[-1].rsplit(".", 1)[0]
-    return Song(Sheet(first, meter, tracks, name, changes), dropped, toms, report)
+    return tracks

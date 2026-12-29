@@ -201,8 +201,28 @@ python scripts/play.py --headless --video --checkpoint logs/<run>/model_500.pt -
 ```
 
 `--video` writes `logs/<run>/videos/play/` at the real speed. A MIDI file is read by
-`score/reader/midi.py` (the kick is left out unless `--kick <drum>`); `python -m score.reader <file>.mid`
-prints the notes, rests and hands it reads.
+`score/reader/midi.py` (the kick is left out unless `--kick <drum>`), and `score/reader/hands.py`
+gives each note a hand. Songs are in `data/songs/` (not in git; see below for where to get them).
+
+#### Songs: MIDI > TSV > play
+
+The hands are chosen note by note and can be wrong (a fill all on one hand, say). Write the song
+as a table, change the `hand` column (`L`, `R`) where it should be, and play the table:
+
+```bash
+python -m score.reader data/songs/너에게난.mid --out data/songs/너에게난.tsv   # MIDI > TSV
+#   edit the hand column of data/songs/너에게난.tsv
+python -m score.reader data/songs/너에게난.tsv                                # read it back: the table again, broken hand rules on stderr
+python scripts/play.py --checkpoint <model>.pt --song data/songs/너에게난.tsv  # TSV > play
+```
+
+One line per note and per rest: seconds, bar, beat, hand, drum, intensity, length, bpm. Only bar,
+beat, hand, drum and intensity of the notes are read back (`score/reader/tsv.py`); rests and
+lengths follow from the notes of each hand, so a note moved to the other hand takes its rests
+along. A hand playing two notes at once, or two hit times closer than 0.11 s, is refused with the
+line; a broken hand rule (crossed arms, a pair the hands cannot take, a hand faster than 0.12 s)
+is printed with the line and played. Stage 11 trains on `<song>.tsv` where there is one, else on
+`<song>.mid`.
 
 #### Trained policy on another computer
 
@@ -212,13 +232,15 @@ Install the repository as above, then:
 ```bash
 curl -LsSf https://hf.co/cli/install.sh | bash -s        # the hf command, outside the venv
 hf auth login                                            # a token from huggingface.co/settings/tokens
-hf download Hanyu462/drum_robot_RL3 --local-dir models/elbow_song_P3
+hf download Hanyu462/drum_robot_RL3 --exclude "songs/*" --local-dir models/elbow_song_P3
+hf download Hanyu462/drum_robot_RL3 --include "songs/*" --local-dir data   # the songs into data/songs/
 
 source .venv/bin/activate
 export OMNI_KIT_ACCEPT_EULA=YES
 python scripts/play.py --checkpoint models/elbow_song_P3/model_16400.pt --stage 8 --num_envs 4
 python scripts/play.py --checkpoint models/elbow_song_P3/model_16400.pt --song data/songs/슈퍼스타.mid
 python scripts/play.py --headless --video --checkpoint models/elbow_song_P3/model_16400.pt --song data/songs/너에게난.mid
+python -m score.reader data/songs/너에게난.mid --out data/songs/너에게난.tsv   # then edit its hands and play the .tsv
 ```
 
 Keep `settings.json` next to the model: play reads the physics and policy rates from it (500 Hz

@@ -7,6 +7,7 @@
     python scripts/play.py --headless --video                   # a video at the real speed
     python scripts/play.py --headless --video --video_speed 2   # the same video, twice as fast
     python scripts/play.py --song data/songs/<song>.mid         # a song (score/reader/midi.py)
+    python scripts/play.py --song data/songs/<song>.tsv         # its table, hands changed by hand (score/reader/tsv.py)
     python scripts/play.py --song data/songs/<song>.mid --kick floor   # its kick on the floor tom
 
 The policy plays its mean action, without the noise of training. After every episode the
@@ -58,8 +59,8 @@ parser.add_argument("--video_speed", type=float, default=1.0, help="Playback spe
 parser.add_argument("--physics_hz", type=int, default=None, help="Physics rate; default: as the run of the checkpoint.")
 parser.add_argument("--policy_hz", type=int, default=None, help="Policy rate; default: as the run of the checkpoint.")
 parser.add_argument("--no_rests", action="store_true", help="Show the policy the notes only (models before 12-22 16:37).")
-parser.add_argument("--song", type=str, default=None, help="Play this MIDI file instead of the stages.")
-parser.add_argument("--kick", type=str, default=None, help="With --song: play its kick on this drum; default: left out.")
+parser.add_argument("--song", type=str, default=None, help="Play this MIDI file or table (.tsv) instead of the stages.")
+parser.add_argument("--kick", type=str, default=None, help="With --song of a MIDI file: play its kick on this drum; default: left out.")
 AppLauncher.add_app_launcher_args(parser)
 args = parser.parse_args()
 if args.song is not None and args.stage is not None:
@@ -112,11 +113,16 @@ env_cfg.render_every = max(1, round(VIDEO_FRAME_S / (env_cfg.sim.dt * env_cfg.de
 env_cfg.score = dataclasses.replace(env_cfg.score, seed=args.seed, show_rests=not args.no_rests,
                                     stages=stages.mix(args.stage, args.stage_weights) if args.stage else env_cfg.score.stages)
 if args.song is not None:
-    from score.reader.midi import MidiCfg, read
-    song = read(args.song, MidiCfg(kick=args.kick))
+    from score.reader import read_song
+    try:
+        song = read_song(args.song, args.kick)
+    except ValueError as error:
+        parser.error(str(error))
     hit_times = len({start for start, _, _ in song.sheet.notes()})
     print(f"song: {song.sheet.title}, {song.sheet.seconds:.1f} s, {hit_times} hit times, toms {song.toms}, "
-          f"left out {dict(song.dropped)}, hands {song.hands}", flush=True)
+          f"left out {dict(song.dropped)}, hands {song.hands['notes']}, broken hand rules {song.hands['broken']}", flush=True)
+    for line, seconds, why in song.hands.get("at", [])[:10]:
+        print(f"  line {line} ({seconds} s): {', '.join(why)}", flush=True)
     env_cfg.score = dataclasses.replace(env_cfg.score, max_hits=max(env_cfg.score.max_hits, hit_times),
                                         stages=((1.0, stages.StageCfg("song", song=args.song, kick=args.kick)),))
 

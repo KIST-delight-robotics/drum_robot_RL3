@@ -12,6 +12,9 @@ two: either way round). Both hands start over the snare, and a hand that has not
         `right_drums` played by the left: `left_cost`
         one drum: the hand that played last, `again`
 More than two drums at one time: those of `keep` first, the rest left out.
+
+`check` replays hands given by hand (score/reader/tsv.py) and reports where they break the hard
+rules.
 """
 from collections import Counter
 from dataclasses import dataclass
@@ -34,6 +37,44 @@ class HandsCfg:
     keep: tuple[str, ...] = ("crash_r", "crash_l", "snare", "ride", "hihat", "high", "mid", "floor")
 
 
+def broken_rules(drum: dict, last: dict, seconds: float, option: dict, cfg: HandsCfg) -> list[str]:
+    """The hard rules `option` ({hand: drum} at `seconds`) breaks, from the hands at `drum` that last
+    played at `last` [s]."""
+    why = []
+    new = {**drum, **option}
+    if (new["L"], new["R"]) not in PAIRS:
+        why.append("pair")
+    if ((drum["L"], drum["R"]) in CROSS or (new["L"], new["R"]) in CROSS) and new["L"] != drum["L"]:
+        why.append("crossed")
+    for hand in option:
+        if last[hand] is not None and seconds - last[hand] < cfg.min_gap_s:
+            why.append("gap")
+    return why
+
+
+def _back_to_snare(drum: dict, last: dict, seconds: float, cfg: HandsCfg):
+    for hand in drum:
+        if last[hand] is None or seconds - last[hand] >= cfg.free_after_s:
+            drum[hand] = "snare"
+
+
+def check(groups, cfg: HandsCfg = HandsCfg()):
+    """groups: (seconds, {hand: drum}) in time order, the hands given. Returns [(index of the
+    group, broken rules)] for the groups that break one, and their count by kind."""
+    drum = {"L": "snare", "R": "snare"}
+    last = {"L": None, "R": None}
+    found, broken = [], Counter()
+    for k, (seconds, option) in enumerate(groups):
+        _back_to_snare(drum, last, seconds, cfg)
+        why = broken_rules(drum, last, seconds, option, cfg)
+        if why:
+            found.append((k, why))
+            broken.update(why)
+        for hand, target in option.items():
+            drum[hand], last[hand] = target, seconds
+    return found, dict(broken)
+
+
 def assign(groups, cfg: HandsCfg = HandsCfg()):
     """groups: (position, seconds, {drum: intensity}) in time order. Returns the notes
     [(position, hand, drum, intensity)] and a report: notes per hand, broken rules by kind,
@@ -42,9 +83,7 @@ def assign(groups, cfg: HandsCfg = HandsCfg()):
     last = {"L": None, "R": None}  # seconds of the hand's last note
     played, broken, dropped, per_hand = [], Counter(), Counter(), Counter()
     for position, seconds, drums in groups:
-        for hand in drum:
-            if last[hand] is None or seconds - last[hand] >= cfg.free_after_s:
-                drum[hand] = "snare"
+        _back_to_snare(drum, last, seconds, cfg)
         names = sorted(drums, key=cfg.keep.index)
         for extra in names[2:]:
             dropped[extra] += 1
@@ -55,15 +94,8 @@ def assign(groups, cfg: HandsCfg = HandsCfg()):
             options = [{"L": names[0], "R": names[1]}, {"L": names[1], "R": names[0]}]
 
         def cost(option):
-            total, why = 0.0, []
-            new = {**drum, **option}
-            if (new["L"], new["R"]) not in PAIRS:
-                why.append("pair")
-            if ((drum["L"], drum["R"]) in CROSS or (new["L"], new["R"]) in CROSS) and new["L"] != drum["L"]:
-                why.append("crossed")
+            total, why = 0.0, broken_rules(drum, last, seconds, option, cfg)
             for hand, target in option.items():
-                if last[hand] is not None and seconds - last[hand] < cfg.min_gap_s:
-                    why.append("gap")
                 total += cfg.move * abs(ORDER[target] - ORDER[drum[hand]])
                 if hand == "L" and target in cfg.right_drums:
                     total += cfg.left_cost

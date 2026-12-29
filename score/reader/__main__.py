@@ -1,8 +1,12 @@
 """Convert a MIDI drum part as play.py --song reads it, and write the result as a table.
 
     python -m score.reader data/songs/<song>.mid                     # to the screen
-    python -m score.reader data/songs/<song>.mid --out <file>.tsv    # to a file
+    python -m score.reader data/songs/<song>.mid --out data/songs/<song>.tsv
     python -m score.reader data/songs/<song>.mid --kick floor --no_trim
+    python -m score.reader data/songs/<song>.tsv                     # a table changed by hand, read back
+
+Change the hand column (L, R) of a table, then play it: play.py --song data/songs/<song>.tsv; a
+table next to a MIDI file of the same name is what stage 11 (songs) trains on (score/reader/tsv.py).
 
 One line per note and per rest, in time order, tab-separated: seconds, bar and beat (from 1),
 hand, drum ("rest" for a rest), intensity (0 for a rest), length in quarter notes, BPM. Rests
@@ -15,15 +19,17 @@ import sys
 from score.base import Note, Rest
 
 from score.reader.midi import MidiCfg, read
+from score.reader.tsv import read as read_tsv
 
 
 def table(song) -> str:
     sheet = song.sheet
-    lines = [f"# {sheet.title}: {sheet.seconds:.2f} s, meter {sheet.meter}, tempo {float(sheet.tempo.bpm):g}"
-             + "".join(f", from quarter {float(at):g}: {float(t.bpm):g}" for at, t in sheet.tempo_changes),
+    # Tempi with 12 digits: a table read back (tsv.py) keeps the times of the MIDI file.
+    lines = [f"# {sheet.title}: {sheet.seconds:.2f} s, meter {sheet.meter}, tempo {float(sheet.tempo.bpm):.12g}"
+             + "".join(f", from quarter {float(at):.12g}: {float(t.bpm):.12g}" for at, t in sheet.tempo_changes),
              f"# toms {song.toms}",
              f"# left out {dict(song.dropped)}",
-             f"# hands {song.hands}",
+             f"# hands {({k: v for k, v in song.hands.items() if k != 'at'})}",
              "seconds\tbar\tbeat\thand\tdrum\tintensity\tlength\tbpm"]
     rows = []  # (start, hand, drum, intensity, length)
     for track in sheet.tracks:
@@ -57,12 +63,18 @@ def table(song) -> str:
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("midi")
+    parser.add_argument("midi", help="A .mid file, or a .tsv table to read back.")
     parser.add_argument("--out", default=None, help="Write the table here; default: the screen.")
     parser.add_argument("--kick", default=None, help="Play the kick on this drum; default: left out.")
     parser.add_argument("--no_trim", action="store_true", help="Keep the empty bars before the first note.")
     args = parser.parse_args(argv)
-    text = table(read(args.midi, MidiCfg(kick=args.kick, trim=not args.no_trim)))
+    if args.midi.lower().endswith(".tsv"):
+        song = read_tsv(args.midi)
+        for line, seconds, why in song.hands["at"]:
+            print(f"line {line} ({seconds} s): {', '.join(why)}", file=sys.stderr)
+    else:
+        song = read(args.midi, MidiCfg(kick=args.kick, trim=not args.no_trim))
+    text = table(song)
     if args.out is None:
         sys.stdout.write(text)
     else:
