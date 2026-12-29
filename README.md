@@ -174,6 +174,9 @@ of 5 (13), quarters, eighths or sixteenths, and one intensity of 0.5 to 1.0 in s
 | 6 | Both hands at once, each on its own drum; the two-hand rule but the same drum and the three widest pairs (29) x 13 x 3 x 6 | 6,786 |
 | 7 | The hands taking turns, the right first, each on its own drum; the two-hand rule but the same drum (32) x 13 x 3 x 6 | 7,488 |
 | 8 | fill: 4 drums from left to right, 4 or 2 notes on each, the right hand first on each new drum (32,760); join: the hands on their own drums, then one comes over to the other's drum, and back (29,016) | 61,776 |
+| 9 | far: stage 1 for the left hand on the ride and the right crash, the far side of the kit for that hand | 468 |
+| 10 | groove: 2 bars, the right hand on the hi-hat or ride in eighths, the left on the snare on 2 and 4, with one cut in: an accent, two toms, or a left-to-right fill | 5,304 |
+| 11 | songs: the songs of `data/songs` in pieces of 2 bars, a new piece every bar, at 0.85 and 1.0 times their tempo | 618 |
 
 Rules of playing, as tables in `score/base/rule/`:
 - `one_hand.py`: which drum one hand may play right after another (every pair for now).
@@ -193,4 +196,34 @@ next hit, whatever the tempo; shorter rests it waits at the drum.
 ```bash
 python scripts/play.py                                       # the newest policy under logs/, one robot
 python scripts/play.py --checkpoint logs/<run>/model_500.pt --stage 8
+python scripts/play.py --checkpoint logs/<run>/model_500.pt --song data/songs/슈퍼스타.mid   # a MIDI file
+python scripts/play.py --headless --video --checkpoint logs/<run>/model_500.pt --song data/songs/슈퍼스타.mid
 ```
+
+`--video` writes `logs/<run>/videos/play/` at the real speed. A MIDI file is read by
+`score/reader/midi.py` (the kick is left out unless `--kick <drum>`); `python -m score.reader <file>.mid`
+prints the notes, rests and hands it reads.
+
+#### Trained policy on another computer
+
+The latest policy is on Hugging Face (private: log in with an account that has access).
+Install the repository as above, then:
+
+```bash
+curl -LsSf https://hf.co/cli/install.sh | bash -s        # the hf command, outside the venv
+hf auth login                                            # a token from huggingface.co/settings/tokens
+hf download Hanyu462/drum_robot_RL3 --local-dir models/elbow_song_P3
+
+source .venv/bin/activate
+export OMNI_KIT_ACCEPT_EULA=YES
+python scripts/play.py --checkpoint models/elbow_song_P3/model_16400.pt --stage 8 --num_envs 4
+python scripts/play.py --checkpoint models/elbow_song_P3/model_16400.pt --song data/songs/슈퍼스타.mid
+python scripts/play.py --headless --video --checkpoint models/elbow_song_P3/model_16400.pt --song data/songs/너에게난.mid
+```
+
+Keep `settings.json` next to the model: play reads the physics and policy rates from it (500 Hz
+and 50 Hz for this policy; without it, 1000 Hz and 100 Hz). `models/` is not tracked by git.
+
+| Policy | Trained on | Recall without noise |
+|---|---|---|
+| `elbow_song_P3/model_16400.pt` | stages 0-8, 10, 11 | stages 1-8 0.989, 슈퍼스타 0.997, 너에게난 0.929 |

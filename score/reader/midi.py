@@ -36,6 +36,9 @@ class MidiCfg:
     kick: str | None = None  # drum the kick is played on; None: left out
     intensity: tuple[float, float] = (0.5, 1.0)  # velocity / 127 cut to this range
     trim: bool = True  # start at the bar of the first note
+    # A hit time closer than this to the last one kept is left out ("close" in dropped): the
+    # hit matcher needs more than twice its timing tolerance (0.05 s) between two hit times.
+    min_gap_s: float = 0.11
     hands: HandsCfg = field(default_factory=HandsCfg)
 
 
@@ -150,7 +153,14 @@ def read(path: str, cfg: MidiCfg = MidiCfg(), title: str | None = None) -> Song:
     first = tempo_at(shift)
     probe = Sheet(first, meter, (), "", changes)
 
-    groups = [(Fraction(t - shift, ppq), probe.seconds_at(Fraction(t - shift, ppq)), at[t]) for t in sorted(at)]
+    groups, last = [], None
+    for t in sorted(at):
+        seconds = probe.seconds_at(Fraction(t - shift, ppq))
+        if last is not None and seconds - last < cfg.min_gap_s:
+            dropped["close"] += len(at[t])
+            continue
+        groups.append((Fraction(t - shift, ppq), seconds, at[t]))
+        last = seconds
     played, report = assign(groups, cfg.hands)
     dropped.update(report.pop("dropped"))
 

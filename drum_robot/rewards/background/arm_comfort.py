@@ -1,4 +1,4 @@
-"""arm_comfort: shoulder joints outside a comfortable range, per second and joint. A faint
+"""arm_comfort: shoulder and elbow joints outside a comfortable range, per second and joint. A faint
 background cost: it picks the comfortable way among ways that play equally well, so that a turn the
 shoulders would make is left to the waist.
 
@@ -7,8 +7,9 @@ shoulders would make is left to the waist.
 
 0 inside the range, never more than |weight| * dt per joint: an arm may still go anywhere it needs.
 
-shoulder_1_weight and shoulder_2_weight, when not 0, replace this for those joints by a cost that
-keeps growing, so that a far drum is reached with the waist rather than the shoulder:
+shoulder_1_weight, shoulder_2_weight and elbow_weight, when not 0, replace this for those joints by
+a cost that keeps growing, so that a far drum is reached with the waist rather than the shoulder,
+and not by straightening the elbow:
 
     weight_k * dt * sum_j (sqrt(1 + (e_j / scale)^2) - 1)
 
@@ -30,11 +31,14 @@ STATS = {"comfort_inside": "joint"}
 
 # Simulator angles [deg] (robot_cfg.py has the directions). From the start pose (shoulder_1 -90,
 # shoulder_2 0): shoulder_1 40 inward, 15 outward; shoulder_2 50 forward, 15 backward (user, 12-22).
+# Elbows: 0 straight, bent + for the left and - for the right; 60 to 110 deg bent (user, 12-29).
 COMFORT_DEG = {
     "left_shoulder_1": (-105.0, -50.0),
     "right_shoulder_1": (-130.0, -75.0),
     "left_shoulder_2": (-15.0, 50.0),
     "right_shoulder_2": (-50.0, 15.0),
+    "left_elbow": (60.0, 110.0),
+    "right_elbow": (-110.0, -60.0),
 }
 
 
@@ -44,10 +48,11 @@ class ArmComfortCfg:
     scale: float = math.radians(15.0)  # [rad] where the cost reaches half of its most
     shoulder_1_weight: float = 0.0  # 0: shoulder_1 as the others; else its weight, growing cost
     shoulder_2_weight: float = 0.0  # the same for shoulder_2
+    elbow_weight: float = 0.0  # the same for the elbows
 
     def __post_init__(self):
         check(self, above_zero=("scale",))
-        for name in ("weight", "shoulder_1_weight", "shoulder_2_weight"):
+        for name in ("weight", "shoulder_1_weight", "shoulder_2_weight", "elbow_weight"):
             if getattr(self, name) > 0:
                 raise ValueError(f"ArmComfortCfg.{name} = {getattr(self, name)!r}: expected a value of at most 0")
 
@@ -68,6 +73,7 @@ class ArmComfort:
         self.lo, self.hi = lo, hi
         self.listed = torch.isfinite(lo).float()
         self.joint_of = {k: torch.tensor([n.endswith(f"shoulder_{k}") for n in joint_names], device=device) for k in (1, 2)}
+        self.joint_of["elbow"] = torch.tensor([n.endswith("elbow") for n in joint_names], device=device)
         self.low, self.span = joint_limits[:, 0], joint_limits[:, 1] - joint_limits[:, 0]
 
     def compute(self, joint_pos: torch.Tensor, policy_dt: float, terms: dict, stats: dict):
@@ -80,7 +86,7 @@ class ArmComfort:
         e = torch.maximum(self.lo - angle, angle - self.hi).clamp(min=0.0)  # inf bounds: 0
         q = e.square() / (self.cfg.scale ** 2 + e.square())
         weight = torch.full_like(self.lo, self.cfg.weight)
-        for k, w in ((1, self.cfg.shoulder_1_weight), (2, self.cfg.shoulder_2_weight)):
+        for k, w in ((1, self.cfg.shoulder_1_weight), (2, self.cfg.shoulder_2_weight), ("elbow", self.cfg.elbow_weight)):
             if w != 0:
                 growing = torch.sqrt(1.0 + (e / self.cfg.scale).square()) - 1.0
                 q = torch.where(self.joint_of[k], growing, q)

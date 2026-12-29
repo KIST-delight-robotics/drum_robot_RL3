@@ -199,6 +199,25 @@ def test_stage_groove_cuts_a_note_into_the_groove():
         assert all((a, b) in TWO_HAND_RULE for a, b in zip(l, r) if a is not None and b is not None)
 
 
+def test_stage_songs_cuts_the_songs_into_pieces():
+    from fractions import Fraction
+    from score.base import Meter, Note, Rest, Sheet, Tempo, Track
+    module = StageCfg("songs").module
+    # cut: a bar from position 4 of a two-bar track, the note across the end shortened.
+    track = Track("R", (Note(Fraction(3), "snare", 0.5, "R"), Note(Fraction(2), "floor", 0.5, "R"), Note(Fraction(3), "ride", 0.5, "R")))
+    sheet = Sheet(Tempo(100), Meter(), (track,), "t", ((Fraction(6), Tempo(80)),))
+    piece = module.cut(sheet, Fraction(4), Fraction(4), 0.5)
+    assert [(float(s), n.instrument, float(n.length)) for s, _, n in piece.notes()] == [(1.0, "ride", 3.0)]
+    assert isinstance(piece.track("R").events[0], Rest) and piece.tempo == Tempo(50) and piece.tempo_changes == ((Fraction(2), Tempo(40)),)
+    assert module.cut(sheet, Fraction(8), Fraction(4)) is None
+    pieces = module.sheets()
+    assert len(pieces) > 300 and len(module.SONGS) == 3
+    for p in pieces[::7]:
+        times = sorted({p.seconds_at(s) for s, _, _ in p.notes()})
+        assert len(times) <= 32 and p.bars <= module.BARS
+        assert all(b - a > 0.1 for a, b in zip(times, times[1:]))  # the hit matcher's windows do not overlap
+
+
 def test_generate_draws_from_the_pools_by_weight():
     score = small((0, 1), [1, 3])
     score.generate(torch.arange(N))
@@ -239,7 +258,7 @@ def test_bad_settings_are_refused():
     with pytest.raises(ValueError):
         StageCfg("ten")
     with pytest.raises(ValueError):
-        stages.mix([11])
+        stages.mix([12])
     with pytest.raises(ValueError):  # the window is larger than the buffers
         Score(ScoreCfg(stages=stages.mix([1]), max_hits=4), N, NAMES, 8, DT, "cpu")
 

@@ -1170,3 +1170,28 @@ def test_shoulder_weights_give_a_growing_cost_to_their_joints_only():
     assert cost(both, [0.0, -90.0, 80.0, -90.0, 0.0]) == pytest.approx(-0.005 * growing(30.0), rel=1e-4)
     with pytest.raises(ValueError):
         ArmComfortCfg(shoulder_2_weight=0.1)
+
+
+def test_elbow_weight_gives_a_growing_cost_outside_60_to_110_deg():
+    import math
+    from drum_robot.rewards.background import ArmComfortCfg, Background, BackgroundCfg
+    names = ["waist_joint", "left_elbow", "right_elbow"]
+    limits = torch.tensor([[-90.0, 90.0], [10.0, 140.0], [-140.0, -10.0]]).deg2rad()
+    hands = torch.tensor([[False, True, False], [False, False, True]])
+
+    def cost(cfg, degrees):
+        angle = torch.tensor([degrees]).deg2rad()
+        pos = 2.0 * (angle - limits[:, 0]) / (limits[:, 1] - limits[:, 0]) - 1.0
+        terms, stats = {}, {}
+        Background(BackgroundCfg(arm_comfort=cfg), hands, names, limits).arm_comfort.compute(pos, 0.1, terms, stats)
+        return terms["arm_comfort"][0].item(), stats["comfort_inside"][0].tolist()
+
+    growing = lambda e: math.sqrt(1.0 + (e / 15.0) ** 2) - 1.0
+    elbows = ArmComfortCfg(elbow_weight=-0.5)
+    c, inside = cost(elbows, [0.0, 90.0, -90.0])
+    assert c == 0 and inside == [0.0, 1.0, 1.0]
+    # Left 20 deg (40 deg too straight), right -125 (15 deg too bent).
+    c, inside = cost(elbows, [0.0, 20.0, -125.0])
+    assert c == pytest.approx(-0.05 * (growing(40.0) + growing(15.0)), rel=1e-4) and inside == [0.0, 0.0, 0.0]
+    with pytest.raises(ValueError):
+        ArmComfortCfg(elbow_weight=0.5)

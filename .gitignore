@@ -227,6 +227,7 @@ thirdparty/
 
 # Training outputs
 logs/
+models/
 outputs/
 
 # Songs read for training and tests (drum_robot/tasks/score/score_file.py)
