@@ -232,3 +232,14 @@ outputs/
 
 # Songs read for training and tests (drum_robot/tasks/score/score_file.py)
 data/songs/
+/deploy/
+
+# Song audio of the robot server (server/): not in git, as data/songs. Copy it from
+# KIST-delight-robotics/phill_drum_RL if a song needs it.
+server/drumrobot_server/data/audio/*.wav
+# The robot server keeps its own server/.gitignore; these folders hold its sources, which the
+# Python rules above (lib/, build/, logs/) and docs/ in .git/info/exclude would drop.
+!server/drumrobot_server/lib/
+!server/drumrobot_server/lib/dynamixel_sdk/build/
+!server/Phil_Live_plotter/logs/
+!server/Phil_Live_plotter/docs/
