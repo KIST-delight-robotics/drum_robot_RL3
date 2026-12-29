@@ -46,6 +46,10 @@ class ScoreCfg:
     # Show the rests to the policy among the notes; False: notes only, as the models trained
     # before rests were shown (before 12-22 16:37).
     show_rests: bool = True
+    # None: a note leaves the policy's window when it is answered or missed (training). A number:
+    # it leaves this many seconds after its time, hit or not, as on a robot without hit sensing
+    # (0 = at its time). The hits, the matcher and the reward do not change.
+    window_by_time_s: float | None = None
 
     def __post_init__(self):
         self.stages = tuple((float(w), cfg) for w, cfg in self.stages)
@@ -57,6 +61,9 @@ class ScoreCfg:
             raise ValueError(f"ScoreCfg.seed = {self.seed!r}: expected a whole number")
         if not isinstance(self.show_rests, bool):
             raise ValueError(f"ScoreCfg.show_rests = {self.show_rests!r}: expected True or False")
+        if self.window_by_time_s is not None and (isinstance(self.window_by_time_s, bool) or not isinstance(self.window_by_time_s, (int, float))
+                                                  or not math.isfinite(self.window_by_time_s) or self.window_by_time_s < 0):
+            raise ValueError(f"ScoreCfg.window_by_time_s = {self.window_by_time_s!r}: expected None or seconds of at least 0")
 
 
 def sheet2tensor(sheets: list[Sheet], drum_names: list[str], physics_dt: float, lead_ticks: int = 0,
@@ -165,6 +172,7 @@ class Score:
         self.part = torch.zeros(num_envs, dtype=torch.int64, device=device)  # (N,) the stage of the mix, -1 = given
         # The windows show the hits from this many ticks before the first one (StageCfg.reveal_s).
         self.reveal_ticks = torch.zeros(num_envs, dtype=torch.int64, device=device)  # (N,)
+        self.window_ticks = None if cfg.window_by_time_s is None else round(cfg.window_by_time_s / physics_dt)
 
         # Per stage of the mix: its pool and its times in ticks.
         self.stage_names = [stage.name for _, stage in cfg.stages]
@@ -318,7 +326,8 @@ class Score:
 
         The observation reads event_drum, time_to_event and event_intensity: the same, with the
         hand's rests that have not started yet among the hits, each as an entry without a drum
-        and with intensity 0. The reward does not see the rests.
+        and with intensity 0. The reward does not see the rests. With ScoreCfg.window_by_time_s its
+        notes are those whose time plus that is still ahead, hit or not.
         """
         open_hits = (self.drum_ids >= 0) & ~resolved  # (N, S, 2)
         # Nothing shown until reveal_s before the first hit.
@@ -343,6 +352,8 @@ class Score:
         # The events shown: the open hits and the rests not started yet, the earliest W.
         shown = (self.hit_ticks[:, :1, None] - tick[:, None, None]) <= self.reveal_ticks[:, None, None]  # (N, 1, 1)
         rest_open = (self.rest_ticks != NO_TICK) & (self.rest_ticks > tick[:, None, None]) & shown & self.cfg.show_rests
+        if self.window_ticks is not None:  # by time only (ScoreCfg.window_by_time_s)
+            open_hits = (self.drum_ids >= 0) & (self.hit_ticks[:, :, None] + self.window_ticks > tick[:, None, None]) & shown
         both = torch.cat([torch.where(open_hits, self.hit_ticks[:, :, None], NO_TICK),
                           torch.where(rest_open, self.rest_ticks, NO_TICK)], dim=1)  # (N, S + R, 2)
         when, index = both.topk(self.event_drum.shape[1], dim=1, largest=False)

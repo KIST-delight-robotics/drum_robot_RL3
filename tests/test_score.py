@@ -351,3 +351,22 @@ def test_rests_can_be_left_out_of_the_window():
     score.future(torch.full((N,), 500), torch.zeros(N, 16, 2, dtype=torch.bool))
     floor = NAMES.index("floor")
     assert score.time_to_event[0, :2, 1].tolist() == pytest.approx([-0.5, 1.5]) and score.event_drum[0, 1, 1, floor] == 1
+
+
+def test_window_by_time_takes_notes_out_by_their_time_not_by_the_hits():
+    right = Track("r", (Note(QUARTER, "snare", 0.8, "R"), Rest(QUARTER), Note(QUARTER, "floor", 0.6, "R")))
+    ticks, drum, intensity, lengths, rest, rests = sheet2tensor([Sheet(Tempo(60), Meter(), (right,))], NAMES, DT)
+    score = Score(ScoreCfg(stages=stages.replace_all(stages.mix([1]), reveal_s=math.inf), max_hits=16, show_rests=False,
+                           window_by_time_s=0.05), N, NAMES, 8, DT, "cpu")
+    score._store(torch.arange(N), ticks.expand(N, -1), drum.expand(N, -1, -1), intensity.expand(N, -1, -1),
+                 rest.expand(N, -1, -1), rest_ticks=rests.expand(N, -1, -1))
+    snare, floor = NAMES.index("snare"), NAMES.index("floor")
+    answered = torch.zeros(N, 16, 2, dtype=torch.bool)
+    answered[:, 0, 1] = True
+    score.future(torch.full((N,), 30), answered)  # answered, but its time + 0.05 s is still ahead
+    assert score.time_to_event[0, 0, 1].item() == pytest.approx(-0.03) and score.event_drum[0, 0, 1, snare] == 1
+    score.future(torch.full((N,), 50), torch.zeros(N, 16, 2, dtype=torch.bool))  # open, but out by time
+    assert score.event_drum[0, 0, 1, floor] == 1 and score.time_to_event[0, 0, 1].item() == pytest.approx(1.95)
+    assert score.next_drum[0, 0, 1].item() == snare  # the reward still sees the open note
+    with pytest.raises(ValueError):
+        ScoreCfg(window_by_time_s=-0.01)

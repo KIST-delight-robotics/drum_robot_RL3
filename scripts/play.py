@@ -59,6 +59,9 @@ parser.add_argument("--video_speed", type=float, default=1.0, help="Playback spe
 parser.add_argument("--physics_hz", type=int, default=None, help="Physics rate; default: as the run of the checkpoint.")
 parser.add_argument("--policy_hz", type=int, default=None, help="Policy rate; default: as the run of the checkpoint.")
 parser.add_argument("--no_rests", action="store_true", help="Show the policy the notes only (models before 12-22 16:37).")
+parser.add_argument("--window_by_time", type=float, default=None, metavar="S",
+                    help="A note leaves the policy's window S seconds after its time, hit or not: a robot without hit "
+                         "sensing (0 = at its time). Default: when answered or missed, as trained.")
 parser.add_argument("--song", type=str, default=None, help="Play this MIDI file or table (.tsv) instead of the stages.")
 parser.add_argument("--kick", type=str, default=None, help="With --song of a MIDI file: play its kick on this drum; default: left out.")
 AppLauncher.add_app_launcher_args(parser)
@@ -110,7 +113,7 @@ physics_hz, policy_hz = rates_of_run(args.checkpoint)
 set_rates(env_cfg, args.physics_hz or physics_hz, args.policy_hz or policy_hz)
 env_cfg.reward = dataclasses.replace(env_cfg.reward, hits_only=True)  # the policy does not see the reward
 env_cfg.render_every = max(1, round(VIDEO_FRAME_S / (env_cfg.sim.dt * env_cfg.decimation)))
-env_cfg.score = dataclasses.replace(env_cfg.score, seed=args.seed, show_rests=not args.no_rests,
+env_cfg.score = dataclasses.replace(env_cfg.score, seed=args.seed, show_rests=not args.no_rests, window_by_time_s=args.window_by_time,
                                     stages=stages.mix(args.stage, args.stage_weights) if args.stage else env_cfg.score.stages)
 if args.song is not None:
     from score.reader import read_song

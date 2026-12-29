@@ -249,3 +249,225 @@ and 50 Hz for this policy; without it, 1000 Hz and 100 Hz). `models/` is not tra
 | Policy | Trained on | Recall without noise |
 |---|---|---|
 | `elbow_song_P3/model_16400.pt` | stages 0-8, 10, 11 | stages 1-8 0.989, 슈퍼스타 0.997, 너에게난 0.929 |
+
+#### Deploy: export for the real robot
+
+The export follows drum_robot_RL2's, which the robot server consumes: the same files, key names,
+joint order, motor ids and joint angles (RL2 robot angles). The server is in `server/`
+(`server/drumrobot_server`, C++; its own README is `server/README.md`). It was copied from
+`KIST-delight-robotics/phill_drum_RL` at `58bdb93` (2026-12-17); its history stays there. The
+song audio of the server (`server/drumrobot_server/data/audio/*.wav`) is not in git; copy it from
+there if a song needs it (without it the song plays without music).
+
+##### Step by step
+
+**0. The server first.** Today's server runs RL2 policies only. Given RL3's files it does not
+start the policy (six graph inputs instead of nine, stride 4 instead of 3) and plays the song
+open loop. Make the changes of *What the robot server has to change* (below) before step 4.
+
+**1. Export and check**, on a computer with this repository and Isaac Sim. Each script ends with
+exit 0; stop at the first one that fails.
+
+```bash
+cd ~/drum_robot_RL3
+source .venv/bin/activate
+uv pip install onnxruntime                                    # once
+export OMNI_KIT_ACCEPT_EULA=YES
+M=models/elbow_song_P3/model_16400.pt                         # or logs/<run>/model_<it>.pt; settings.json next to it
+D=$(dirname $M)/deploy
+python scripts/deploy/export_policy.py --checkpoint $M --out $D                    # policy.onnx, obs_constants.json
+python scripts/deploy/dump_golden.py --onnx $D/policy.onnx --stage 10              # golden.json (stage 10 has rests)
+python scripts/deploy/verify_export.py --checkpoint $M --onnx $D/policy.onnx --golden $D/golden.json   # no Isaac Sim
+```
+
+Other golden scores: `--stage 8 --seed 5`, or `--song data/songs/<song>.tsv --max_steps 3000`.
+
+**2. The song and its hands.** The policy plays the hands of RL3's score reader; write the song
+as a table, fix the `hand` column, and watch it in the simulation before the robot plays it.
+
+```bash
+python -m score.reader data/songs/<song>.mid --out data/songs/<song>.tsv
+python scripts/play.py --checkpoint $M --song data/songs/<song>.tsv
+```
+
+**3. Copy to the robot computer.** The robot computer has this repository as well (no Isaac
+Sim needed there: only `server/` is used). Keep RL2's files (`<robot>`: the ssh host of the
+robot computer):
+
+```bash
+ssh <robot> 'git clone https://github.com/KIST-delight-robotics/drum_robot_RL3.git'   # once
+ssh <robot> 'cd ~/drum_robot_RL3/server/drumrobot_server/data && cp -r policy policy_rl2'
+scp $D/policy.onnx $D/obs_constants.json $D/golden.json <robot>:~/drum_robot_RL3/server/drumrobot_server/data/policy/
+scp data/songs/<song>.tsv <robot>:~/drum_robot_RL3/server/drumrobot_server/data/scores/
+```
+
+**4. On the robot computer, without motors.** Run from `server/`: the server reads its settings
+by relative paths.
+
+```bash
+cd ~/drum_robot_RL3/server
+bash drumrobot_server/lib/onnxruntime/fetch.sh                # once
+make -C drumrobot_server
+make -C drumrobot_server ort-check                            # loads policy.onnx, inference time
+make -C drumrobot_server golden-check                         # the server's observation against golden.json
+```
+
+**5. Run**, the locking pins in, power on (the server's README has the full procedure):
+
+```bash
+make run                                                      # the start-up log must show stride 4 for the policy
+python3 drumrobot_client/main.py                              # in a second terminal
+```
+
+```
+START               torque on, home pose; then pull the locking pins
+READY
+POSE|ready
+PLAY|<id>           a song of config/play_list.json
+PLAY_CTRL|stop      first runs: stop after about 15 s (the policy takes the arms and gives them back)
+QUIT
+```
+
+Rename `data/policy/policy.onnx` to `policy.onnx.off` to play without the policy.
+`PLAY_CTRL|speed|<scale>` also slows the score the policy sees; RL3 trained the songs at 0.85
+and 1.0 of their tempo, and has not been tried at other speeds.
+
+##### Test procedure for the first runs
+
+One stage at a time; go on only when a stage has passed. Three places to type in: a terminal
+on the training computer (this repository), a terminal on the robot computer (`make run`, the
+server's log) and the server's client (`python3 drumrobot_client/main.py`, commands such as
+`PLAY|<id>`).
+
+**Stop at once** (`PLAY_CTRL|stop`, then `QUIT`; if that does not answer, cut the power) on:
+`[Controller] 정책 워치독`, `[PolicyRunner] obs 생성 실패` again and again, a jump when the policy
+takes or gives back the arms, an arm going where there is no drum, a stick or an arm touching
+the robot or a stand, shaking. In MIT mode the server's torque check only logs (server README,
+"안전 메커니즘"): the power switch must be in reach.
+
+| Stage | Where | Commands | Passes when |
+|---|---|---|---|
+| 1. Export | training computer | step 1 | the three scripts end with exit 0 |
+| 2. The song in the simulation | training computer | `python scripts/play.py --checkpoint $M --song data/songs/<song>.tsv`, again with `--window_by_time 0.05` if the robot will take notes out by time | recall as in training; nothing touches the body in the video (`--headless --video`) |
+| 3. Server without motors | robot computer | `make -C drumrobot_server ort-check`, `make -C drumrobot_server golden-check` | inference far inside 20 ms; the server's observation equal to `golden.json` |
+| 4. Server bring-up, policy off | robot | sessions 1 to 3 of the server's README | as written there |
+| 5. Start pose, policy off | robot | `START`, pins out, `READY`, then `MOVE\|waist\|0\|3.0`, `MOVE\|left_shoulder_1\|90\|3.0` ... for every joint of `train_start_pose`, `GET_STATUS` | the robot stands as in the first frame of `play.py`; `GET_STATUS` within 1 deg of it |
+| 6. Policy, no drums, 15 s | robot, drums moved away or robot lifted | `PLAY\|<id>`, `PLAY_CTRL\|stop` after about 15 s, `QUIT` | the policy takes and gives back the arms without a jump; the strokes go to where the drums would be |
+| 7. Policy, no drums, whole song | same | `PLAY\|<id>` to the end | no stop signal; torques in the motor log well inside the limits |
+| 8. Policy with drums, 15 s | robot, drums in place | as stage 6 | the sticks land on the drums |
+| 9. Whole song with drums | same | as stage 7 | |
+
+`train_start_pose` in degrees (robot angles): waist 0, shoulder_1 90 and 90, shoulder_2 0 and 0,
+elbows 90 and 90, wrists 90 and 90 (left and right).
+
+After every run on the robot, keep `server/drumrobot_server/log/log_MMDD_HHmm_motors.csv` (joint
+angles, speeds, torques) and look at it before the next stage. To go back: rename
+`server/drumrobot_server/data/policy/policy.onnx` to `policy.onnx.off` (open loop again), or copy
+`server/drumrobot_server/data/policy_rl2` back.
+
+##### The checks and the files
+
+| Step | Isaac Sim | What it does | Fails when |
+|---|---|---|---|
+| `export_policy.py` | yes (headless) | writes `policy.onnx` and `obs_constants.json`; runs the graph in torch and in onnxruntime on 64 random inputs | the two differ by more than 1e-5 |
+| `dump_golden.py` | yes (headless) | drives the simulation with `policy.onnx` for one episode, writes `golden.json`; compares the observation the graph builds from the raw inputs with the environment's | (prints the difference) |
+| `verify_export.py` | no | at every golden step: `policy.onnx` on the raw inputs vs the checkpoint's actor on the environment's observation | they differ by more than 1e-4 |
+
+For P3: torch vs onnxruntime 3.7e-6; observation built vs environment's 2.4e-7, joint target 0
+(825 steps, stage 8); deploy path vs training path 2.0e-6.
+
+| File | What it is |
+|---|---|
+| `policy.onnx` | raw inputs > observation (normalisation, clamp) > actor mean > `action_mean` and `joint_target`; constants baked in (`drum_robot/deploy/policy_graph.py`) |
+| `obs_constants.json` | RL2's keys where they apply (`obs_dim`, `act_dim`, `policy_tick_stride` 4, `policy_dt` 0.02, `train_step_dt`, `graph_does_normalization`, `position_frame`, `joint_order`, `motor_id_by_obs_index`, `action_scale`, limits, `max_lead_by_obs_index`, `actuator_gains`, `train_start_pose`, ...) and RL3's (`history_length`, `score_window`, `action_note`, `history_note`) |
+| `golden.json` | the server's golden keys (`task`, `seed`, `step_dt`, `steps[]`: `t_score`, `joint_pos_motor_order`, `joint_vel_motor_order`, `raw`, `act`, `obs`) plus the score of the episode (`notes`, `rests`) and per step `joint_target` and `state` (the environment's target, the notes answered or missed in the step) |
+
+Graph inputs (batch 1, float32), angles in RL2 robot angles, histories oldest first:
+
+| Input | Shape | Content |
+|---|---|---|
+| `joint_pos` | 1 x 10 x 9 | joint angles [rad] of the last 10 policy steps; the newest (last) is the angle now |
+| `joint_vel` | 1 x 10 x 9 | joint speeds [rad/s] |
+| `action_history` | 1 x 10 x 9 | the graph's own `action_mean` of each of those steps (not the target) |
+| `event_drum` | 1 x 8 x 2 x 8 | per hand (0 left, 1 right) its next 8 events: one-hot drum (`drum_names`), all 0 for a rest or no event |
+| `time_to_event` | 1 x 8 x 2 | [s] from now; negative while a note is late but still open; 0 where no event |
+| `event_intensity` | 1 x 8 x 2 | 0..1 of the note; 0 for a rest or no event |
+
+Every policy step (20 ms, 4 server ticks): read the joints, push them and the last `action_mean`
+into the histories, fill the score window, run the graph, send `joint_target` to the drives and
+hold it until the next step. At the start, fill every history frame with the joints read then
+and every action with 0.
+
+##### What the robot server has to change
+
+The server runs RL2 policies today; for an RL3 policy:
+
+- **Observation builder:** new. 10-frame histories of joint angles, speeds and actions, and per
+  hand the next 8 events of the score (notes and rests). RL2's inputs `lead`, `tip_pos`,
+  `drum_pos`, `arm_next`, `waist_des`, `waist_vel_des`, `yaw_des`, `yaw_vel_des` and
+  `last_action` are gone, and with them the sticking planner and the alignment targets.
+- **Graph I/O:** six inputs (above) instead of RL2's hard-coded nine; outputs `action_mean`
+  (same name) and `joint_target`.
+- **Joint target:** take `joint_target` as it is. RL2's `q_target = q_now + clamp(a, -1, 1) *
+  action_scale * policy_dt` (clamped to the motors.json limits) does not apply: RL3's action is
+  not clamped to +-1 and not integrated; the graph already keeps the target within
+  `max_lead_by_obs_index` of the measured angle and within `joint_limit_*_rad`.
+- **Rate:** `policy_tick_stride` 4 (20 ms) instead of 3 (15 ms).
+- **Score and hands:** the policy's windows need RL3's hands. Read the song's table
+  (`score/reader/tsv.py`: `seconds`, `hand`, `drum`, `intensity`) rather than assigning hands in
+  the server.
+- **Notes without a hit sensor:** answer them with the kinematic hit detector or by time (see
+  Cautions).
+- **Gains:** motors.json today has arm MIT 80 / 4 (as RL3's arm), waist 80 / 4 (RL3 trains
+  40 / 5) and wrist `control_kp` / `control_kd` 40 / 4 (RL3 trains 10.6 N m/rad and 0.34
+  N m s/rad; the server's changelog turned RL2's 2.1 / 0.035 into 60 / 1, about 28.6 per unit,
+  which would make RL3's about 303 / 9.7: to be checked). Use `actuator_gains` while the policy
+  runs, or train with the real gains.
+- **Start:** move to `train_start_pose` (robot angles) before the policy starts. Every training
+  episode starts there; the server's START, which moves the arms over the first drum, does not
+  (its initial pose differs from it in the waist only: 10 deg against 0).
+
+##### Cautions
+
+- **Nothing here has been run on the robot.** The policy has only played in the simulation. For
+  a first run: lower gains and torque limits on the drives, an e-stop in reach, the drums moved
+  away (or the robot lifted) for the first song, nobody inside the arms' reach.
+- **Joint order** is the Isaac articulation order, as in RL2: waist, left shoulder_1, right
+  shoulder_1, left shoulder_2, right shoulder_2, left elbow, right elbow, left wrist, right wrist
+  (`joint_order`; motor ids `motor_id_by_obs_index` [0, 2, 1, 5, 3, 6, 4, 8, 7]). It is not the
+  order of `controlled_joints` in `env_cfg.py`.
+- **Angles** in and out are RL2 robot angles: the robot USD's angle x `joint_usd_dir` (-1 for
+  left shoulder_1, right shoulder_1, right shoulder_2, right elbow and left wrist;
+  `drum_robot/deploy/conventions.py`, from RL2's specs). The server's motor layer (zeros,
+  directions, motors.json limits) works in these angles and applies unchanged; the motors.json
+  limits equal RL3's USD limits x `joint_usd_dir`. A wrong sign is not caught by any check
+  here: still move one joint at a time, slowly, against the simulation before a policy runs.
+- **Rates:** one graph call every 20 ms, the target held in between. The drives run the PD;
+  their gains must match `actuator_gains` (stiffness [N m/rad], damping [N m s/rad]) after the
+  drive's own unit and gear conversions.
+- **Clock:** `time_to_event` must come from the same clock as the control loop. One step (20 ms)
+  off changes the action by up to 0.5 rad.
+- **Drum positions are baked into the graph** (`train_drum_pos_waist_frame_m`, waist frame: origin
+  at the waist joint, x right, y forward, z up). They are RL3's, which differ from RL2's measured
+  ones by 2.5 to 11 cm for seven of the eight drums. The real kit must stand where the graph
+  says; moving a drum needs training with it there.
+- **There is no hit sensor on the robot.** In training a note leaves the window when it is hit
+  (contact in the simulation) or missed. On the robot, notes have to leave either by the
+  server's kinematic hit detector (`obs_builder.cpp` update_hit_state: tip by forward
+  kinematics over the drum) or by time. Neither is implemented for RL3 yet. The time rule was
+  measured in the simulation (stage 8, 16 episodes): as trained recall 1.00, precision 0.76;
+  notes out 0.05 s after their time recall 1.00, precision 0.50 (more extra hits); out at their
+  time recall 0.69, precision 0.69. Watch it with `play.py --window_by_time 0.05` or `0`.
+- **Score timing** as trained: nothing is shown until 1 s before the first note; rests of a hand
+  are shown as events (drum all 0) until they start. Two hit times closer than 0.11 s are refused
+  by the readers; the policy has not seen them.
+- **Not modelled in training,** where RL2 modelled some of it: encoder resolution (RL2 cut the
+  joint angles and speeds to the encoders' steps), wrist speed (RL2 took it by finite difference,
+  as the Maxon wrists give no speed; RL3 trained on exact speeds), action delay (RL2 trained with
+  a random delay; RL3 with none), sensor noise, friction, heat. The wrists are 2.4 N m motors
+  with a power limit; expect them to differ most.
+- **Limits:** set the same position limits in the drives as `joint_limit_*_rad` as well.
+- **End of a song:** the simulation resets to the start pose at once. On the robot, return to
+  the start pose slowly with your own trajectory.
+- **One export per checkpoint:** export again after every new model, with its `settings.json`
+  next to it, and run all three steps.
