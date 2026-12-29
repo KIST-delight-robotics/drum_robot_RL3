@@ -248,7 +248,8 @@ and 50 Hz for this policy; without it, 1000 Hz and 100 Hz). `models/` is not tra
 
 | Policy | Trained on | Recall without noise |
 |---|---|---|
-| `elbow_song_P3/model_16400.pt` | stages 0-8, 10, 11 | stages 1-8 0.989, 슈퍼스타 0.997, 너에게난 0.929 |
+| `elbow_song_P3/model_16400.pt` | stages 0-8, 10, 11; a note leaves the window when hit or missed | stages 1-8 0.989, 슈퍼스타 0.997, 너에게난 0.929 |
+| `logs/2026-12-29_19-18-28_time_window_Q1/model_18399.pt` (training computer only, not on Hugging Face) | as P3, from it; a note leaves at its time, hit or not (`--window_by_time 0`): the robot's rule | stage 6 0.947, stage 8 0.984, the three songs 0.989 |
 
 #### Deploy: export for the real robot
 
@@ -273,7 +274,7 @@ cd ~/drum_robot_RL3
 source .venv/bin/activate
 uv pip install onnxruntime                                    # once
 export OMNI_KIT_ACCEPT_EULA=YES
-M=models/elbow_song_P3/model_16400.pt                         # or logs/<run>/model_<it>.pt; settings.json next to it
+M=logs/2026-12-29_19-18-28_time_window_Q1/model_18399.pt      # a model trained with notes out by time; settings.json next to it
 D=$(dirname $M)/deploy
 python scripts/deploy/export_policy.py --checkpoint $M --out $D                    # policy.onnx, obs_constants.json
 python scripts/deploy/dump_golden.py --onnx $D/policy.onnx --stage 10              # golden.json (stage 10 has rests)
@@ -348,7 +349,7 @@ the robot or a stand, shaking. In MIT mode the server's torque check only logs (
 | Stage | Where | Commands | Passes when |
 |---|---|---|---|
 | 1. Export | training computer | step 1 | the three scripts end with exit 0 |
-| 2. The song in the simulation | training computer | `python scripts/play.py --checkpoint $M --song data/songs/<song>.tsv`, again with `--window_by_time 0.05` if the robot will take notes out by time | recall as in training; nothing touches the body in the video (`--headless --video`) |
+| 2. The song in the simulation | training computer | `python scripts/play.py --checkpoint $M --song data/songs/<song>.tsv` (play takes the model's rule: notes out at their time, as on the robot) | recall as in training; nothing touches the body in the video (`--headless --video`) |
 | 3. Server without motors | robot computer | `make -C drumrobot_server ort-check`, `make -C drumrobot_server golden-check` | inference far inside 20 ms; the server's observation equal to `golden.json` |
 | 4. Server bring-up, policy off | robot | sessions 1 to 3 of the server's README | as written there |
 | 5. Start pose, policy off | robot | `START`, pins out, `READY`, then `MOVE\|waist\|0\|3.0`, `MOVE\|left_shoulder_1\|90\|3.0` ... for every joint of `train_start_pose`, `GET_STATUS` | the robot stands as in the first frame of `play.py`; `GET_STATUS` within 1 deg of it |
@@ -390,7 +391,7 @@ Graph inputs (batch 1, float32), angles in RL2 robot angles, histories oldest fi
 | `joint_vel` | 1 x 10 x 9 | joint speeds [rad/s] |
 | `action_history` | 1 x 10 x 9 | the graph's own `action_mean` of each of those steps (not the target) |
 | `event_drum` | 1 x 8 x 2 x 8 | per hand (0 left, 1 right) its next 8 events: one-hot drum (`drum_names`), all 0 for a rest or no event |
-| `time_to_event` | 1 x 8 x 2 | [s] from now; negative while a note is late but still open; 0 where no event |
+| `time_to_event` | 1 x 8 x 2 | [s] from now; 0 where no event. Never negative with `window_by_time_s` 0 (a note leaves at its time) |
 | `event_intensity` | 1 x 8 x 2 | 0..1 of the note; 0 for a rest or no event |
 
 Every policy step (20 ms, 4 server ticks): read the joints, push them and the last `action_mean`
@@ -416,8 +417,9 @@ The server runs RL2 policies today; for an RL3 policy:
 - **Score and hands:** the policy's windows need RL3's hands. Read the song's table
   (`score/reader/tsv.py`: `seconds`, `hand`, `drum`, `intensity`) rather than assigning hands in
   the server.
-- **Notes without a hit sensor:** answer them with the kinematic hit detector or by time (see
-  Cautions).
+- **Notes without a hit sensor:** a note leaves the window at its time + `score_window.window_by_time_s`
+  (0 s for time_window_Q1), hit or not, as in training. The window needs no hit detection; the
+  server's kinematic detector (`update_hit_state`) is not used for it.
 - **Gains:** motors.json today has arm MIT 80 / 4 (as RL3's arm), waist 80 / 4 (RL3 trains
   40 / 5) and wrist `control_kp` / `control_kd` 40 / 4 (RL3 trains 10.6 N m/rad and 0.34
   N m s/rad; the server's changelog turned RL2's 2.1 / 0.035 into 60 / 1, about 28.6 per unit,
@@ -451,13 +453,21 @@ The server runs RL2 policies today; for an RL3 policy:
   at the waist joint, x right, y forward, z up). They are RL3's, which differ from RL2's measured
   ones by 2.5 to 11 cm for seven of the eight drums. The real kit must stand where the graph
   says; moving a drum needs training with it there.
-- **There is no hit sensor on the robot.** In training a note leaves the window when it is hit
-  (contact in the simulation) or missed. On the robot, notes have to leave either by the
-  server's kinematic hit detector (`obs_builder.cpp` update_hit_state: tip by forward
-  kinematics over the drum) or by time. Neither is implemented for RL3 yet. The time rule was
-  measured in the simulation (stage 8, 16 episodes): as trained recall 1.00, precision 0.76;
-  notes out 0.05 s after their time recall 1.00, precision 0.50 (more extra hits); out at their
-  time recall 0.69, precision 0.69. Watch it with `play.py --window_by_time 0.05` or `0`.
+- **There is no hit sensor on the robot.** Deploy a model trained with notes leaving by time
+  (`score_window.window_by_time_s` in `obs_constants.json` is a number, not null):
+  time_window_Q1, trained from P3 with notes leaving at their time, as RL2's virtual hits. P3
+  and earlier saw a note leave when it was hit, which only the simulation knows. Measured in the
+  simulation without noise (256 environments, 50 s; recall / precision / wrong hits per target;
+  report `docs/training_reports/2026-12-30_time_window.md`):
+
+  | | stage 6 | stage 8 | the three songs (stage 11) |
+  |---|---|---|---|
+  | P3, notes out when hit (as trained) | 0.980 / 0.842 / 0.18 | 0.996 / 0.834 / 0.20 | 0.998 / 0.849 / 0.18 |
+  | P3, notes out at their time | 0.836 / 0.667 / 0.42 | 0.856 / 0.747 / 0.29 | 0.894 / 0.745 / 0.31 |
+  | time_window_Q1, notes out at their time | 0.947 / 0.821 / 0.21 | 0.984 / 0.794 / 0.26 | 0.989 / 0.899 / 0.11 |
+
+  Most wrong hits are a second hit on the same drum within 0.25 s (P3 has them as well); a note
+  hit early stays shown until its time. Most remaining misses are hits 50 to 150 ms early.
 - **Score timing** as trained: nothing is shown until 1 s before the first note; rests of a hand
   are shown as events (drum all 0) until they start. Two hit times closer than 0.11 s are refused
   by the readers; the policy has not seen them.
