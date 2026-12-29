@@ -94,3 +94,14 @@ def rates_of_run(checkpoint: str) -> tuple[int, int]:
         if rates:
             return int(rates["physics_hz"]), int(rates["policy_hz"])
     return PHYSICS_HZ, POLICY_HZ
+
+
+def window_of_run(checkpoint: str) -> float | None:
+    """ScoreCfg.window_by_time_s of the run of a model_<iteration>.pt, from its settings.json;
+    None (a note leaves when answered or missed) if it has none."""
+    import json, os
+    path = os.path.join(os.path.dirname(os.path.abspath(checkpoint)), "settings.json")
+    if os.path.exists(path):
+        with open(path) as file:
+            return json.load(file).get("score", {}).get("window_by_time_s")
+    return None

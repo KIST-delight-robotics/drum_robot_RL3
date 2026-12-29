@@ -70,7 +70,8 @@ cfg = DrumEnvCfg(num_envs=1)
 cfg.sim.device = args.device
 set_rates(cfg, round(1.0 / oc["sim_dt"]), round(1.0 / oc["policy_dt"]))
 cfg.reward = dataclasses.replace(cfg.reward, hits_only=True)
-cfg.score = dataclasses.replace(cfg.score, seed=args.seed, show_rests=oc["score_window"]["show_rests"], stages=stages.mix([args.stage]))
+cfg.score = dataclasses.replace(cfg.score, seed=args.seed, show_rests=oc["score_window"]["show_rests"],
+                                window_by_time_s=oc["score_window"].get("window_by_time_s"), stages=stages.mix([args.stage]))
 if args.song is not None:
     from score.reader import read_song
     song = read_song(args.song, args.kick)

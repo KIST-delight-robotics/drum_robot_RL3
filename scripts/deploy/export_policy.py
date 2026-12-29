@@ -15,8 +15,8 @@ Then: dump_golden.py (the simulation driven by policy.onnx, golden.json) and ver
 Angles are robot joint angles (USD angle x joint_usd_dir, drum_robot/deploy/conventions.py), as in
 drum_robot_RL2; positions are in the waist frame (origin at the waist joint, x right, y forward,
 z up). Starts Isaac Sim headless with one robot to read the constants the environment computes
-(target lead, limits, start pose). The checkpoint's settings.json gives the rates and whether rests
-are shown. Checks the graph against onnxruntime on random inputs; exit 1 on a mismatch.
+(target lead, limits, start pose). The checkpoint's settings.json gives the rates, whether rests
+are shown and when a note leaves the window. Checks the graph against onnxruntime on random inputs; exit 1 on a mismatch.
 """
 
 import argparse
@@ -58,13 +58,14 @@ os.makedirs(out, exist_ok=True)
 settings_path = os.path.join(os.path.dirname(checkpoint), "settings.json")
 settings = json.load(open(settings_path)) if os.path.exists(settings_path) else {}
 show_rests = settings.get("score", {}).get("show_rests", True)
+window = settings.get("score", {}).get("window_by_time_s")
 
 cfg = DrumEnvCfg(num_envs=1)
 cfg.sim.device = args.device
 physics_hz, policy_hz = rates_of_run(checkpoint)
 set_rates(cfg, physics_hz, policy_hz)
 cfg.reward = dataclasses.replace(cfg.reward, hits_only=True)
-cfg.score = dataclasses.replace(cfg.score, show_rests=show_rests)
+cfg.score = dataclasses.replace(cfg.score, show_rests=show_rests, window_by_time_s=window)
 de = DrumEnv(cfg)
 
 state = torch.load(checkpoint, map_location="cpu", weights_only=False)["model_state_dict"]
@@ -157,9 +158,11 @@ constants = {
         "per_hand": "each hand (0 left, 1 right) its next future_events events, earliest first: its open notes and, "
                     "with show_rests, its rests not started yet (event_drum all 0, intensity 0); zeros where none",
         "time_to_event": "[s] from now; negative while a note is late but still open; 0 where no event",
-        "open_note": "a note stays until answered (a hit on its drum by its hand within timing_tolerance_s of its time, "
-                     "tip at least min_hit_speed) or missed (its time + timing_tolerance_s went by, or its drum hit by its "
-                     "hand up to early_fail_s too early)",
+        "window_by_time_s": window,
+        "open_note": ("a note stays until answered (a hit on its drum by its hand within timing_tolerance_s of its time, "
+                      "tip at least min_hit_speed) or missed (its time + timing_tolerance_s went by, or its drum hit by its "
+                      "hand up to early_fail_s too early)") if window is None else
+                     (f"a note stays until its time + window_by_time_s ({window} s), hit or not: no hit sensing needed"),
         "timing_tolerance_s": de.cfg.matcher.timing_tolerance_s, "early_fail_s": de.cfg.matcher.early_fail_s,
         "min_hit_speed_m_s": de.cfg.matcher.min_hit_speed,
         "reveal_s": stage.reveal_s, "lead_in_s": stage.lead_in_s, "tail_s": stage.tail_s,

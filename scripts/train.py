@@ -45,6 +45,10 @@ parser.add_argument("--reveal", type=float, default=None, help="Show the hits fr
 parser.add_argument("--tail", type=float, default=None, help="Time after the last hit of a score [s]; default: as in StageCfg.")
 parser.add_argument("--physics_hz", type=int, default=None, help="Physics rate; default: as the --resume run, else 1000.")
 parser.add_argument("--policy_hz", type=int, default=None, help="Policy rate; default: as the --resume run, else 100.")
+parser.add_argument("--window_by_time", type=lambda text: text if text == "off" else float(text), default=None, metavar="S",
+                    help="A note leaves the policy's window S seconds after its time, hit or not, as on a robot without "
+                         "hit sensing (0 = at its time); off: when answered or missed. Default: as the --resume run, else off. "
+                         "The reward still follows the hits.")
 parser.add_argument("--no_rests", action="store_true", help="Show the policy the notes only, not the rests (models before 12-22 16:37).")
 parser.add_argument("--learning_rate", type=float, default=None, help="Learning rate at the start; default: as in ppo_cfg.py.")
 parser.add_argument("--entropy_coef", type=float, default=None, help="Weight of the entropy bonus; default: as in ppo_cfg.py.")
@@ -76,7 +80,7 @@ simulation_app = AppLauncher(args).app
 import torch
 
 from drum_robot.env.drum_env import DrumEnv
-from drum_robot.env.env_cfg import PHYSICS_HZ, POLICY_HZ, DrumEnvCfg, rates_of_run, set_rates
+from drum_robot.env.env_cfg import PHYSICS_HZ, POLICY_HZ, DrumEnvCfg, rates_of_run, set_rates, window_of_run
 from drum_robot.tasks import stages
 
 
@@ -105,9 +109,12 @@ if args.reveal is not None:
     score["reveal_s"] = args.reveal
 if args.tail is not None:
     score["tail_s"] = args.tail
+window = window_of_run(args.resume) if args.resume else None
+if args.window_by_time is not None:
+    window = None if args.window_by_time == "off" else args.window_by_time
 mix = stages.mix(args.stage, args.stage_weights) if args.stage else env_cfg.score.stages
 env_cfg.score = dataclasses.replace(env_cfg.score, stages=stages.replace_all(mix, **score), seed=seed,
-                                    show_rests=not args.no_rests)
+                                    show_rests=not args.no_rests, window_by_time_s=window)
 def override(cfg, values: dict):
     """cfg with each name in values set; "waist.face" sets a field of a field. The fields of one
     settings object are set together, so its checks see all of them."""
